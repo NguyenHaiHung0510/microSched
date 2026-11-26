@@ -51,7 +51,11 @@ function fixture(v2 = false) {
   const actionUpdated = vi.fn()
   const voice = new MimiVoiceSession('test-chat', 1, state => updates.push(state), saved, deps, { v2, actionUpdated })
   const message = (data: unknown) => socket.onmessage?.({ data: data instanceof ArrayBuffer ? data : JSON.stringify(data) })
-  return { voice, message, socket, deps, saved, updates, playback, first, second, stream, context, captures, samples, actionUpdated }
+  const acknowledgeCaptureReset = () => {
+    const port = captures.at(-1)?.port
+    port?.onmessage?.({ data: port.postMessage.mock.lastCall?.[0] })
+  }
+  return { voice, message, socket, deps, saved, updates, playback, first, second, stream, context, captures, samples, actionUpdated, acknowledgeCaptureReset }
 }
 
 test('full duplex preserves unrelated playback while muted; interrupted clears every queued source', async () => {
@@ -202,18 +206,36 @@ test('V2 provider resumption keeps the original live mic and clock without repla
   f.captures[0].port.onmessage?.({ data: pcm })
   expect(f.socket.send.mock.calls.filter(([data]) => data === pcm)).toHaveLength(1)
   f.message({ type: 'resumed', context_retained: true })
-  expect(f.updates.at(-1)).toMatchObject({ phase: 'listening', startedAt, notice: expect.stringContaining('kiểm tra') })
-  expect(f.updates.at(-1)?.notice).not.toContain('nhắc lại')
+  expect(f.updates.at(-1)).toMatchObject({ phase: 'reconnecting', startedAt })
   expect(f.saved).toHaveBeenCalledWith(true)
   f.captures[0].port.onmessage?.({ data: pcm }) // Old MessagePort task delivered after WS resumed.
   expect(f.socket.send.mock.calls.filter(([data]) => data === pcm)).toHaveLength(1)
-  f.captures[0].port.onmessage?.({ data: f.captures[0].port.postMessage.mock.lastCall?.[0] })
+  f.captures[0].port.onmessage?.({ data: { captureReset: 0 } })
+  expect(f.updates.at(-1)?.phase).toBe('reconnecting')
+  f.acknowledgeCaptureReset()
+  expect(f.updates.at(-1)).toMatchObject({ phase: 'listening', startedAt, notice: expect.stringContaining('kiểm tra') })
+  expect(f.updates.at(-1)?.notice).not.toContain('nhắc lại')
   f.captures[0].port.onmessage?.({ data: pcm })
   expect(f.socket.send.mock.calls.filter(([data]) => data === pcm)).toHaveLength(2)
   expect(f.deps.microphone).toHaveBeenCalledTimes(1)
   expect(f.deps.ticket).toHaveBeenCalledTimes(1)
   expect(f.deps.socket).toHaveBeenCalledTimes(1)
   f.voice.cancel()
+})
+
+test('V2 stops without announcing readiness when capture reset is never acknowledged', async () => {
+  vi.useFakeTimers()
+  const f = await connectV2()
+  f.message({ type: 'reconnecting' })
+  f.message({ type: 'resumed' })
+  const frame = new ArrayBuffer(1280)
+  await vi.advanceTimersByTimeAsync(3000)
+  f.captures[0].port.onmessage?.({ data: frame })
+  expect(f.updates.at(-1)?.phase).toBe('reconnecting')
+  expect(f.socket.send).not.toHaveBeenCalledWith(frame)
+  await vi.advanceTimersByTimeAsync(2000)
+  expect(f.updates.at(-1)).toMatchObject({ phase: 'error', notice: expect.stringContaining('Micro đã ngắt') })
+  expect(f.first.stop).toHaveBeenCalledOnce()
 })
 
 test('V2 overload aborts the affected response visibly and admits audio only after its boundary', async () => {
@@ -290,6 +312,7 @@ test.each([90, 5400])('V2 honors the original absolute cap (%s seconds) after re
   f.captures[0].port.onmessage?.({ data: frame })
   f.message({ type: 'reconnecting' })
   f.message({ type: 'resumed' })
+  f.acknowledgeCaptureReset()
   expect(f.updates.at(-1)).toMatchObject({ phase: 'listening', startedAt })
   vi.setSystemTime(1_000_000 + maxSeconds * 1000)
   f.captures[0].port.onmessage?.({ data: frame })
@@ -379,6 +402,7 @@ test('V2 clears speech and transient cues while keeping durable results during r
   f.message({ type: 'action_updated', status: 'applied' })
   expect(f.updates.at(-1)?.actionStatus).toBe('applied')
   f.message({ type: 'resumed', context_retained: false })
+  f.acknowledgeCaptureReset()
   expect(f.updates.at(-1)).toMatchObject({ actionStatus: 'applied', notice: expect.stringContaining('ngữ cảnh') })
   f.message({ type: 'action_updated', status: 'preview' })
   f.voice.stop()
@@ -442,6 +466,7 @@ test('V2 ignores an interrupted tail until a provider boundary or a new transpor
   f.message(new ArrayBuffer(1920))
   expect(f.playback).toHaveLength(before)
   f.message({ type: 'resumed', context_retained: false })
+  f.acknowledgeCaptureReset()
   f.message(new ArrayBuffer(1920))
   expect(f.playback).toHaveLength(before + 1)
   f.voice.cancel()
@@ -458,6 +483,7 @@ test.each(['preview', 'applied', 'undone'] as const)('V2 surfaces durable %s thr
   expect(f.actionUpdated).toHaveBeenLastCalledWith(status)
   expect(f.saved).not.toHaveBeenCalled()
   f.message({ type: 'resumed', context_retained: false })
+  f.acknowledgeCaptureReset()
   expect(f.updates.at(-1)).toMatchObject({ phase: 'listening', actionStatus: status })
   f.message({ type: 'transcript', role: 'user', text: 'A new request' })
   expect(f.updates.at(-1)?.actionStatus).toBeNull()

@@ -3537,22 +3537,19 @@ async def send_message(
                         ids = [entry.id for entry in candidate.entries if entry.id is not None]
                         bound = {}
                         if ids:
-                            if (
-                                force_task_tool and settings.mimi_revision_collection
-                            ) or settings.mimi_working_projection_enabled:
-                                # Even a known ID needs fresh read provenance in this run.
-                                current_selection = await db.scalar(
-                                    select(MimiEvent.id).where(
-                                        MimiEvent.run_id == run_id,
-                                        MimiEvent.kind == "selection.frozen",
-                                        MimiEvent.payload["selection_id"].astext
-                                        == str(candidate.selection_id),
-                                    )
+                            # Even a known ID needs fresh read provenance in this run.
+                            current_selection = await db.scalar(
+                                select(MimiEvent.id).where(
+                                    MimiEvent.run_id == run_id,
+                                    MimiEvent.kind == "selection.frozen",
+                                    MimiEvent.payload["selection_id"].astext
+                                    == str(candidate.selection_id),
                                 )
-                                if current_selection is None:
-                                    raise RouteContractError(
-                                        "provider_revision_requires_current_run_selection"
-                                    )
+                            )
+                            if current_selection is None:
+                                raise RouteContractError(
+                                    "provider_revision_requires_current_run_selection"
+                                )
                             selection = await load_selection(
                                 db, conversation.id, candidate.selection_id, dek
                             )

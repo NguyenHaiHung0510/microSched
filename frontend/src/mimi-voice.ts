@@ -85,7 +85,7 @@ export class MimiVoiceSession {
   private turnActive = false
   private interruptedBeforeResume = false
   private captureResetSequence = 0
-  private pendingCaptureReset: number | null = null
+  private pendingCaptureReset: { id: number; notice: string } | null = null
   private captureTimer?: ReturnType<typeof setTimeout>
   private lastCaptureAt = 0
   private micStartedMonotonic = 0
@@ -187,8 +187,10 @@ export class MimiVoiceSession {
     this.microphoneSource.connect(this.filter).connect(this.capture).connect(this.silent).connect(context.destination)
     capture.port.onmessage = event => {
       if (this.closed || this.ending || this.capture !== capture) return
-      if (this.pendingCaptureReset !== null && event.data?.captureReset === this.pendingCaptureReset) {
+      const reset = this.pendingCaptureReset
+      if (reset && event.data?.captureReset === reset.id) {
         this.pendingCaptureReset = null
+        if (!this.checkDeadline()) this.update({ phase: 'listening', notice: this.checkSavedNotice(reset.notice) })
         return
       }
       if (!(event.data instanceof ArrayBuffer)) return
@@ -197,7 +199,7 @@ export class MimiVoiceSession {
         this.lastCaptureAt = performance.now()
         if (this.checkDeadline()) return
       }
-      if (!this.ready || this.state.muted || this.state.phase === 'reconnecting' || this.pendingCaptureReset !== null) return
+      if (!this.ready || this.state.muted || this.state.phase === 'reconnecting') return
       if (event.data.byteLength !== CAPTURE_FRAME_BYTES || !this.socket ||
           this.socket.bufferedAmount + (this.options.v2 ? event.data.byteLength : 0) > SEND_BUFFER_BYTES) {
         // Truncating an arbitrary spoken command under pressure is unsafe.
@@ -351,7 +353,7 @@ export class MimiVoiceSession {
               actionStatus: isDurableAction(this.state.actionStatus) ? this.state.actionStatus : null,
               notice: this.interruptedBeforeResume ? `Lượt vừa rồi có thể chưa hoàn tất. ${CHECK_SAVED_RESULT}` : CHECK_SAVED_RESULT })
           } else if (this.options.v2 && this.ready && message.type === 'resumed') {
-            if (this.state.phase !== 'reconnecting') return
+            if (this.state.phase !== 'reconnecting' || this.pendingCaptureReset) return
             if (!this.capture || performance.now() - this.lastCaptureAt >= CAPTURE_LOSS_MS) {
               this.fail(CAPTURE_LOST)
               return
@@ -359,12 +361,12 @@ export class MimiVoiceSession {
             this.turnActive = this.dropOutputUntilBoundary = false
             // MessagePort replies in order: frames queued before resume and
             // samples from before the worklet reset cannot become new input.
-            const reset = this.pendingCaptureReset = ++this.captureResetSequence
-            this.capture.port.postMessage({ captureReset: reset })
-            this.later(() => { if (this.pendingCaptureReset === reset) this.fail(CAPTURE_LOST) }, CAPTURE_LOSS_MS)
             const resumeNotice = message.context_retained === false ? 'Đã nối lại. Một phần ngữ cảnh trước đó có thể thiếu.'
               : this.interruptedBeforeResume ? 'Đã nối lại. Lượt trước có thể chưa hoàn tất.' : 'Đã nối lại.'
-            this.update({ phase: 'listening', notice: this.checkSavedNotice(resumeNotice) })
+            const reset = ++this.captureResetSequence
+            this.pendingCaptureReset = { id: reset, notice: resumeNotice }
+            this.capture.port.postMessage({ captureReset: reset })
+            this.later(() => { if (this.pendingCaptureReset?.id === reset) this.fail(CAPTURE_LOST) }, CAPTURE_LOSS_MS)
             this.saved(true)
           } else if (this.options.v2 && this.ready && message.type === 'action_updated' &&
             (message.status === 'preview' || message.status === 'applied' || message.status === 'undone' ||

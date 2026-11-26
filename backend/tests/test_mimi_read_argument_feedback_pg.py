@@ -208,11 +208,13 @@ def test_missing_members_corrected_next_turn_materializes_preview_without_domain
     asyncio.run(scenario(), loop_factory=selector_loop_factory)
 
 
+@pytest.mark.parametrize("prior_run", [False, True], ids=["confirm-cas", "historical-selection"])
 @pytest.mark.usefixtures("local_sync_contract")
-def test_chat_uses_fresh_exact_id_for_review_then_confirm_rechecks_cas(pg_dsn, monkeypatch):
+def test_chat_exact_id_requires_fresh_selection_and_checks_cas(pg_dsn, monkeypatch, prior_run):
     monkeypatch.setenv("MIMI_COLLECTION_ENABLED", "1")
     monkeypatch.setenv("MIMI_RUNNER", "current")
     monkeypatch.setenv("MIMI_ROUTE_MODEL", ADMITTED_MODEL)
+    monkeypatch.setenv("MIMI_WORKING_PROJECTION_ENABLED", "0" if prior_run else "1")
     get_settings.cache_clear()
 
     async def scenario():
@@ -221,9 +223,11 @@ def test_chat_uses_fresh_exact_id_for_review_then_confirm_rechecks_cas(pg_dsn, m
         actor = auth()
         cid, ids = None, []
         seen = []
+        previous_candidate = None
         monkeypatch.setattr(service, "get_sessionmaker", lambda: maker)
 
         async def model(messages, **kwargs):
+            nonlocal previous_candidate
             seen.append(messages)
             if len(seen) == 1:
                 outcome = ToolRequests(
@@ -258,7 +262,7 @@ def test_chat_uses_fresh_exact_id_for_review_then_confirm_rechecks_cas(pg_dsn, m
                         ),
                     )
                 )
-            else:
+            elif len(seen) == 3:
                 selection = json.loads(messages[-1]["content"])["selection"]
                 assert len(seen) == 3 and selection["explicitly_named_subset"]
                 (member,) = selection["members"]
@@ -276,6 +280,10 @@ def test_chat_uses_fresh_exact_id_for_review_then_confirm_rechecks_cas(pg_dsn, m
                         ],
                     },
                 )
+                previous_candidate = outcome
+            else:
+                assert prior_run and len(seen) == 4 and previous_candidate is not None
+                outcome = previous_candidate
             return AgentCompletion(outcome, "synthetic-exact", {"cost": 0}, "Synthetic", None)
 
         monkeypatch.setattr(service, "openrouter_complete", model)
@@ -305,6 +313,38 @@ def test_chat_uses_fresh_exact_id_for_review_then_confirm_rechecks_cas(pg_dsn, m
                 assert entry["id"] == str(ids[0])
                 assert entry["before"]["fields"]["due_precision"] == "none"
                 assert entry["after"]["fields"]["due_precision"] == "none"
+            if prior_run:
+                async with maker() as db:
+                    await service.confirm_change_set(
+                        db,
+                        actor,
+                        UUID(str(preview["id"])),
+                        service.ConfirmationDecision(
+                            digest=preview["digest"], nonce=preview["nonce"], decision="reject"
+                        ),
+                        "synthetic-close-old-preview",
+                    )
+                    await db.commit()
+                async with maker() as db:
+                    view = await service.send_message(
+                        db,
+                        actor,
+                        cid,
+                        service.MessageCreate(
+                            client_id="synthetic-unfresh-id", content="Thử lại thao tác trước."
+                        ),
+                    )
+                    await db.commit()
+                    assert view["runs"][-1]["state"] == "halted", view["runs"][-1]
+                    run = await db.get(MimiRun, UUID(str(view["runs"][-1]["id"])))
+                    assert (
+                        run.error_code
+                        == "provider_contract_provider_revision_requires_current_run_selection"
+                    )
+                    assert len(view["change_sets"]) == 1
+                    assert view["receipts"] == []
+                    assert (await db.get(Task, ids[0])).priority is None
+                return
             async with maker() as db:
                 (await db.get(Task, ids[0])).body_md = "Concurrent independent change"
                 await db.commit()
