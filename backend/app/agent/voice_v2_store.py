@@ -766,23 +766,13 @@ class VoiceV2Store(VoiceStore):
                     and proposal[0] == COLLECTION_TOOL
                     and any(entry.needs_command_date for entry in proposal[1].entries)
                 ):
-                    # Legacy callers may omit the clock. Only the complete,
-                    # exact current turn from this run can supply a fallback.
-                    clocks = (
-                        await db.scalars(
-                            select(MimiEvent.created_at)
-                            .where(
-                                MimiEvent.run_id == parent.id,
-                                MimiEvent.kind.in_(("voice.turn", "voice.transcript")),
-                                MimiEvent.payload["segment"].astext == str(turn),
-                                MimiEvent.payload["partial"].astext == "false",
-                            )
-                            .limit(2)
-                        )
-                    ).all()
-                    if len(clocks) != 1 or clocks[0] is None or clocks[0].utcoffset() is None:
-                        return VoiceActionOutcome("rejected", "voice_turn_expired")
-                    command_at = clocks[0]
+                    # A saved turn establishes the segment, while its commit time
+                    # can be on a different civil date from the incoming speech.
+                    return VoiceActionOutcome(
+                        "needs_clarification",
+                        "voice_spoken_intent_unproven",
+                        subreason="activity_timing",
+                    )
                 tool, plan = await self._prepare(
                     db, conversation, parent, dek, proposal, epoch, command_at=command_at
                 )

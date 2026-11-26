@@ -3,13 +3,18 @@
 from __future__ import annotations
 
 import re
+from collections import deque
 from dataclasses import dataclass
+from datetime import datetime
 
 FAST_APPLY_MAX = 5
 SAMPLE_RATE = 16_000
 # A finite proof suffix; an older window can still bind if the retained part
 # contains signal. No audio values are retained, only sample-presence bits.
 SIGNAL_WINDOW_SAMPLES = 30 * SAMPLE_RATE
+# A second bound covers variable-size frames. Normal 40 ms capture needs 750
+# timestamps for the full sample window.
+MAX_OBSERVED_FRAMES = 2048
 
 
 def _offset_ns(value) -> int | None:
@@ -32,27 +37,49 @@ class SignalWindow:
     def __init__(self, floor=0):
         self.total = self.floor = floor
         self._presence = bytearray(SIGNAL_WINDOW_SAMPLES)
+        self._observed_frames: deque[tuple[int, int, datetime]] = deque(maxlen=MAX_OBSERVED_FRAMES)
 
-    def record(self, pcm):
+    def record(self, pcm, observed_at):
         flags = bytes(sample != 0 for sample in memoryview(pcm).cast("H"))
         index = self.total % SIGNAL_WINDOW_SAMPLES
         first = min(len(flags), SIGNAL_WINDOW_SAMPLES - index)
         self._presence[index : index + first] = flags[:first]
         if first != len(flags):
             self._presence[: len(flags) - first] = flags[first:]
-        self.total += len(flags)
+        end = self.total + len(flags)
+        self._observed_frames.append((self.total, end, observed_at))
+        self.total = end
+        while self._observed_frames[0][1] <= self.total - SIGNAL_WINDOW_SAMPLES:
+            self._observed_frames.popleft()
 
-    def contains(self, start, end):
+    def _first_signal(self, start, end):
         start = max(start, self.floor, self.total - SIGNAL_WINDOW_SAMPLES)
         end = min(end, self.total)
         if end <= start:
-            return False
+            return None
         index = start % SIGNAL_WINDOW_SAMPLES
         first = min(end - start, SIGNAL_WINDOW_SAMPLES - index)
-        return (
-            self._presence.find(b"\x01", index, index + first) != -1
-            or self._presence.find(b"\x01", 0, end - start - first) != -1
-        )
+        hit = self._presence.find(b"\x01", index, index + first)
+        if hit != -1:
+            return start + hit - index
+        hit = self._presence.find(b"\x01", 0, end - start - first)
+        return start + first + hit if hit != -1 else None
+
+    def contains(self, start, end):
+        return self._first_signal(start, end) is not None
+
+    def first_signal_observed_at(self, start, end) -> datetime | None:
+        # A lost prefix could have contained earlier signal on another date.
+        if not self._observed_frames or start < max(
+            self._observed_frames[0][0], self.total - SIGNAL_WINDOW_SAMPLES
+        ):
+            return None
+        first = self._first_signal(start, end)
+        if first is not None:
+            for _, frame_end, observed_at in self._observed_frames:
+                if first < frame_end:
+                    return observed_at
+        return None
 
 
 @dataclass(frozen=True)

@@ -8,20 +8,22 @@ from types import SimpleNamespace
 from uuid import uuid4
 
 import pytest
+from fastapi import HTTPException
 
-from app.agent import voice_bridge, voice_v2_bridge
+from app.agent import voice_bridge, voice_v2_bridge, voice_v2_intent, voice_v2_store
 from app.agent.task_collection import (
     PreparedCollection,
     PreparedEntry,
     TaskCommand,
+    freeze_collection,
     proposed_fields,
 )
 from app.agent.voice_protocol import setup
 from app.agent.voice_v2_bridge import VoiceV2Bridge
-from app.agent.voice_v2_intent import SpeechWindow, VoiceTurnBinding
+from app.agent.voice_v2_intent import SignalWindow, SpeechWindow, VoiceTurnBinding
 from app.agent.voice_v2_outcome import committed
 from app.agent.voice_v2_protocol import setup_v2
-from app.agent.voice_v2_store import VoiceContextChanged, VoiceSources
+from app.agent.voice_v2_store import VoiceContextChanged, VoiceSources, VoiceV2Store
 from app.core.settings import Settings
 
 PCM = b"\x01\x00" * 3200
@@ -775,7 +777,7 @@ def test_new_interruption_invalidates_an_earlier_unsent_playback_boundary(monkey
     asyncio.run(scenario())
 
 
-def test_voice_command_time_is_captured_once_at_accepted_speech_and_reset_on_new_epoch(monkeypatch):
+def test_voice_command_time_follows_each_accepted_speech_turn_and_resets_on_new_epoch(monkeypatch):
     async def scenario():
         first_start = datetime(2091, 4, 3, 16, 59, 59, tzinfo=UTC)
         clock = [first_start]
@@ -813,8 +815,8 @@ def test_voice_command_time_is_captured_once_at_accepted_speech_and_reset_on_new
         )
 
         async def action(socket, identity, *, base, at):
-            await audio(browser, socket)
             clock[0] = at
+            await audio(browser, socket)
             start, end, caption, terminal = speech("Fixture request.", base=base)
             socket.emit(start, end, caption)
             await browser.until("transcript")
@@ -833,10 +835,10 @@ def test_voice_command_time_is_captured_once_at_accepted_speech_and_reset_on_new
             await action(first, "two", base=0.2, at=second_start)
             assert command_times[-1] == (1, second_start)
 
-            # A captured VAD start without a tool must not become the new socket's clock.
+            # An unfinished turn cannot supply the new socket's clock.
+            clock[0] += timedelta(seconds=10)
             await audio(browser, first)
             start, _, caption = speech("Interrupted request.", base=0.4, outputs=False)
-            clock[0] += timedelta(seconds=10)
             first.emit(start, caption)
             await browser.until("transcript")
             first.emit({"goAway": {}})
@@ -851,3 +853,200 @@ def test_voice_command_time_is_captured_once_at_accepted_speech_and_reset_on_new
             assert await task == "voice_browser_disconnected"
 
     asyncio.run(scenario())
+
+
+@pytest.fixture
+def no_existing_collection_targets(monkeypatch):
+    async def empty_state(_db, ids):
+        assert not ids
+        return {}
+
+    monkeypatch.setattr("app.agent.task_collection.locked_state", empty_state)
+
+
+@pytest.mark.parametrize(
+    "mode", ["ordinary", "delayed_vad", "blocked_output", "held_mic", "late_signal"]
+)
+def test_pcm_clock_freezes_the_vietnam_date_across_delayed_vad(
+    monkeypatch, mode, no_existing_collection_targets
+):
+    async def scenario():
+        before = datetime(2026, 11, 26, 16, 59, 59, 900000, tzinfo=UTC)
+        after = before + timedelta(milliseconds=200)
+        clock = [before]
+        observed = []
+        blocked, release = asyncio.Event(), asyncio.Event()
+
+        class FixtureClock(datetime):
+            @classmethod
+            def now(cls, tz):
+                assert tz is UTC
+                return clock[0]
+
+        class HeldBrowser(Browser):
+            async def send_bytes(self, value):
+                blocked.set()
+                await release.wait()
+                await super().send_bytes(value)
+
+        class FreezingStore(Store):
+            async def act(self, turn, epoch, proposals, proof, sources, is_active, *, command_at):
+                _, candidate = voice_v2_store.voice_candidate(proposals, collection_enabled=True)
+                plan = await freeze_collection(
+                    None, candidate, covered_versions={}, command_at=command_at, now=clock[0]
+                )
+                observed.append((command_at, plan.entries[0].after["fields"]["due_on"]))
+                return await super().act(turn, epoch, proposals, proof, sources, is_active)
+
+        browser, live, store = HeldBrowser(), Live(), FreezingStore()
+
+        @asynccontextmanager
+        async def connect(_settings, *, run_id):
+            yield live
+
+        monkeypatch.setattr(voice_bridge, "connect_provider", connect)
+        monkeypatch.setattr(voice_v2_bridge, "datetime", FixtureClock)
+        bridge = VoiceV2Bridge(browser, store)
+        task = asyncio.create_task(
+            bridge.run(setup_v2(before, store.settings), None, before + timedelta(minutes=5))
+        )
+        try:
+            await browser.until("ready")
+            await live.sent.get()
+            base = 0.0
+            if mode == "blocked_output":
+                # Hold the outgoing audio of a distinct earlier turn at the browser.
+                await audio(browser, live)
+                live.emit(
+                    *speech("Earlier request.", outputs=False),
+                    {
+                        "serverContent": {
+                            "modelTurn": {
+                                "parts": [
+                                    {
+                                        "inlineData": {
+                                            "mimeType": "audio/pcm;rate=24000",
+                                            "data": "AQA=",
+                                        }
+                                    }
+                                ]
+                            },
+                            "turnComplete": True,
+                        }
+                    },
+                )
+                await asyncio.wait_for(blocked.wait(), timeout=2)
+                base = 0.2
+
+            if mode == "held_mic":
+                # Observe PCM at browser receive before its provider send can complete.
+                async with bridge.provider_lock:
+                    await browser.inbound.put({"type": "websocket.receive", "bytes": PCM})
+                    async with asyncio.timeout(2):
+                        while bridge.input_bytes < len(PCM):
+                            await asyncio.sleep(0)
+                    clock[0] = after
+                frame = await asyncio.wait_for(live.sent.get(), timeout=2)
+                assert "audio" in frame["realtimeInput"]
+            elif mode == "late_signal":
+                # A VAD start in leading silence cannot date the later audible frame.
+                await audio(browser, live, bytes(len(PCM) // 2))
+                clock[0] = after
+                await audio(browser, live, PCM[: len(PCM) // 2])
+            else:
+                await audio(browser, live)
+
+            start, end, caption, terminal = speech("Fixture task request.", base=base)
+            if mode == "delayed_vad":
+                clock[0] = after
+            live.emit(start, end, caption, proposal("clock-test", ["Fixture task"]), terminal)
+            if mode == "blocked_output":
+                clock[0] = after
+                release.set()
+            assert (await browser.until("action_updated"))["status"] == "applied"
+            expected = (after, "2026-11-27") if mode == "late_signal" else (before, "2026-11-26")
+            assert observed == [expected]
+            assert len(store.actions) == 1
+        finally:
+            release.set()
+            await browser.inbound.put({"type": "websocket.disconnect"})
+            assert await task == "voice_browser_disconnected"
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("explicit_schedule", [False, True], ids=["default-date", "absolute-date"])
+def test_store_does_not_infer_a_command_date_from_the_settle_clock(
+    monkeypatch, explicit_schedule, no_existing_collection_targets
+):
+    async def scenario():
+        settled = datetime(2026, 11, 26, 17, 0, 0, 100000, tzinfo=UTC)
+        frozen_dates = []
+
+        class StoreSession:
+            async def execute(self, _query):
+                pass
+
+            async def scalar(self, _query):
+                return None
+
+            async def scalars(self, _query):
+                return SimpleNamespace(all=lambda: [settled])
+
+        @asynccontextmanager
+        async def factory():
+            yield StoreSession()
+
+        store = VoiceV2Store(
+            factory, Settings(mimi_collection_enabled=True), None, uuid4(), uuid4()
+        )
+        prepare = store._prepare
+
+        async def boundary(_db):
+            return (
+                SimpleNamespace(id=store.conversation_id, dek_wrapped=b"fixture"),
+                SimpleNamespace(id=store.run_id, execution_lease={"last_turn": 1}),
+            )
+
+        async def freeze_then_stop(*args, **kwargs):
+            _, plan = await prepare(*args, **kwargs)
+            frozen_dates.append(plan.entries[0].after["fields"]["due_on"])
+            raise HTTPException(409, "fixture_stop_before_commit")
+
+        monkeypatch.setattr(store, "boundary", boundary)
+        monkeypatch.setattr(store, "_prepare", freeze_then_stop)
+        monkeypatch.setattr(voice_v2_store.crypto, "unwrap_dek", lambda _: b"fixture")
+        fields = {"title": "Fixture task"}
+        if explicit_schedule:
+            fields.update(due_precision="date", due_on="2026-11-29", due_at=None)
+        calls = (
+            ("task.collection_candidate.v1", {"entries": [{"action": "create", "fields": fields}]}),
+        )
+        binding = VoiceTurnBinding(1, 1, ("fixture-tool",), 10, 150)
+        outcome = await store.act(1, 1, calls, binding, VoiceSources(), lambda: True)
+        if explicit_schedule:
+            assert frozen_dates == ["2026-11-29"] and outcome.reason == "voice_plan_rejected"
+        else:
+            assert not frozen_dates
+            assert (
+                outcome.status == "needs_clarification" and outcome.subreason == "activity_timing"
+            )
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("limit", ["samples", "frames"])
+def test_speech_timestamp_window_does_not_guess_from_a_retained_suffix(monkeypatch, limit):
+    monkeypatch.setattr(voice_v2_intent, "SIGNAL_WINDOW_SAMPLES", 4 if limit == "samples" else 8)
+    monkeypatch.setattr(voice_v2_intent, "MAX_OBSERVED_FRAMES", 4 if limit == "samples" else 2)
+    before = datetime(2026, 11, 26, 16, 59, 59, tzinfo=UTC)
+    after = before + timedelta(seconds=10)
+    window = SignalWindow(16_000)  # An offset timeline carried across a native resume.
+    assert window.first_signal_observed_at(15_999, 16_000) is None
+    window.record(b"\x01\x00" * 2, before)
+    window.record(b"\x00\x00" * 2, before)
+    window.record(b"\x00\x00\x01\x00", after)
+    assert window.contains(16_000, 16_006)
+    assert window.first_signal_observed_at(16_000, 16_006) is None
+    assert window.first_signal_observed_at(16_002, 16_006) == after
+    assert window.first_signal_observed_at(16_002, 16_005) is None

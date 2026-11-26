@@ -82,7 +82,7 @@ class VoiceV2Bridge:
         self.browser_lock = asyncio.Lock()
         self.provider_lock = asyncio.Lock()
         self.stopping = asyncio.Event()
-        self.outbound = asyncio.Queue(maxsize=4)
+        self.outbound: asyncio.Queue[tuple[bytes, datetime] | None] = asyncio.Queue(maxsize=4)
         self.close_reason = None
         self.ready = self.online = self.muted = self.reconnecting = False
         self.connected = False
@@ -215,7 +215,7 @@ class VoiceV2Bridge:
                             if self.outbound.full():
                                 self.speech.uncertain = True
                             else:
-                                self.outbound.put_nowait(data)
+                                self.outbound.put_nowait((data, datetime.now(UTC)))
                     continue
                 raw = event.get("text")
                 if not isinstance(raw, str) or len(raw) > 256:
@@ -241,7 +241,7 @@ class VoiceV2Bridge:
                     if self.muted:
                         self._clear_audio()
                         if self.online:
-                            self.outbound.put_nowait(b"")
+                            self.outbound.put_nowait(None)
                     await self.browser_send({"type": "muted", "muted": self.muted})
                 else:
                     return self._close("voice_browser_message_forbidden")
@@ -260,7 +260,7 @@ class VoiceV2Bridge:
                 return False
             if mic and time.monotonic() >= self.authority_until:
                 raise VoiceError("voice_authority_expired")
-            if audio and self.muted:
+            if audio is not None and self.muted:
                 return False
             if skip_cancelled:
                 if self.output_fenced:
@@ -280,8 +280,8 @@ class VoiceV2Bridge:
             try:
                 async with asyncio.timeout(3):
                     await socket.send(encoded(value))
-                if audio:
-                    self.signal.record(audio)
+                if audio is not None:
+                    self.signal.record(*audio)
                     self.forwarded_ms = self.signal.total * 1000 // SAMPLE_RATE
             except _DROPS as error:
                 if self.ready and _is_language_hint_rejection(error):
@@ -313,10 +313,11 @@ class VoiceV2Bridge:
 
     async def _mic_to_provider(self, socket):
         while True:
-            data = await self.outbound.get()
-            if data:
+            audio = await self.outbound.get()
+            if audio is not None:
                 if self.muted:
                     continue
+                data, _ = audio
                 value = {
                     "audio": {
                         "mimeType": "audio/pcm;rate=16000",
@@ -325,7 +326,7 @@ class VoiceV2Bridge:
                 }
             else:
                 value = {"audioStreamEnd": True}
-            await self._provider_write(socket, {"realtimeInput": value}, mic=True, audio=data)
+            await self._provider_write(socket, {"realtimeInput": value}, mic=True, audio=audio)
 
     async def _tool_response(self, socket, identity, wire, result):
         await self._provider_write(
@@ -891,10 +892,13 @@ class VoiceV2Bridge:
                 self.activity_serial += 1
                 if self.awaiting_provider_boundary or self.speech.start_ms is not None:
                     self.epoch_ambiguous = True
-            had_start = self.speech.start_ms is not None
+            had_end = self.speech.end_sample is not None
             self.speech.activity(activity, self.forwarded_ms)
-            if not had_start and self.speech.start_ms is not None:
-                self.command_at = datetime.now(UTC)
+            start, end = self.speech.start_sample, self.speech.end_sample
+            if not had_end and start is not None and end is not None and not self.speech.uncertain:
+                # Approximate speech timing from a trusted server receipt of the
+                # first corroborating PCM frame in the accepted VAD interval.
+                self.command_at = self.signal.first_signal_observed_at(start, end)
             if self.speech.conflicted:
                 self.epoch_ambiguous = True
             self._arm_action()

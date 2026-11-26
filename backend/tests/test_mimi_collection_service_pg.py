@@ -355,9 +355,9 @@ def test_existing_frozen_undated_create_and_its_exact_receipt_replay(pg_dsn):
     asyncio.run(scenario())
 
 
-@pytest.mark.parametrize("use_activity_clock", [True, False])
-def test_voice_task_store_freezes_current_turn_and_replays_one_receipt(
-    pg_dsn, monkeypatch, use_activity_clock
+@pytest.mark.parametrize("has_speech_time", [True, False])
+def test_voice_task_store_requires_speech_time_for_default_date_and_replays_one_receipt(
+    pg_dsn, monkeypatch, has_speech_time
 ):
     async def scenario():
         engine = create_async_engine(async_postgres_url(pg_dsn))
@@ -385,7 +385,7 @@ def test_voice_task_store_freezes_current_turn_and_replays_one_receipt(
                 await db.flush()
                 for turn, timestamp in (
                     (1, command_at - timedelta(days=1)),
-                    (2, after_midnight if use_activity_clock else command_at),
+                    (2, after_midnight),
                 ):
                     db.add(
                         MimiEvent(
@@ -421,14 +421,30 @@ def test_voice_task_store_freezes_current_turn_and_replays_one_receipt(
             }
             calls = ((collection.COLLECTION_CANDIDATE_TOOL, arguments),)
             binding = VoiceTurnBinding(1, 2, ("synthetic-tool",), 1, 10)
-            when = command_at if use_activity_clock else None
             outcome = await store.act(
-                2, 1, calls, binding, VoiceSources(), lambda: True, command_at=when
+                2,
+                1,
+                calls,
+                binding,
+                VoiceSources(),
+                lambda: True,
+                command_at=command_at if has_speech_time else None,
             )
+            if not has_speech_time:
+                assert outcome.status == "needs_clarification"
+                assert outcome.subreason == "activity_timing" and outcome.receipt_id is None
+                async with maker() as db:
+                    assert (
+                        await db.scalar(
+                            select(MimiRun.id).where(
+                                MimiRun.execution_lease["voice_parent_run"].astext == str(parent.id)
+                            )
+                        )
+                        is None
+                    )
+                return
             assert outcome.status == "applied" and outcome.receipt_id
-            replay = await store.act(
-                2, 1, calls, binding, VoiceSources(), lambda: True, command_at=when
-            )
+            replay = await store.act(2, 1, calls, binding, VoiceSources(), lambda: True)
             assert replay == outcome
             async with maker() as db:
                 receipt = await db.get(MimiExecutionReceipt, UUID(outcome.receipt_id))
