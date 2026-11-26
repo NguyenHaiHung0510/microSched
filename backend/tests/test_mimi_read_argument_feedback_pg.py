@@ -5,6 +5,7 @@ import json
 from uuid import UUID, uuid4
 
 import pytest
+from fastapi import HTTPException
 from langgraph.checkpoint.memory import InMemorySaver
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
@@ -199,6 +200,130 @@ def test_missing_members_corrected_next_turn_materializes_preview_without_domain
                 assert set((await db.get(MimiRun, run_id)).source_versions) == {
                     f"task:{tid}" for tid in ids
                 }
+        finally:
+            if cid:
+                await cleanup(maker, cid, ids)
+            await engine.dispose()
+
+    asyncio.run(scenario(), loop_factory=selector_loop_factory)
+
+
+@pytest.mark.usefixtures("local_sync_contract")
+def test_chat_uses_fresh_exact_id_for_review_then_confirm_rechecks_cas(pg_dsn, monkeypatch):
+    monkeypatch.setenv("MIMI_COLLECTION_ENABLED", "1")
+    monkeypatch.setenv("MIMI_RUNNER", "current")
+    monkeypatch.setenv("MIMI_ROUTE_MODEL", ADMITTED_MODEL)
+    get_settings.cache_clear()
+
+    async def scenario():
+        engine = create_async_engine(async_postgres_url(pg_dsn))
+        maker = async_sessionmaker(engine, expire_on_commit=False)
+        actor = auth()
+        cid, ids = None, []
+        seen = []
+        monkeypatch.setattr(service, "get_sessionmaker", lambda: maker)
+
+        async def model(messages, **kwargs):
+            seen.append(messages)
+            if len(seen) == 1:
+                outcome = ToolRequests(
+                    requests=(
+                        ToolRequest(
+                            call_id="inspect-exact",
+                            name="task.inspect_batch.v1",
+                            arguments={"ids": [str(ids[0])]},
+                        ),
+                    )
+                )
+            elif len(seen) == 2:
+                read = json.loads(messages[-1]["content"])
+                assert [r["id"] for r in read["rows"]] == [str(ids[0])]
+                outcome = ToolRequests(
+                    requests=(
+                        ToolRequest(
+                            call_id="freeze-exact",
+                            name=SELECTION_TOOL,
+                            arguments={
+                                "intent": "Edit the specifically identified Task",
+                                "variants_considered": [str(ids[0])],
+                                "explicitly_named_subset": True,
+                                "members": [
+                                    {
+                                        "id": str(ids[0]),
+                                        "classification": "included",
+                                        "reason": "Matches the proven Task ID",
+                                    }
+                                ],
+                            },
+                        ),
+                    )
+                )
+            else:
+                selection = json.loads(messages[-1]["content"])["selection"]
+                assert len(seen) == 3 and selection["explicitly_named_subset"]
+                (member,) = selection["members"]
+                outcome = PreviewCandidate(
+                    tool=COLLECTION_CANDIDATE_TOOL,
+                    arguments={
+                        "selection_id": selection["selection_id"],
+                        "entries": [
+                            {
+                                "id": member["id"],
+                                "action": "edit",
+                                "expected_collection_version": member["collection_version"],
+                                "fields": {"priority": "p1"},
+                            }
+                        ],
+                    },
+                )
+            return AgentCompletion(outcome, "synthetic-exact", {"cost": 0}, "Synthetic", None)
+
+        monkeypatch.setattr(service, "openrouter_complete", model)
+        try:
+            async with maker() as db:
+                cid = (await service.create_conversation(db, actor, service.ConversationCreate()))[
+                    "id"
+                ]
+                tasks = [Task(title="Same synthetic title"), Task(title="Same synthetic title")]
+                db.add_all(tasks)
+                await db.flush()
+                ids = [task.id for task in tasks]
+                await db.commit()
+            async with maker() as db:
+                view = await service.send_message(
+                    db,
+                    actor,
+                    cid,
+                    service.MessageCreate(
+                        client_id="synthetic-exact-id",
+                        content=f"Đổi ưu tiên Task {ids[0]} thành p1.",
+                    ),
+                )
+                await db.commit()
+                (preview,) = view["change_sets"]
+                (entry,) = preview["operation"]["args"]["entries"]
+                assert entry["id"] == str(ids[0])
+                assert entry["before"]["fields"]["due_precision"] == "none"
+                assert entry["after"]["fields"]["due_precision"] == "none"
+            async with maker() as db:
+                (await db.get(Task, ids[0])).body_md = "Concurrent independent change"
+                await db.commit()
+            async with maker() as db:
+                with pytest.raises(HTTPException, match="task_collection_source_stale"):
+                    await service.confirm_change_set(
+                        db,
+                        actor,
+                        UUID(str(preview["id"])),
+                        service.ConfirmationDecision(
+                            digest=preview["digest"], nonce=preview["nonce"], decision="confirm"
+                        ),
+                        "synthetic-exact-id-cas",
+                    )
+            async with maker() as db:
+                tasks = [await db.get(Task, task) for task in ids]
+                assert all(task.priority is None for task in tasks)
+                view = await service.conversation_view(db, actor, cid)
+                assert view["receipts"] == []
         finally:
             if cid:
                 await cleanup(maker, cid, ids)

@@ -33,7 +33,7 @@ from app.agent.loop import (
     duplicate_read_feedback,
     finalization_messages,
     messages_final_only,
-    restored_candidate_final_reason,
+    restored_final_reason,
     validate_fanout,
 )
 from app.agent.openrouter import (
@@ -270,6 +270,8 @@ async def run_langgraph(
             raise RouteContractError("model_violated_final_no_tools")
         feedback = validate_fanout(completion.outcome)
         if feedback is not None:
+            if frame["messages"] and frame["messages"][-1] == feedback:
+                frame["final_reason"] = "read_arguments_no_progress"
             frame["messages"].append(feedback)
             return {"phase": "model", "turn": turn, "step": state["step"] + 1}
         allowance = max(0, limits.max_tool_calls - state["tool_calls"])
@@ -481,7 +483,7 @@ async def run_langgraph(
         ):
             raise RouteContractError("mimi_langgraph_restore_frame_invalid")
         frame["messages"] = list(restored.messages)
-        frame["final_reason"] = restored_candidate_final_reason(restored.messages)
+        frame["final_reason"] = restored_final_reason(restored.messages)
         frame["progress"] = ReadProgress(restored.messages)
         frame["seen_calls"] = set(restored.seen_calls)
         frame["last_completion"] = restored.last_completion

@@ -99,6 +99,34 @@ def test_invalid_read_schema_feedback_is_generic_bounded_and_not_a_read(
     update.assert_not_awaited()
 
 
+def test_task_query_feedback_names_safe_repairs_and_stops_unchanged_requests(run_runner):
+    marker = "synthetic-unsupported-order"
+    execute = AsyncMock()
+    seen = []
+
+    async def invoke(messages, turn):
+        seen.append(turn)
+        if turn > 1:
+            assert marker not in json.dumps(messages)
+        if messages_final_only(messages):
+            assert "read_arguments_no_progress" in messages[-1]["content"]
+            return completion(AssistantText(text="Chưa đọc được Task vì tham số chưa hợp lệ."))
+        if turn == 2:
+            feedback = json.loads(messages[-1]["content"])["error"]["message"]
+            assert "Omit sort" in feedback and "2–120 characters, or null" in feedback
+        return completion(
+            ToolRequests(
+                requests=(
+                    request("task.query.v1", {"sort": marker, "filter": {"title_contains": "x"}}),
+                )
+            )
+        )
+
+    result = run_runner(invoke, execute, turns=6)
+    assert seen == [1, 2, 3] and result.tool_calls == 0
+    execute.assert_not_awaited()
+
+
 def test_missing_members_then_corrected_batch_reuses_unexecuted_sibling_and_previews(run_runner):
     tid = str(uuid4())
     query_args = {"filter": {"title_contains": "synthetic"}}

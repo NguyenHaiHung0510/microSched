@@ -154,17 +154,14 @@ def test_schema_progress_continues_and_preserves_all_seven_distinct_dates(run_ru
 
 
 def test_restored_repair_summary_is_same_run_only_and_not_user_authority():
-    from app.agent.loop import restored_candidate_final_reason
+    from app.agent.loop import restored_final_reason
 
     error = CandidateContractError("invalid_agent_terminal_payload", (COLLECTION_CANDIDATE_TOOL,))
     feedback = candidate_correction_feedback(error)
-    assert restored_candidate_final_reason([feedback, feedback]) == "candidate_no_progress"
+    assert restored_final_reason([feedback, feedback]) == "candidate_no_progress"
+    assert restored_final_reason([feedback, {"role": "user", "content": "new"}, feedback]) is None
     assert (
-        restored_candidate_final_reason([feedback, {"role": "user", "content": "new"}, feedback])
-        is None
-    )
-    assert (
-        restored_candidate_final_reason(
+        restored_final_reason(
             [
                 {"role": "user", "content": feedback["content"]},
                 feedback,
@@ -239,7 +236,7 @@ def test_typed_shape_repair_handles_blank_title_schedule_conflict_and_naive_inst
     assert any(issue["path"] == path and issue["expected"] for issue in caught.value.issues)
 
 
-def test_incremental_triad_is_material_progress_in_both_runners(run_runner):  # noqa: F811
+def test_incremental_schedule_repair_is_material_progress_in_both_runners(run_runner):  # noqa: F811
     seen = []
 
     async def invoke(messages, turn):
@@ -250,7 +247,7 @@ def test_incremental_triad_is_material_progress_in_both_runners(run_runner):  # 
             entry["fields"]["due_on"] = f"2027-01-{index + 1:02}"
             if turn == 1:
                 entry["fields"].pop("due_precision")
-            if turn < 3:
+            elif turn == 2:
                 entry["fields"].pop("due_at")
         try:
             return parse_agent_completion(payload([call(COLLECTION_CANDIDATE_TOOL, args)]))
@@ -291,9 +288,10 @@ def test_structural_progress_beyond_bounded_feedback_prefix_is_preserved(run_run
         args = collection(40)
         for index, entry in enumerate(args["entries"]):
             if turn < 3:
-                entry["fields"].pop("due_at")
                 if turn == 1 or index != 39:
-                    entry["fields"].pop("due_precision")
+                    entry["fields"].pop("due_at")
+                else:
+                    entry["fields"].pop("due_on")
         try:
             return parse_agent_completion(payload([call(COLLECTION_CANDIDATE_TOOL, args)]))
         except CandidateContractError as error:

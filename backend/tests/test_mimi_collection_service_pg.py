@@ -18,12 +18,15 @@ from app.agent.contracts import ChangeOperation, FrozenChangeSet
 from app.agent.models import (
     MimiChangeSet,
     MimiConversation,
+    MimiEvent,
     MimiEvidence,
     MimiExecutionReceipt,
     MimiNotificationIntent,
     MimiRefreshMarker,
     MimiRun,
 )
+from app.agent.voice_v2_intent import VoiceTurnBinding
+from app.agent.voice_v2_store import VoiceSources, VoiceV2Store
 from app.core import crypto as master_crypto
 from app.core.database_urls import async_postgres_url
 from app.core.settings import get_settings
@@ -259,11 +262,184 @@ def test_confirm_receipt_idempotency_unknown_recovery_and_versioned_undo(pg_dsn)
                 await db.commit()
                 assert undo["result"]["count"] == 2
                 assert all(
-                    t.priority is None and t.body_md == "Không mất nội dung"
+                    t.priority is None
+                    and t.body_md == "Không mất nội dung"
+                    and t.due_precision == "none"
+                    and t.due_on is None
+                    and t.due_at is None
                     for t in (await db.scalars(select(Task).where(Task.id.in_(ids)))).all()
                 )
         finally:
             await cleanup(maker, cid, ids)
+            await engine.dispose()
+
+    asyncio.run(scenario())
+
+
+def test_existing_frozen_undated_create_and_its_exact_receipt_replay(pg_dsn):
+    async def scenario():
+        engine = create_async_engine(async_postgres_url(pg_dsn))
+        maker = async_sessionmaker(engine, expire_on_commit=False)
+        actor = auth()
+        cid, task_id = None, uuid7()
+        try:
+            async with maker() as db:
+                cid = (await service.create_conversation(db, actor, service.ConversationCreate()))[
+                    "id"
+                ]
+                conv = await db.get(MimiConversation, cid)
+                expires = datetime.now(UTC) + timedelta(minutes=15)
+                run = MimiRun(
+                    id=uuid7(),
+                    conversation_id=cid,
+                    generation=conv.generation,
+                    state="waiting_confirmation",
+                    deadline=expires,
+                    execution_lease={"capabilities": [collection.COLLECTION_TOOL]},
+                    source_versions={},
+                )
+                conv.generation += 1
+                db.add(run)
+                await db.flush()
+                command = collection.TaskCommand(action="create", fields={"title": "Historical"})
+                plan = collection.PreparedCollection(
+                    selection_id=None,
+                    entries=(
+                        collection.PreparedEntry(
+                            id=task_id,
+                            command=command,
+                            before=None,
+                            after={
+                                "fields": collection.proposed_fields(command, None),
+                                "children": [],
+                                "deleted_at": None,
+                            },
+                            reminder_effect={"action": "none", "before": None},
+                        ),
+                    ),
+                )
+                change, _ = service.freeze_change_set_row(
+                    cid,
+                    run.id,
+                    crypto.unwrap_dek(conv.dek_wrapped),
+                    collection.COLLECTION_TOOL,
+                    plan.model_dump(mode="json"),
+                    expires,
+                    "synthetic-pre-followup",
+                )
+                await service.add_preview_notice(
+                    db, conv, run.id, crypto.unwrap_dek(conv.dek_wrapped), "Synthetic preview."
+                )
+                db.add(change)
+                await db.commit()
+                decision = service.ConfirmationDecision(
+                    digest=change.digest_sha256, nonce=change.nonce, decision="confirm"
+                )
+            key = "synthetic-historical-create-once"
+            async with maker() as db:
+                receipt = await service.confirm_change_set(db, actor, change.id, decision, key)
+                await db.commit()
+            async with maker() as db:
+                same = await service.confirm_change_set(db, actor, change.id, decision, key)
+                assert same == receipt
+                undo = await service.prepare_receipt_undo(db, actor, UUID(str(receipt["id"])))
+                assert undo["change_sets"][-1]["state"] == "pending"
+                task = await db.get(Task, task_id)
+                assert (task.due_precision, task.due_on, task.due_at) == ("none", None, None)
+                assert task.deleted_at is None
+        finally:
+            if cid is not None:
+                await cleanup(maker, cid, [task_id])
+            await engine.dispose()
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("use_activity_clock", [True, False])
+def test_voice_task_store_freezes_current_turn_and_replays_one_receipt(
+    pg_dsn, monkeypatch, use_activity_clock
+):
+    async def scenario():
+        engine = create_async_engine(async_postgres_url(pg_dsn))
+        maker = async_sessionmaker(engine, expire_on_commit=False)
+        actor = auth()
+        cid, task_id = None, None
+        try:
+            command_at = datetime(2026, 11, 26, 16, 59, tzinfo=UTC)
+            after_midnight = command_at + timedelta(minutes=1)
+            async with maker() as db:
+                cid = (await service.create_conversation(db, actor, service.ConversationCreate()))[
+                    "id"
+                ]
+                conversation = await db.get(MimiConversation, cid)
+                parent = MimiRun(
+                    id=uuid7(),
+                    conversation_id=cid,
+                    generation=conversation.generation,
+                    state="running",
+                    deadline=datetime.now(UTC) + timedelta(minutes=15),
+                    execution_lease={"last_turn": 2},
+                )
+                conversation.generation += 1
+                db.add(parent)
+                await db.flush()
+                for turn, timestamp in (
+                    (1, command_at - timedelta(days=1)),
+                    (2, after_midnight if use_activity_clock else command_at),
+                ):
+                    db.add(
+                        MimiEvent(
+                            run_id=parent.id,
+                            sequence=turn,
+                            kind="voice.turn",
+                            payload={"segment": turn, "partial": False},
+                            created_at=timestamp,
+                        )
+                    )
+                await db.commit()
+            store = VoiceV2Store(maker, get_settings(), actor, cid, parent.id)
+
+            # The bridge and auth lifecycle have their own fixtures. Here the
+            # store consumes the already-admitted turn and uses real PG/Confirm.
+            async def bound(db):
+                return await db.get(MimiConversation, cid), await db.get(MimiRun, parent.id)
+
+            monkeypatch.setattr(store, "boundary", bound)
+            arguments = {
+                "entries": [
+                    {
+                        "action": "create",
+                        "fields": {
+                            "title": "Voice store midnight",
+                            "status": "completed",
+                            "due_precision": "none",
+                            "due_on": None,
+                            "due_at": None,
+                        },
+                    }
+                ]
+            }
+            calls = ((collection.COLLECTION_CANDIDATE_TOOL, arguments),)
+            binding = VoiceTurnBinding(1, 2, ("synthetic-tool",), 1, 10)
+            when = command_at if use_activity_clock else None
+            outcome = await store.act(
+                2, 1, calls, binding, VoiceSources(), lambda: True, command_at=when
+            )
+            assert outcome.status == "applied" and outcome.receipt_id
+            replay = await store.act(
+                2, 1, calls, binding, VoiceSources(), lambda: True, command_at=when
+            )
+            assert replay == outcome
+            async with maker() as db:
+                receipt = await db.get(MimiExecutionReceipt, UUID(outcome.receipt_id))
+                assert receipt.result["count"] == 1
+                task_id = UUID(receipt.result["task_ids"][0])
+                task = await db.get(Task, task_id)
+                assert task.due_on.isoformat() == "2026-11-26"
+                assert task.status == "completed" and task.completed_at is not None
+        finally:
+            if cid is not None:
+                await cleanup(maker, cid, [task_id] if task_id else [])
             await engine.dispose()
 
     asyncio.run(scenario())

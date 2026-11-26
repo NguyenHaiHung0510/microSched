@@ -2102,6 +2102,7 @@ async def send_message(
     record_user_message: bool = True,
     parent_run_id: UUID | None = None,
 ) -> dict[str, Any]:
+    command_at = datetime.now(UTC)
     conversation = await _conversation(db, auth, conversation_id, lock=True)
     from app.agent.voice_store import guard_voice_for_text
 
@@ -2168,6 +2169,7 @@ async def send_message(
         ):
             raise _conflict("mimi_run_resume_source_missing_or_changed")
         resumed_current_message_id = resumed_source.id
+        command_at = resumed_source.created_at
 
     if settings.mimi_context_v1_enabled and settings.mimi_live_provider_enabled:
         provider_history: list[dict[str, str]] = []
@@ -2274,6 +2276,7 @@ async def send_message(
     observed_pending_digest = observed_pending[0].digest_sha256 if observed_pending else None
 
     now = datetime.now(UTC)
+    legacy_create_revision = force_task_tool and not settings.mimi_revision_collection
     if settings.is_production and not settings.mimi_live_provider_enabled:
         raise HTTPException(status_code=503, detail="mimi_live_route_not_enabled")
     # Demand reads supply complete count/filter/inspection coverage. Recent
@@ -2300,7 +2303,11 @@ async def send_message(
             (
                 *sorted(READ_TOOLS - {SELECTION_TOOL} - CALENDAR_READ_TOOLS),
                 *(sorted(CALENDAR_READ_TOOLS) if settings.mimi_calendar_read_enabled else ()),
-                CREATE_CANDIDATE_TOOL,
+                *(
+                    (CREATE_CANDIDATE_TOOL,)
+                    if not settings.mimi_collection_enabled or legacy_create_revision
+                    else ()
+                ),
                 *(
                     (
                         SELECTION_TOOL,
@@ -2374,6 +2381,7 @@ async def send_message(
     if record_user_message:
         db.add(
             MimiMessage(
+                created_at=command_at,
                 conversation_id=conversation.id,
                 run_id=run_id,
                 client_id=payload.client_id,
@@ -2441,6 +2449,8 @@ async def send_message(
                 pending_draft_content=pending_draft_content,
                 working_history=working_history.metadata(checkpoint_frontier),
                 preview_lifecycle=lifecycle,
+                command_at=command_at,
+                include_legacy_create=legacy_create_revision,
             )
             # Exercise the same serialized contract and selected cap as the
             # eventual provider dispatch, including tool/schema/output reserve.
@@ -2551,6 +2561,8 @@ async def send_message(
                 selection_context=safe_selection_context,
                 working_history=working_history.metadata(conversation.context_frontier_sequence),
                 preview_lifecycle=lifecycle,
+                command_at=command_at,
+                include_legacy_create=legacy_create_revision,
             )
         except ValueError as error:
             run.state = "budget_exceeded"
@@ -3508,6 +3520,16 @@ async def send_message(
                     "model": last.model if last else None,
                 }
                 if isinstance(outcome, PreviewCandidate):
+                    if outcome.tool not in lease.capabilities:
+                        if (
+                            outcome.tool == CREATE_CANDIDATE_TOOL
+                            and force_task_tool
+                            and settings.mimi_revision_collection
+                        ):
+                            raise RouteContractError(
+                                "provider_revision_must_return_collection_tool"
+                            )
+                        raise RouteContractError("preview_candidate_tool_not_leased")
                     if outcome.tool == COLLECTION_CANDIDATE_TOOL:
                         if not settings.mimi_collection_enabled:
                             raise RouteContractError("mimi_collection_feature_disabled")
@@ -3518,9 +3540,7 @@ async def send_message(
                             if (
                                 force_task_tool and settings.mimi_revision_collection
                             ) or settings.mimi_working_projection_enabled:
-                                # A prior selection is context, not current-run read authority.
-                                # persist_selection already binds a new event to this run's
-                                # authenticated versioned read receipts; keep that seam intact.
+                                # Even a known ID needs fresh read provenance in this run.
                                 current_selection = await db.scalar(
                                     select(MimiEvent.id).where(
                                         MimiEvent.run_id == run_id,
@@ -3537,7 +3557,9 @@ async def send_message(
                                 db, conversation.id, candidate.selection_id, dek
                             )
                             bound = covered_versions(selection, ids)
-                        prepared = await freeze_collection(db, candidate, covered_versions=bound)
+                        prepared = await freeze_collection(
+                            db, candidate, covered_versions=bound, command_at=command_at
+                        )
                         completion = ProviderCompletion(
                             kind="collection",
                             task=None,

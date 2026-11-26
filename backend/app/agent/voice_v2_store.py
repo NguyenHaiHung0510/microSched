@@ -49,7 +49,12 @@ from app.agent.tools.calendar_reads import (
     calendar_bindings_current,
     calendar_result_bindings,
 )
-from app.agent.tools.registry import CREATE_CANDIDATE_TOOL, execute_read_tool
+from app.agent.tools.registry import (
+    CREATE_CANDIDATE_TOOL,
+    TaskReadArgumentsInvalid,
+    execute_read_tool,
+    read_argument_guidance,
+)
 from app.agent.voice_preferences import voice_preference
 from app.agent.voice_protocol import MAX_TOOL_BYTES, VoiceError, encoded
 from app.agent.voice_store import VoiceStore
@@ -68,10 +73,12 @@ VOICE_MANUAL_WAKE_KEY = "mimi_voice_manual_confirm_parent"
 def _plan_subreason(error):
     if error.args == ("voice_single_proposal_required",):
         return "multiple_proposals"
-    if isinstance(error, ValidationError) and all(
-        item["type"] == "missing" for item in error.errors(include_input=False)
-    ):
-        return "insufficient_data"
+    if isinstance(error, ValidationError):
+        kinds = {item["type"] for item in error.errors(include_input=False)}
+        if kinds == {"missing"}:
+            return "insufficient_data"
+        if kinds & {"task_schedule_invalid", "task_due_triad_must_be_complete"}:
+            return "invalid_schedule"
     return "invalid_shape"
 
 
@@ -503,13 +510,36 @@ class VoiceV2Store(VoiceStore):
                     result = await execute_voice_read(db, name, arguments, settings=self.settings)
             except SelectionCorrection as error:
                 result = error.feedback()
+            except (TaskReadArgumentsInvalid, ValidationError) as error:
+                guidance = (
+                    error.guidance
+                    if isinstance(error, TaskReadArgumentsInvalid)
+                    else read_argument_guidance(name, error)
+                )
+                result = {
+                    "error": {
+                        "code": "voice_read_arguments_invalid",
+                        "message": f"No Task data was read. {guidance} Change the arguments.",
+                    },
+                    "coverage": "unavailable",
+                }
             except ValueError:
                 result = {
-                    "error": {"code": "voice_read_arguments_invalid"},
+                    "error": {
+                        "code": "voice_read_arguments_invalid",
+                        "message": "No data was read. Check the leased arguments before retrying.",
+                    },
                     "coverage": "unavailable",
                 }
             if len(encoded(result).encode()) > MAX_TOOL_BYTES:
-                result = {"error": {"code": "voice_result_limit"}, "coverage": "unavailable"}
+                result = {
+                    "error": {
+                        "code": "voice_result_limit",
+                        "message": "Use a smaller page or projection. Restart with cursor:null "
+                        "if you change the query. This result supplies no coverage.",
+                    },
+                    "coverage": "unavailable",
+                }
             updated = sources.plus(name, arguments, result)
             sequence = await _append_event(
                 db,
@@ -593,7 +623,7 @@ class VoiceV2Store(VoiceStore):
         )
         return plan, not original_has_effect
 
-    async def _prepare(self, db, conversation, parent, dek, proposal, epoch):
+    async def _prepare(self, db, conversation, parent, dek, proposal, epoch, *, command_at):
         tool, args = proposal
         if tool == TOOL_VERSION:
             return tool, args
@@ -613,9 +643,13 @@ class VoiceV2Store(VoiceStore):
             bound = covered_versions(
                 await load_selection(db, conversation.id, args.selection_id, dek), ids
             )
-        return COLLECTION_TOOL, await freeze_collection(db, args, covered_versions=bound)
+        return COLLECTION_TOOL, await freeze_collection(
+            db, args, covered_versions=bound, command_at=command_at
+        )
 
-    async def act(self, turn, epoch, calls, binding, sources, is_active):
+    async def act(
+        self, turn, epoch, calls, binding, sources, is_active, *, command_at: datetime | None = None
+    ):
         """A complete turn owns one opportunity; domain delta and receipt commit together."""
         try:
             proposal = voice_candidate(
@@ -633,6 +667,8 @@ class VoiceV2Store(VoiceStore):
             return VoiceActionOutcome(
                 "needs_clarification", "voice_spoken_intent_unproven", subreason="activity_timing"
             )
+        if command_at is not None and command_at.utcoffset() is None:
+            return VoiceActionOutcome("rejected", "voice_turn_expired")
         try:
             return await self._act(
                 turn,
@@ -641,6 +677,7 @@ class VoiceV2Store(VoiceStore):
                 binding,
                 sources,
                 is_active,
+                command_at,
             )
         except VoiceContextChanged:
             return VoiceActionOutcome("rejected", "voice_source_changed", reset_context=True)
@@ -664,7 +701,7 @@ class VoiceV2Store(VoiceStore):
                 "needs_clarification", "voice_plan_invalid", subreason=_plan_subreason(error)
             )
 
-    async def _act(self, turn, epoch, proposal, binding, sources, is_active):
+    async def _act(self, turn, epoch, proposal, binding, sources, is_active, command_at):
         async with self.factory() as db:
             key = f"mimi-voice-v2:{self.run_id}:{turn}"
             # Same ordering as a manual Confirm: key, then conversation/run.
@@ -724,7 +761,31 @@ class VoiceV2Store(VoiceStore):
                     db, conversation, parent, dek, proposal[1]
                 )
             else:
-                tool, plan = await self._prepare(db, conversation, parent, dek, proposal, epoch)
+                if (
+                    command_at is None
+                    and proposal[0] == COLLECTION_TOOL
+                    and any(entry.needs_command_date for entry in proposal[1].entries)
+                ):
+                    # Legacy callers may omit the clock. Only the complete,
+                    # exact current turn from this run can supply a fallback.
+                    clocks = (
+                        await db.scalars(
+                            select(MimiEvent.created_at)
+                            .where(
+                                MimiEvent.run_id == parent.id,
+                                MimiEvent.kind.in_(("voice.turn", "voice.transcript")),
+                                MimiEvent.payload["segment"].astext == str(turn),
+                                MimiEvent.payload["partial"].astext == "false",
+                            )
+                            .limit(2)
+                        )
+                    ).all()
+                    if len(clocks) != 1 or clocks[0] is None or clocks[0].utcoffset() is None:
+                        return VoiceActionOutcome("rejected", "voice_turn_expired")
+                    command_at = clocks[0]
+                tool, plan = await self._prepare(
+                    db, conversation, parent, dek, proposal, epoch, command_at=command_at
+                )
             fast = False
             if tool == COLLECTION_TOOL:
                 preference = await voice_preference(db, self.auth, lock=True)
