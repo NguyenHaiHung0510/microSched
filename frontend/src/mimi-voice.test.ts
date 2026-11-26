@@ -141,12 +141,12 @@ test('socket error closes all resources without reconnect', async () => {
   expect(f.deps.revoke).toHaveBeenCalledWith('test-chat', 'test-run')
 })
 
-async function connectV2() {
+async function connectV2(providerBoundary = true) {
   const f = fixture(true)
   f.deps.ticket.mockResolvedValueOnce({ ticket: 'v2', run_id: 'test-run', expires_in: 30, max_seconds: 5400 })
   await f.voice.start()
   f.socket.onopen?.()
-  f.message({ type: 'ready', run_id: 'test-run' })
+  f.message({ type: 'ready', run_id: 'test-run', provider_boundary: providerBoundary || undefined })
   return f
 }
 
@@ -158,16 +158,17 @@ test('V2 plays a 16-second output burst in order without closing the healthy cal
     for (let i = 0; i < frame.byteLength; i += 2) frame.setInt16(i, n, true)
     f.message(pcm)
   }
-  f.message({ type: 'turn_complete' })
+  f.message({ type: 'turn_complete', provider_boundary: true })
+  f.message(new Uint8Array([9, 0, 9, 0]).buffer)
   expect(f.socket.close).not.toHaveBeenCalled()
   expect(f.playback.length).toBeLessThan(8) // Only schedule a short window, not the whole burst.
   for (let i = 0; i < f.playback.length; i++) {
     f.context.currentTime = f.playback[i].start.mock.calls[0][0] + f.samples[i].length / 24_000
     f.playback[i].onended?.()
   }
-  expect(f.samples.reduce((total, samples) => total + samples.length, 0)).toBe(16 * 24_000)
+  expect(f.samples.reduce((total, samples) => total + samples.length, 0)).toBe(16 * 24_000 + 2)
   const frameOrder = f.samples.map(samples => samples[0] * 32768).filter((tag, index, tags) => !index || tag !== tags[index - 1])
-  expect(frameOrder).toEqual([1, 2, 3, 4, 5, 6, 7, 8])
+  expect(frameOrder).toEqual([1, 2, 3, 4, 5, 6, 7, 8, 9])
   expect(f.updates.at(-1)?.phase).toBe('listening')
   f.voice.cancel()
 })
@@ -224,7 +225,7 @@ test('V2 overload aborts the affected response visibly and admits audio only aft
   const before = f.playback.length
   f.message(new ArrayBuffer(1920))
   expect(f.playback).toHaveLength(before)
-  f.message({ type: 'turn_complete' })
+  f.message({ type: 'turn_complete', provider_boundary: true })
   f.message(new ArrayBuffer(1920))
   expect(f.playback).toHaveLength(before + 1)
   f.voice.cancel()
@@ -367,17 +368,18 @@ test('V2 socket failure after the turn boundary warns to check for a saved chang
   expect(f.deps.socket).toHaveBeenCalledTimes(1)
 })
 
-test('V2 clears an action cue on new speech, reconnection and End without suppressing committed events', async () => {
+test('V2 clears speech and transient cues while keeping durable results during reconnect', async () => {
   const f = await connectV2()
   f.message({ type: 'action_updated', status: 'applied' })
   f.message({ type: 'transcript', role: 'user', text: 'Synthetic next utterance' })
   expect(f.updates.at(-1)?.actionStatus).toBeNull()
-  f.message({ type: 'action_updated', status: 'undone' })
+  f.message({ type: 'action_updated', status: 'rejected' })
   f.message({ type: 'reconnecting' })
-  f.message({ type: 'action_updated', status: 'applied' })
   expect(f.updates.at(-1)?.actionStatus).toBeNull()
+  f.message({ type: 'action_updated', status: 'applied' })
+  expect(f.updates.at(-1)?.actionStatus).toBe('applied')
   f.message({ type: 'resumed', context_retained: false })
-  expect(f.updates.at(-1)).toMatchObject({ actionStatus: null, notice: expect.stringContaining('ngữ cảnh') })
+  expect(f.updates.at(-1)).toMatchObject({ actionStatus: 'applied', notice: expect.stringContaining('ngữ cảnh') })
   f.message({ type: 'action_updated', status: 'preview' })
   f.voice.stop()
   f.message({ type: 'action_updated', status: 'applied' })
@@ -400,4 +402,75 @@ test.each(['collapse', 'stop', 'error'])('V2 %s invalidates read caches even if 
   expect(f.deps.socket).toHaveBeenCalledTimes(1)
   f.voice.cancel()
   expect(f.saved).toHaveBeenCalledOnce()
+})
+
+test('V2 quarantines a dropped response through app completion, then plays after a provider boundary', async () => {
+  const f = await connectV2()
+  f.message({ type: 'transcript', role: 'assistant', text: 'Original answer' })
+  for (let i = 0; i < 8; i++) f.message(new ArrayBuffer(240_000))
+  const before = f.playback.length
+  f.message({ type: 'transcript_saved' })
+  f.message({ type: 'action_updated', status: 'applied' })
+  expect(f.actionUpdated).toHaveBeenCalledExactlyOnceWith('applied')
+  f.message({ type: 'turn_complete' }) // Old server: possible app settle, not a proven audio boundary.
+  f.message({ type: 'transcript', role: 'assistant', text: 'Old tail' })
+  f.message({ type: 'transcript', role: 'user', text: 'Old unbound caption' })
+  f.message(new ArrayBuffer(1920))
+  expect(f.playback).toHaveLength(before)
+  expect(f.updates.at(-1)).toMatchObject({ caption: '', actionStatus: 'applied', phase: 'listening' })
+  f.message({ type: 'turn_complete', provider_boundary: true })
+  f.message(new ArrayBuffer(1920))
+  expect(f.playback).toHaveLength(before + 1)
+  expect(f.updates.at(-1)?.actionStatus).toBeNull()
+  f.voice.cancel()
+})
+
+test('V2 ignores an interrupted tail until a provider boundary or a new transport', async () => {
+  const f = await connectV2()
+  f.message(new ArrayBuffer(240_000))
+  const before = f.playback.length
+  const stalePlayback = f.playback[0].onended
+  f.message({ type: 'interrupted' })
+  stalePlayback?.()
+  f.message({ type: 'transcript', role: 'assistant', text: 'After interrupt' })
+  f.message(new ArrayBuffer(1920))
+  expect(f.playback).toHaveLength(before)
+  expect(f.playback.every(source => source.stop.mock.calls.length === 1)).toBe(true)
+  expect(f.updates.at(-1)).toMatchObject({ caption: '', phase: 'listening' })
+  f.message({ type: 'reconnecting' })
+  f.message({ type: 'turn_complete', provider_boundary: true })
+  f.message(new ArrayBuffer(1920))
+  expect(f.playback).toHaveLength(before)
+  f.message({ type: 'resumed', context_retained: false })
+  f.message(new ArrayBuffer(1920))
+  expect(f.playback).toHaveLength(before + 1)
+  f.voice.cancel()
+})
+
+test.each(['preview', 'applied', 'undone'] as const)('V2 surfaces durable %s through reconnect and refreshes before resume', async status => {
+  const f = await connectV2()
+  f.message({ type: 'action_updated', status })
+  f.message({ type: 'reconnecting' })
+  expect(f.updates.at(-1)).toMatchObject({ phase: 'reconnecting', actionStatus: status })
+  f.message({ type: 'action_updated', status: 'needs_clarification' })
+  expect(f.updates.at(-1)?.actionStatus).toBe(status)
+  f.message({ type: 'action_updated', status })
+  expect(f.actionUpdated).toHaveBeenLastCalledWith(status)
+  expect(f.saved).not.toHaveBeenCalled()
+  f.message({ type: 'resumed', context_retained: false })
+  expect(f.updates.at(-1)).toMatchObject({ phase: 'listening', actionStatus: status })
+  f.message({ type: 'transcript', role: 'user', text: 'A new request' })
+  expect(f.updates.at(-1)?.actionStatus).toBeNull()
+  f.voice.cancel()
+})
+
+test('V2 browser keeps barge-in compatible with an older server', async () => {
+  const f = await connectV2(false)
+  f.message(new ArrayBuffer(1920))
+  f.message({ type: 'interrupted' })
+  expect(f.playback[0].stop).toHaveBeenCalledOnce()
+  f.message({ type: 'turn_complete', interrupted: true })
+  f.message(new ArrayBuffer(1920))
+  expect(f.playback).toHaveLength(2)
+  f.voice.cancel()
 })

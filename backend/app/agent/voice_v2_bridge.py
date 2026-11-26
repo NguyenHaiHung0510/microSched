@@ -84,7 +84,7 @@ class VoiceV2Bridge:
         self.stopping = asyncio.Event()
         self.outbound = asyncio.Queue(maxsize=4)
         self.close_reason = None
-        self.ready = self.online = self.muted = False
+        self.ready = self.online = self.muted = self.reconnecting = False
         self.connected = False
         self.epoch = self.connection_attempts = self.resume_count = 0
         self.deadline = None
@@ -113,8 +113,8 @@ class VoiceV2Bridge:
         self.manual_status_lock = asyncio.Lock()
         self.context_reset = asyncio.Event()
         self.output_revision = 0
-        self.output_fenced = False
-        self.action_finishing = False
+        self.output_fenced = self.output_interrupted = False
+        self.finishing_action: asyncio.Task | None = None
         self.action_outcomes = Counter()
         self.action_details = Counter()
         self.refresh_context_history = False
@@ -126,6 +126,7 @@ class VoiceV2Bridge:
             if keep_floor
             else SpeechWindow()
         )
+        self.command_at: datetime | None = None
         self.input_text = self.output_text = ""
         self.interrupted = self.output_started = False
         self.egress_checked = False
@@ -138,6 +139,7 @@ class VoiceV2Bridge:
         self.action_cancelled = False
         self.turn_seal = None
         self.provider_turn_complete = False
+        self.provider_boundary_revision = None
         self.unbound_action = False
 
     def _track_input_final(self, item):
@@ -172,7 +174,7 @@ class VoiceV2Bridge:
             if not terminal:
                 self._need_active()
             if output_revision is not None and (
-                output_revision != self.output_revision or self.output_fenced
+                output_revision != self.output_revision or self.output_fenced or not self.online
             ):
                 return  # Check after waiting for the lock, immediately before IO.
             try:
@@ -183,6 +185,11 @@ class VoiceV2Bridge:
                         await self.browser.send_json(value)
             except WebSocketDisconnect, OSError, RuntimeError, TimeoutError:
                 raise VoiceError(self._close("voice_browser_disconnected")) from None
+
+    async def _notify_reconnecting(self):
+        if self.ready and not self.reconnecting:
+            self.reconnecting = True
+            await self.browser_send({"type": "reconnecting"})
 
     async def receive_browser(self):
         try:
@@ -256,6 +263,10 @@ class VoiceV2Bridge:
             if audio and self.muted:
                 return False
             if skip_cancelled:
+                if self.output_fenced:
+                    raise VoiceContextChanged()
+                if not self.online:
+                    raise _UpstreamDrop
                 # Check after acquiring the send lock: cancellation may have
                 # arrived while the action waited for the lease or this lock.
                 responses = [
@@ -277,6 +288,7 @@ class VoiceV2Bridge:
                     raise VoiceError("voice_provider_setup_rejected") from None
                 self.send_uncertain = True
                 if mic:
+                    self.online = False
                     self.action_cancelled = True
                     self.epoch_ambiguous = True
                 raise _UpstreamDrop from None
@@ -287,11 +299,17 @@ class VoiceV2Bridge:
 
     async def _provider_read(self, socket):
         try:
-            return server_event(await socket.recv())
+            event = server_event(await socket.recv())
         except _DROPS as error:
             if self.ready and _is_language_hint_rejection(error):
                 raise VoiceError("voice_provider_setup_rejected") from None
             raise _UpstreamDrop from None
+        # Account once, even if the transport retires before deferred output is rendered.
+        if "usageMetadata" in event:
+            if len(self.usage) >= MAX_USAGE_SAMPLES:
+                raise VoiceError("voice_usage_limit")
+            self.usage.append(voice_bridge.usage_sample(event["usageMetadata"]))
+        return event
 
     async def _mic_to_provider(self, socket):
         while True:
@@ -520,26 +538,46 @@ class VoiceV2Bridge:
         # eventual activation can consume this exact notice.
         return notice
 
-    async def _server_content(self, socket, value, *, new_audio):
+    async def _interrupt_output(self):
+        self.handle = None
+        self.interrupted = self.epoch_ambiguous = True
+        notify = not self.output_interrupted
+        self.output_interrupted = True
+        self.output_revision += 1
+        if notify:
+            await self.browser_send({"type": "interrupted"}, output_revision=self.output_revision)
+
+    async def _finish_provider_output(self, revision, *, interrupted):
+        # A later interruption or context retirement invalidates an older terminal.
+        if revision != self.output_revision or self.output_fenced or not self.online:
+            return False
+        self.output_interrupted = False
+        await self.browser_send(
+            {"type": "turn_complete", "interrupted": interrupted, "provider_boundary": True},
+            output_revision=revision,
+        )
+        return True
+
+    async def _server_content(self, socket, value, *, new_audio, interrupt_observed=False):
         if not isinstance(value, dict):
             raise VoiceError("voice_provider_content_invalid")
         if not new_audio:
             return  # No caption/tool/output from a previous connection before new input.
         if self.output_fenced:
             return  # The current socket belongs to an obsolete generation.
-        partial = value.get("interrupted") is True
-        if partial and not self.interrupted:
-            self.handle = None
-            self.interrupted = True
-            self.epoch_ambiguous = True
-            await self.browser_send({"type": "interrupted"})
-        if not self.interrupted:
+        if value.get("interrupted") is True:
+            if interrupt_observed:
+                self.interrupted = True
+            else:
+                await self._interrupt_output()
+        if not self.output_interrupted:
             rendered = []
             item = value.get("inputTranscription")
             if item is not None and not isinstance(item, dict):
                 raise VoiceError("voice_provider_transcript_invalid")
             if (
                 item is not None
+                and not self.awaiting_provider_boundary
                 and item.get("finished") is not False
                 and self._track_input_final(item)
             ):
@@ -569,16 +607,16 @@ class VoiceV2Bridge:
                     isinstance(p, bytes) or p.get("role") == "assistant" for p in rendered
                 )
                 await self._render(rendered, first_answer=has_answer and not self.output_started)
-                if self.output_fenced:
+                if self.output_fenced or not self.online:
                     return
                 self.output_started |= has_answer
         self._arm_action()
         if value.get("turnComplete") is True:
             self.provider_turn_complete = True
             idle = value.get("interactionStatus") in (None, "IDLE")
-            if idle:
-                self.awaiting_provider_boundary = False
-            else:
+            self.awaiting_provider_boundary = not idle
+            self.provider_boundary_revision = self.output_revision if idle else None
+            if not idle:
                 self.action_cancelled = True
                 self.epoch_ambiguous = True
             if self.actions and not self.interrupted:
@@ -605,7 +643,6 @@ class VoiceV2Bridge:
                 self.pending_notice = outcome
                 self.refresh_context_history = True
                 await self.browser_send(outcome.event())
-                await self.browser_send({"type": "turn_complete", "interrupted": True})
             raise
         outcome = None
         if self.actions:
@@ -658,6 +695,7 @@ class VoiceV2Bridge:
                         and self.epoch == epoch
                         and self.activity_serial == serial
                     ),
+                    command_at=self.command_at,
                 )
         responses = [(identity, self.action_wires[identity]) for identity in self.actions]
         if saved or self.actions:
@@ -677,8 +715,8 @@ class VoiceV2Bridge:
                 )
             )
         )
-        interrupted = self.interrupted
-        safe_boundary = self.provider_turn_complete and not self.awaiting_provider_boundary
+        interrupted = self.interrupted or self.output_interrupted
+        boundary_revision = self.provider_boundary_revision
         self._clear_turn(keep_floor=True)
         if outcome is not None:
             self.action_outcomes[outcome.reason] += 1
@@ -728,12 +766,15 @@ class VoiceV2Bridge:
             except VoiceContextChanged:
                 self.pending_notice = outcome
                 self.refresh_context_history = True
-                await self.browser_send({"type": "turn_complete", "interrupted": interrupted})
+                await self._finish_provider_output(boundary_revision, interrupted=interrupted)
                 raise
             if self.pending_notice is outcome:
                 self.pending_notice = None
-        await self.browser_send({"type": "turn_complete", "interrupted": interrupted})
-        if outcome is None and self.epoch_ambiguous and safe_boundary:
+        if (
+            await self._finish_provider_output(boundary_revision, interrupted=interrupted)
+            and outcome is None
+            and self.epoch_ambiguous
+        ):
             # No blocking result remains. Retire a read/interrupted context at
             # its clean terminal before the next utterance has to fail.
             self.refresh_context_history = True
@@ -750,8 +791,7 @@ class VoiceV2Bridge:
         if not self.actions:
             return await self._complete_turn(socket)
         self.action_committing = True
-        self.action_finishing = True
-        finishing = asyncio.create_task(self._complete_turn(socket))
+        self.finishing_action = finishing = asyncio.create_task(self._complete_turn(socket))
         receiving = None
         try:
             while not finishing.done():
@@ -761,34 +801,39 @@ class VoiceV2Bridge:
                     try:
                         event = receiving.result()
                     except _UpstreamDrop:
+                        self.online = False
                         self.action_cancelled = True
+                        await self._notify_reconnecting()
                         # Let the transaction unwind/reconcile its own commit.
                         # The durable outcome, if already committed, stays true.
                         await finishing
                         raise
                     if len(self.deferred_events) >= 64:
                         raise VoiceError("voice_action_input_queue_limit")
-                    self.deferred_events.append(event)
                     receiving = None
+                    activity = event.get("voiceActivity")
+                    content = event.get("serverContent")
+                    interrupted = isinstance(content, dict) and content.get("interrupted") is True
                     if self.action_committing and (
-                        event.get("voiceActivity", {}).get("type") == "ACTIVITY_START"
+                        (isinstance(activity, dict) and activity.get("type") == "ACTIVITY_START")
                         or "toolCall" in event
-                        or "goAway" in event
-                        or event.get("serverContent", {}).get("interrupted") is True
+                        or interrupted
                     ):
                         self.action_cancelled = True
                         self.epoch_ambiguous = True
+                    if "goAway" in event:
+                        self.online = False
+                        self.action_cancelled = True
+                        await self._notify_reconnecting()
+                        await finishing
+                        raise _UpstreamDrop
                     if "toolCallCancellation" in event:
                         self._cancellations(event["toolCallCancellation"])
-                    content = event.get("serverContent")
-                    if (
-                        self.action_committing
-                        and isinstance(content, dict)
-                        and content.get("interrupted") is True
-                        and not self.interrupted
-                    ):
-                        self.interrupted = True
-                        await self.browser_send({"type": "interrupted"})
+                    if interrupted:
+                        await self._interrupt_output()
+                    # A boundary buffered before a later interruption belongs to
+                    # the discarded output, even if processed after the action.
+                    self.deferred_events.append((event, self.output_revision))
             return await finishing
         finally:
             if receiving is not None:
@@ -797,13 +842,15 @@ class VoiceV2Bridge:
             if not finishing.done():
                 finishing.cancel()
             await asyncio.gather(finishing, return_exceptions=True)
-            self.action_finishing = False
+            self.finishing_action = None
 
     async def _upstream_messages(self, socket, audio_floor):
         while True:
             if self.deferred_events:
-                event = self.deferred_events.popleft()
-                await self._process_upstream_event(socket, event, audio_floor)
+                event, revision = self.deferred_events.popleft()
+                await self._process_upstream_event(
+                    socket, event, audio_floor, deferred_revision=revision
+                )
                 continue
             wake = self.turn_seal or self.action_deadline
             if wake is not None:
@@ -821,14 +868,14 @@ class VoiceV2Bridge:
                 event = await self._provider_read(socket)
             await self._process_upstream_event(socket, event, audio_floor)
 
-    async def _process_upstream_event(self, socket, event, audio_floor):
+    async def _process_upstream_event(self, socket, event, audio_floor, *, deferred_revision=None):
         if self.output_fenced:
             raise VoiceContextChanged()
+        if not self.online:
+            raise _UpstreamDrop
+        if deferred_revision is not None and deferred_revision != self.output_revision:
+            return
         new_audio = self.forwarded_ms > audio_floor
-        if "usageMetadata" in event:
-            if len(self.usage) >= MAX_USAGE_SAMPLES:
-                raise VoiceError("voice_usage_limit")
-            self.usage.append(voice_bridge.usage_sample(event["usageMetadata"]))
         if "voiceActivity" in event and new_audio:
             activity = event["voiceActivity"]
             if (
@@ -838,15 +885,16 @@ class VoiceV2Bridge:
                 and activity.get("type") == "ACTIVITY_START"
             ):
                 self.action_cancelled = True
-                self.interrupted = True
-                self.epoch_ambiguous = True
-                await self.browser_send({"type": "interrupted"})
+                await self._interrupt_output()
                 await self._complete_turn(socket)
             if isinstance(activity, dict) and activity.get("type") == "ACTIVITY_START":
                 self.activity_serial += 1
                 if self.awaiting_provider_boundary or self.speech.start_ms is not None:
                     self.epoch_ambiguous = True
+            had_start = self.speech.start_ms is not None
             self.speech.activity(activity, self.forwarded_ms)
+            if not had_start and self.speech.start_ms is not None:
+                self.command_at = datetime.now(UTC)
             if self.speech.conflicted:
                 self.epoch_ambiguous = True
             self._arm_action()
@@ -856,7 +904,12 @@ class VoiceV2Bridge:
         if "toolCall" in event and (new_audio or self.native):
             await self._tool_calls(socket, event["toolCall"], new_audio=new_audio)
         if "serverContent" in event:
-            await self._server_content(socket, event["serverContent"], new_audio=new_audio)
+            await self._server_content(
+                socket,
+                event["serverContent"],
+                new_audio=new_audio,
+                interrupt_observed=deferred_revision is not None,
+            )
         if "sessionResumptionUpdate" in event:
             self._resumption_update(event["sessionResumptionUpdate"])
         if "goAway" in event:
@@ -873,7 +926,7 @@ class VoiceV2Bridge:
             # Fresh sockets get a new audio timeline and no old authority.
             self.epoch_ambiguous = False
         self.signal = SignalWindow(self.signal.total if self.native else 0)
-        self.awaiting_provider_boundary = False
+        self.awaiting_provider_boundary = self.output_interrupted = False
         floor = self.forwarded_ms
         self._clear_turn()
         if self.native:
@@ -946,24 +999,37 @@ class VoiceV2Bridge:
                         "type": "ready",
                         "run_id": str(self.store.run_id),
                         "deadline": self.deadline.isoformat(),
+                        "provider_boundary": True,
                     }
                     if first
                     else {"type": "resumed", "context_retained": self.native}
                 )
+                self.reconnecting = False
                 if sent_notice is not None and self.pending_notice is sent_notice:
                     self.pending_notice = None
-            jobs = [
-                asyncio.create_task(self._mic_to_provider(socket)),
+            sending = asyncio.create_task(self._mic_to_provider(socket))
+            jobs = (
+                sending,
                 asyncio.create_task(self._upstream_messages(socket, floor)),
                 asyncio.create_task(self.context_reset.wait()),
-            ]
+            )
             try:
-                await asyncio.wait(jobs, return_when=asyncio.FIRST_COMPLETED)
+                done, _ = await asyncio.wait(jobs, return_when=asyncio.FIRST_COMPLETED)
                 if self.context_reset.is_set():
                     raise VoiceContextChanged()
                 for job in jobs:
-                    if job.done():
+                    if job not in done:
+                        continue
+                    try:
                         job.result()
+                    except _UpstreamDrop:
+                        if job is sending and self.finishing_action is not None:
+                            # The failed send fences any unsubmitted action. A submitted
+                            # commit must settle so its browser outcome survives the drop.
+                            finishing = self.finishing_action
+                            await self._notify_reconnecting()
+                            await asyncio.shield(finishing)
+                        raise
             finally:
                 self.socket = None
                 self.online = False
@@ -1003,6 +1069,7 @@ class VoiceV2Bridge:
                     self.refresh_context_history = True
                 if self.muted:
                     return "voice_provider_disconnected"
+                await self._notify_reconnecting()
                 if self.input_text or self.output_text:
                     try:
                         if await self._save_turn(partial=True):
@@ -1019,9 +1086,7 @@ class VoiceV2Bridge:
             if failures >= MAX_CONSECUTIVE_FAILURES:
                 break
             # Reconnecting clears playback, but does not end or restart the mic.
-            if self.ready:
-                await self.browser_send({"type": "interrupted"})
-                await self.browser_send({"type": "reconnecting"})
+            await self._notify_reconnecting()
             await asyncio.sleep(BACKOFF[failures - 1])
         return "voice_provider_disconnected"
 
@@ -1040,7 +1105,7 @@ class VoiceV2Bridge:
                 read_status is None
                 or not self.awaiting_manual
                 or self.actions
-                or self.action_finishing
+                or self.finishing_action is not None
             ):
                 return
             outcome = await read_status()
@@ -1049,7 +1114,7 @@ class VoiceV2Bridge:
                 or not outcome.receipt_id
                 or outcome.receipt_id == self.last_manual_receipt
                 or self.actions
-                or self.action_finishing
+                or self.finishing_action is not None
             ):
                 return
             # Observation is the fence, not the wake or HTTP commit timestamp.
@@ -1059,8 +1124,7 @@ class VoiceV2Bridge:
             self.pending_notice = outcome
             self.refresh_context_history = True
             self._retire_context()
-            await self.browser_send({"type": "interrupted"})
-            await self.browser_send({"type": "reconnecting"})
+            await self._notify_reconnecting()
             await self.browser_send(outcome.event())
 
     async def manual_notifications(self):
