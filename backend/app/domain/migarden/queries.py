@@ -20,7 +20,13 @@ from app.domain.migarden.commands import (
 )
 from app.domain.migarden.configuration import ConfigView, ScheduleProjection, read_config
 from app.domain.migarden.health import latest_health
-from app.domain.migarden.models import CommandRecord, ConfigRecord, ReportRecord, SessionRecord
+from app.domain.migarden.models import (
+    CommandRecord,
+    ConfigRecord,
+    ReportRecord,
+    SessionRecord,
+    ZoneState,
+)
 from app.domain.migarden.schedule import ONE_DAY, Forecast, day_start, forecast, local_day
 from app.domain.migarden.storage import Rejected, read_zone
 from app.domain.migarden.wire import (
@@ -55,8 +61,7 @@ class StateView(WireModel):
     health: dict | None = None
 
 
-async def state(db: AsyncSession, now: datetime) -> StateView:
-    zone = await read_zone(db)
+async def state(db: AsyncSession, zone: ZoneState | None, now: datetime) -> StateView:
     config = await read_config(db, zone, now)
     reason = await start_block_reason(db, zone, now)
     last_start = await latest(db, "start") if zone else None

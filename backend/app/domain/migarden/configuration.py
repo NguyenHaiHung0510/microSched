@@ -58,11 +58,14 @@ async def read_config(
 async def _read_config(db: AsyncSession, zone: ZoneState | None) -> ConfigView:
     if zone is None:
         return ConfigView()
-    applied = await get_config(db, zone.applied_ref)
+    same_ref = zone.desired_ref == zone.applied_ref
+    applied = None if same_ref else await get_config(db, zone.applied_ref)
     saved = await config_record(db, zone.desired_ref)
     if saved is None:
         return ConfigView(applied=applied, applied_confirmed_at=zone.applied_confirmed_at)
     desired = ConfigurationBundle.model_validate(saved.bundle)
+    if same_ref:
+        applied = desired
     status, reason = "pending", None
     if applied and desired.config_ref == applied.config_ref:
         status = "applied"

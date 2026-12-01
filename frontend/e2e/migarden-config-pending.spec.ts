@@ -18,12 +18,12 @@ const patterns = {
   interval: { kind: 'interval' as const, anchor_at: '2026-11-17T00:00:00Z', interval_minutes: 1440 },
 }
 
-async function openConfiguration(page: Page, pattern: Pattern = 'daily') {
+async function openConfiguration(page: Page, pattern: Pattern = 'daily', enabled = false) {
   const original = {
     config_ref: originalRef, zone_id: 'zone-a', binding_ref: 'zone-a-v1',
     policy: { manual_duration_seconds: 900, max_session_seconds: 1800, max_window_seconds: 7200, window_seconds: 10800 },
     schedule: {
-      enabled: false, effective_from: '2026-11-17T00:00:00Z', effective_until: null,
+      enabled, effective_from: '2026-11-17T00:00:00Z', effective_until: enabled ? '2026-11-20T00:00:00Z' : null,
       duration_seconds: 900, recurrence: patterns[pattern],
     },
   }
@@ -92,7 +92,7 @@ async function clickByPointer(page: Page, target: Locator, mobile: boolean) {
 for (const pattern of ['once', 'daily', 'weekly', 'interval'] as const) {
   test(`miGarden ${pattern}: pending save locks keyboard/touch editors and admits one PUT`, async ({ page }, testInfo) => {
     const { editor, requests, respond } = await openConfiguration(page, pattern)
-    const duration = editor.getByLabel('Thời lượng mỗi lần')
+    const duration = editor.getByLabel('Thời lượng mỗi lần', { exact: true })
     await duration.fill('10')
     await editor.getByRole('button', { name: 'Lưu cấu hình', exact: true }).click()
     await expect.poll(() => requests.length).toBe(1)
@@ -108,6 +108,9 @@ for (const pattern of ['once', 'daily', 'weekly', 'interval'] as const) {
     await page.keyboard.press('Enter')
     await expect.soft(page.getByRole('listbox')).toHaveCount(0, { timeout: 150 })
     await page.keyboard.press('Escape')
+    const durationUnit = editor.getByRole('combobox', { name: 'Đơn vị thời lượng mỗi lần' })
+    await clickByPointer(page, durationUnit, testInfo.project.name === 'mobile')
+    await expect.soft(page.getByRole('listbox')).toHaveCount(0, { timeout: 150 })
     await duration.press('ArrowUp')
     await expect.soft(duration).toHaveValue('10', { timeout: 150 })
     const toggle = editor.getByRole('checkbox', { name: 'Bật lịch' })
@@ -170,4 +173,62 @@ test('miGarden external config drift retains draft and blocks blind overwrite', 
   await expect(editor.getByLabel('Giờ tưới')).toHaveValue('08:00')
   await expect(editor.getByRole('button', { name: 'Lưu cấu hình', exact: true })).toBeDisabled()
   expect(requests).toHaveLength(0)
+})
+
+test('D190 selects interval units and saves whole minutes and 15-second durations', async ({ page }) => {
+  const { editor, requests, respond } = await openConfiguration(page, 'interval')
+  const repeat = editor.getByLabel('Lặp mỗi', { exact: true })
+  const repeatUnit = editor.getByRole('combobox', { name: 'Đơn vị lặp mỗi' })
+  const save = editor.getByRole('button', { name: 'Lưu cấu hình', exact: true })
+  async function choose(label: string) {
+    await repeatUnit.click()
+    await page.getByRole('option', { name: label, exact: true }).click()
+  }
+  await expect(repeatUnit).toHaveText('Phút')
+  await choose('Giờ')
+  await expect(repeat).toHaveValue('24')
+  await choose('Ngày')
+  await expect(repeat).toHaveValue('1')
+  await expect(save).toBeDisabled()
+  await repeat.fill('0.01')
+  await save.click()
+  await expect(editor.getByRole('alert')).toContainText('số phút nguyên')
+  expect(requests).toHaveLength(0)
+  await repeat.fill('0.0625')
+  await choose('Phút')
+  await expect(repeat).toHaveValue('90')
+  await choose('Giờ')
+  await expect(repeat).toHaveValue('1.5')
+
+  const watering = editor.getByLabel('Thời lượng mỗi lần', { exact: true })
+  await watering.fill('0.25')
+  await editor.getByRole('combobox', { name: 'Đơn vị thời lượng mỗi lần' }).click()
+  await page.getByRole('option', { name: 'Giây', exact: true }).click()
+  await expect(watering).toHaveValue('15')
+  await save.click()
+  await expect.poll(() => requests.length).toBe(1)
+  expect(requests[0].schedule).toMatchObject({
+    effective_from: '2026-11-17T00:00:00.000Z',
+    effective_until: null,
+    duration_seconds: 15,
+    recurrence: { kind: 'interval', anchor_at: '2026-11-17T00:00:00.000Z', interval_minutes: 90 },
+  })
+  await respond(200)
+  await expect(watering).toHaveValue('15')
+})
+
+test('D190 preserves a previously saved one-time rule when editing duration', async ({ page }) => {
+  const { editor, requests, respond } = await openConfiguration(page, 'once', true)
+  await expect(editor.getByLabel('Ngày và giờ tưới')).toHaveValue('2026-11-19T07:00')
+  await expect(editor.getByLabel('Kết thúc hiệu lực (tùy chọn)')).toHaveValue('2026-11-20T07:00')
+  await editor.getByRole('combobox', { name: 'Đơn vị thời lượng mỗi lần' }).click()
+  await page.getByRole('option', { name: 'Giây', exact: true }).click()
+  await editor.getByLabel('Thời lượng mỗi lần', { exact: true }).fill('30')
+  await editor.getByRole('button', { name: 'Lưu cấu hình', exact: true }).click()
+  await expect.poll(() => requests.length).toBe(1)
+  expect(requests[0].schedule).toEqual({
+    enabled: true, effective_from: '2026-11-17T00:00:00.000Z', effective_until: '2026-11-20T00:00:00.000Z',
+    duration_seconds: 30, recurrence: { kind: 'once', at: '2026-11-19T00:00:00.000Z' },
+  })
+  await respond(200)
 })

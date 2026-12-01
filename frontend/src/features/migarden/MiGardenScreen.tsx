@@ -1,10 +1,9 @@
 import { useEffect, useRef, useState, useSyncExternalStore } from 'react'
-import { onlineManager, useMutation, useQueryClient } from '@tanstack/react-query'
+import { onlineManager, useIsMutating, useMutation, useQueryClient } from '@tanstack/react-query'
 import { CalendarDays, Droplet, RefreshCw, Square } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardHeader } from '@/components/ui/card'
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog'
-import { Input } from '@/components/ui/input'
 import { navigate, queryParams } from '@/lib/route'
 import { cn } from '@/lib/utils'
 import { garden, gardenKey, useGardenState, type Command, type Forecast, type Preview } from './api'
@@ -17,12 +16,14 @@ import { ScheduleTrace } from './ScheduleTrace'
 import { GardenVersions } from './GardenVersions'
 import { GardenHealth } from './GardenHealth'
 import type { ConfigView } from './api'
-import { displayedSession, duration, errorText, explainReason, instantLabel, sources, statusLabels, stopwatch, timeLabel } from './presentation'
+import { dateLabel, displayedSession, duration, errorText, explainReason, instantLabel, isManualSource, manualOutputLabel, sources, statusLabels, stopwatch, timeLabel } from './presentation'
 import { useHumanActive, useHumanInputAt } from '@/human-activity'
 import { gardenServerNow, OUTPUT_FRESH_MS, patchGardenState, refreshGarden, type GardenReading } from './liveReading'
+import { TimeField } from './TimeField'
+import { durationSeconds, minuteValue } from './timeInput'
 import './garden.css'
 
-function NextSchedule({ next, fresh, config }: { next: Forecast; fresh: boolean; config: ConfigView }) {
+function NextSchedule({ next, fresh, config, onNavigate }: { next: Forecast; fresh: boolean; config: ConfigView; onNavigate: () => void }) {
   const projection = config.schedule_projection
   const possible = projection?.possible_previous_run
   next = projection ? (possible ? projection.last_confirmed : projection.saved) : next
@@ -32,15 +33,23 @@ function NextSchedule({ next, fresh, config }: { next: Forecast; fresh: boolean;
     no_future_occurrence: 'Không còn lượt sắp tới trong khoảng hiệu lực.',
     scheduled: '',
   }[next.status]
-  return <Card data-testid="garden-next-schedule">
-    <CardHeader><h3 className="text-xl font-extrabold">Lượt sắp tới</h3></CardHeader>
+  return <Card data-testid="garden-next-schedule" className="min-w-0">
+    <CardHeader className="flex flex-wrap items-center justify-between gap-2">
+      <h3 className="text-xl font-extrabold">Lượt sắp tới</h3>
+      <Button type="button" variant="ghost" className="min-h-11 text-primary" onClick={onNavigate}>Mở lịch</Button>
+    </CardHeader>
     <CardContent className="space-y-2">
       <ScheduleTrace config={config} />
       {next.next_at && next.duration_seconds !== null
-        ? <div className="flex items-center gap-3 rounded-lg bg-accent p-3">
-          <CalendarDays className="size-6 shrink-0 text-primary" aria-hidden="true" />
-          <div><time className="text-xl font-extrabold tabular-nums" dateTime={next.next_at}>{instantLabel(next.next_at)}</time>
-            <p className="text-sm">{possible ? 'Có thể vẫn tưới · ' : ''}{duration(next.duration_seconds)} · {possible ? 'Theo bản ESP xác nhận gần nhất' : 'Theo lịch'}</p></div>
+        ? <div className="flex flex-wrap items-center justify-between gap-x-3 gap-y-1 rounded-lg bg-accent p-3">
+          <div className="flex min-w-0 items-center gap-3">
+            <CalendarDays className="size-5 shrink-0 text-primary" aria-hidden="true" />
+            <div>
+              <time className="text-2xl font-extrabold tabular-nums" dateTime={next.next_at}>{timeLabel(next.next_at)} <span className="text-sm font-semibold">{dateLabel(next.next_at)}</span></time>
+              <p className="text-sm">{possible ? 'Có thể vẫn tưới · Theo bản ESP xác nhận gần nhất' : 'Theo lịch'}</p>
+            </div>
+          </div>
+          <strong className="shrink-0 text-sm">{duration(next.duration_seconds)}</strong>
         </div>
         : <p>{empty}</p>}
       {next.next_at && <p className="text-sm text-muted-foreground">
@@ -51,14 +60,20 @@ function NextSchedule({ next, fresh, config }: { next: Forecast; fresh: boolean;
   </Card>
 }
 
-function RequestStatus({ command }: { command: Command | null }) {
-  if (!command) return null
-  return <div className="min-w-0">
-    <span className="font-bold">{command.kind === 'start' ? 'Yêu cầu tưới' : 'Yêu cầu Dừng'} · </span>
-    {statusLabels[command.status] ?? command.status}
-    {command.reason && <span className="break-words text-muted-foreground"> · {explainReason(command.reason)}</span>}
+function RequestStatus({ kind, command, sending }: { kind: Command['kind']; command: Command | null; sending: boolean }) {
+  if (!sending && !command) return null
+  return <div className="min-w-0" data-testid={`garden-${kind}-status`}
+    data-status={sending ? 'sending' : command?.status} data-request-id={sending ? undefined : command?.request_id}>
+    {sending ? <p className="font-bold">{kind === 'start' ? 'Đang gửi yêu cầu…' : 'Đang gửi lệnh dừng…'}</p> : command && <>
+      <span className="font-bold">{kind === 'start' ? 'Yêu cầu bật đầu ra' : 'Yêu cầu Dừng'} · </span>
+      {kind === 'start' && command.status === 'pending' ? 'Đã gửi · Đang chờ thiết bị' : statusLabels[command.status] ?? command.status}
+      {command.reason && <span className="break-words text-muted-foreground"> · {explainReason(command.reason)}</span>}
+    </>}
   </div>
 }
+
+const confirmKey = gardenKey('confirm-start')
+const stopKey = gardenKey('stop')
 
 function OverviewStatus({ state, dataAt, now, online, connected, refresh }: {
   state: GardenReading; dataAt: number; now: number; online: boolean; connected: boolean; refresh: () => void;
@@ -67,8 +82,9 @@ function OverviewStatus({ state, dataAt, now, online, connected, refresh }: {
   const stateKey = gardenKey('state')
   const human = useHumanActive()
   const opener = useRef<HTMLButtonElement>(null)
+  const outputLabel = useRef<HTMLParagraphElement>(null)
   const [open, setOpen] = useState(false)
-  const [minutes, setMinutes] = useState('')
+  const [startDuration, setStartDuration] = useState(() => minuteValue(0))
   const [preview, setPreview] = useState<{ record: Preview; localExpires: number } | null>(null)
   const [formError, setFormError] = useState('')
   const [startNotice, setStartNotice] = useState('')
@@ -77,8 +93,16 @@ function OverviewStatus({ state, dataAt, now, online, connected, refresh }: {
   const active = device?.active_session
   const display = displayedSession(state, dataAt, now, true)
   const live = display.live && connected && human
+  const output = display.fresh && connected && human ? device?.output ?? 'unknown' : 'unknown'
+  const freshOutput = output === 'off' || live
   const max = state.config.applied?.policy.max_session_seconds ?? 0
-  const canStart = online && connected && human && display.fresh && device?.output === 'off' && !active && state.start_block_reason === null && Boolean(max)
+  const sendingStart = useIsMutating({ mutationKey: confirmKey }) > 0
+  const sendingStop = useIsMutating({ mutationKey: stopKey }) > 0
+  const queuedStart = ['pending', 'received', 'granted'].includes(state.start_request?.status ?? '')
+  const queuedStop = ['stop_requested', 'stop_received', 'stop_unconfirmed'].includes(state.stop_request?.status ?? '')
+  const canStart = connected && human && display.fresh && device?.output === 'off' && !active &&
+    state.start_block_reason === null && Boolean(max) && !sendingStart && !sendingStop && !queuedStart && !queuedStop
+  const canStop = online && state.stop_available && !sendingStop
   const applyCommand = (key: 'start_request' | 'stop_request', data: Command) => patchGardenState(client, stateKey, { [key]: data })
   const getPreview = useMutation({
     mutationFn: garden.preview, retry: false, networkMode: 'always',
@@ -89,7 +113,7 @@ function OverviewStatus({ state, dataAt, now, online, connected, refresh }: {
     onError: error => { setFormError(errorText(error, 'Không lấy được bản xem trước. Kiểm tra kết nối và thử lại.')); refresh() },
   })
   const confirm = useMutation({
-    mutationFn: garden.confirm, retry: false, networkMode: 'always',
+    mutationKey: confirmKey, mutationFn: garden.confirm, retry: false, networkMode: 'always',
     onSuccess: async data => { await applyCommand('start_request', data); setOpen(false); setStartNotice('') },
     onError: error => {
       const detail = 'Chưa xác nhận kết quả gửi. Xem trạng thái trước khi gửi yêu cầu mới.'
@@ -99,29 +123,45 @@ function OverviewStatus({ state, dataAt, now, online, connected, refresh }: {
     },
   })
   const stop = useMutation({
-    mutationFn: garden.stop, retry: false, networkMode: 'always',
+    mutationKey: stopKey, mutationFn: garden.stop, retry: false, networkMode: 'always',
     onSuccess: async data => { setStopNotice(''); setStartNotice(''); await applyCommand('stop_request', data) },
     onError: error => {
       setStopNotice(errorText(error, 'Chưa xác nhận gửi được Dừng. Kiểm tra tại tủ nếu cần dừng ngay.'))
       refresh()
     },
   })
-  const liveAt = live && active?.started_at ? timeLabel(active.started_at) : null
+  const manual = active && isManualSource(active.trigger_source)
   const headline = display.fresh && device?.output === 'off' ? 'Đầu ra tắt'
-    : display.fresh && device?.output === 'on' ? (live ? 'Đang tưới' : 'Đầu ra bật') : 'Chưa rõ trạng thái'
+    : display.fresh && device?.output === 'on' ? (live && !manual ? 'Đang tưới' : 'Đầu ra bật') : 'Chưa rõ trạng thái'
   const confirmed = state.confirmedOutput
+  const stopButton = <Button type="button" variant="destructive" className="min-h-11" disabled={!canStop}
+    onClick={() => {
+      if (client.isMutating({ mutationKey: stopKey })) return
+      setOpen(false)
+      setStopNotice('')
+      stop.mutate()
+    }}>
+    <Square aria-hidden="true" /> {sendingStop ? 'Đang gửi Dừng…' : 'Dừng tưới'}
+  </Button>
+  const blockReason = !online ? 'Web mất kết nối. Lệnh tưới cần kết nối.' :
+    explainReason(state.start_block_reason) ?? (display.fresh ? null : 'Chờ báo cáo mới trước khi tưới từ web.')
   return <>
-    <div className={cn('rounded-xl border px-4 py-3', live ? 'border-primary/25 bg-accent' : 'border-muted bg-background')}
+    <div className={cn('rounded-xl border px-3 py-2.5 sm:px-4', live ? 'border-primary/25 bg-accent' : 'border-border bg-card')}
       data-testid="garden-now">
       <div className="flex flex-wrap items-center justify-between gap-3">
-        <div className="flex min-w-0 flex-wrap items-center gap-x-4 gap-y-1">
-          <p data-testid="garden-output" className="flex items-center gap-2 text-base font-extrabold lg:text-lg">
-            <Droplet aria-hidden="true" className="size-5 shrink-0 text-primary" />
-            {headline}
-          </p>
+        <div className="flex min-w-0 flex-wrap items-center gap-x-4 gap-y-1.5">
+          <div className="flex flex-wrap items-center gap-x-3 gap-y-1">
+            <p ref={outputLabel} tabIndex={-1} data-testid="garden-output" data-output={output} data-received-at={state.snapshot_received_at ?? undefined}
+              className="flex items-center gap-2 text-base font-extrabold">
+              <Droplet aria-hidden="true" className="size-5 shrink-0 text-primary" />
+              {headline}
+            </p>
+            {freshOutput && <span className="text-xs text-muted-foreground">Thiết bị · <span data-testid="garden-device-live" lang="en" className="font-bold text-ok">live and fresh</span></span>}
+          </div>
           {active && <div className="flex flex-wrap items-baseline gap-x-4 gap-y-1 sm:border-l sm:border-muted sm:pl-4">
-            <span>{sources[active.trigger_source]}</span>
-            {active.started_at && <span>Bắt đầu {liveAt ?? timeLabel(active.started_at)}</span>}
+            {manual && <span className="text-sm font-bold">{manualOutputLabel}</span>}
+            <span className="text-sm">{sources[active.trigger_source]}</span>
+            {active.started_at && <span className="text-sm">Bắt đầu {timeLabel(active.started_at)}</span>}
             <span>{live ? 'Đã chạy ' : 'Lần cuối đã báo '}
               <strong className="text-lg tabular-nums text-primary" data-testid="garden-elapsed">
                 {stopwatch(live ? display.elapsed : active.elapsed_seconds)} / {stopwatch(active.duration_seconds)}
@@ -130,38 +170,39 @@ function OverviewStatus({ state, dataAt, now, online, connected, refresh }: {
           </div>}
         </div>
         <div className="flex flex-wrap items-center gap-2">
-          <Button ref={opener} type="button" variant="outline" className="min-h-11" disabled={!canStart} onClick={() => {
+          <Button ref={opener} type="button" className="min-h-11" disabled={!canStart || getPreview.isPending} onClick={() => {
             getPreview.reset(); confirm.reset(); setPreview(null); setFormError('')
-            setMinutes(String(Math.min(state.config.applied?.policy.manual_duration_seconds ?? 900, max) / 60))
+            setStartDuration(minuteValue(Math.min(state.config.applied?.policy.manual_duration_seconds ?? 900, max) / 60))
             setOpen(true)
           }}>Tưới ngay</Button>
-          <Button type="button" variant="destructive" className="min-h-11"
-            disabled={!online || !state.stop_available || stop.isPending}
-            onClick={() => { setOpen(false); setStopNotice(''); stop.mutate() }}>
-            <Square aria-hidden="true" /> {stop.isPending ? 'Đang gửi Dừng…' : 'Dừng tưới'}
-          </Button>
+          {stopButton}
         </div>
       </div>
       <div className="mt-2 space-y-1 text-sm">
         {state.snapshot_received_at && <p className="text-muted-foreground">
-          {display.fresh ? 'Đồng bộ' : 'Báo cáo cuối lúc'} <time dateTime={state.snapshot_received_at}>{instantLabel(state.snapshot_received_at)}</time>
+          {freshOutput ? 'Thiết bị báo lúc' : 'Báo cáo cuối lúc'} <time dateTime={state.snapshot_received_at}>{instantLabel(state.snapshot_received_at)}</time>
         </p>}
-        {(!display.fresh || device?.output === 'unknown' || !device) && <p data-testid="garden-last-confirmed">
-          {confirmed ? <>Lần cuối xác nhận: {confirmed.output === 'on' ? 'Đầu ra bật' : 'Đầu ra tắt'} · <time dateTime={confirmed.receivedAt}>{instantLabel(confirmed.receivedAt)}</time></> : 'Chưa có xác nhận đầu ra'}
+        {(!freshOutput || (device?.output === 'off' && (sendingStart || queuedStart))) && <p data-testid="garden-last-confirmed"
+          data-output={confirmed?.output ?? 'unknown'} data-received-at={confirmed?.receivedAt}>
+          {confirmed ? <>Lần cuối xác nhận · {confirmed.output === 'on' ? 'Đầu ra bật' : 'Đầu ra tắt'} · <time dateTime={confirmed.receivedAt}>{instantLabel(confirmed.receivedAt)}</time></> : 'Chưa có xác nhận đầu ra'}
         </p>}
-        {(!canStart && !live) && <p>{!online ? 'Web mất kết nối; không xếp lệnh tưới chờ gửi.' :
-          explainReason(state.start_block_reason) ?? (display.fresh ? '' : 'Chờ báo cáo mới trước khi tưới từ web.')}</p>}
+        {!canStart && !live && blockReason && <p>{blockReason}</p>}
         {device?.blocked_reason && !device.ready && <p className="break-words">{explainReason(device.blocked_reason)}</p>}
-        {(state.start_request || state.stop_request) && <div role="status" className="space-y-1">
-          <RequestStatus command={state.start_request} /><RequestStatus command={state.stop_request} />
-        </div>}
+        <div role="status" className="space-y-1 empty:hidden">
+          <RequestStatus kind="start" command={state.start_request} sending={sendingStart} />
+          <RequestStatus kind="stop" command={state.stop_request} sending={sendingStop} />
+        </div>
         {startNotice && <p role="alert">{startNotice}</p>}
         {stopNotice && <p role="alert">{stopNotice}</p>}
       </div>
     </div>
     <Dialog open={open} onOpenChange={setOpen}>
       <DialogContent className="max-h-[85dvh] overflow-y-auto"
-        onCloseAutoFocus={event => { event.preventDefault(); opener.current?.focus() }}>
+        onCloseAutoFocus={event => {
+          event.preventDefault()
+          if (opener.current && !opener.current.disabled) opener.current.focus()
+          else outputLabel.current?.focus()
+        }}>
         <DialogHeader><DialogTitle>{preview ? 'Xác nhận tưới Khu A' : 'Tưới ngay · Khu A'}</DialogTitle>
           <DialogDescription>{preview
             ? 'Controller sẽ kiểm tra lại điều kiện tại tủ trước khi bắt đầu.'
@@ -175,28 +216,31 @@ function OverviewStatus({ state, dataAt, now, online, connected, refresh }: {
           </dl>
           {now >= preview.localExpires && <p role="status">Bản xem trước đã hết hạn. Hãy xem trước lại.</p>}
           {!display.fresh && <p role="status">Cần báo cáo mới để xác nhận tưới.</p>}
+          {sendingStart && <p role="status" className="font-bold">Đang gửi yêu cầu…</p>}
           <DialogFooter>
-            <Button type="button" variant="outline" onClick={() => { setPreview(null); setFormError('') }} disabled={confirm.isPending}>
+            {(sendingStart || confirm.isError) && stopButton}
+            <Button type="button" variant="outline" onClick={() => { setPreview(null); setFormError('') }} disabled={sendingStart}>
               Đổi thời lượng
             </Button>
-            <Button type="button" disabled={confirm.isPending || !canStart || now >= preview.localExpires}
-              onClick={() => { if (!canStart || Date.now() >= preview.localExpires || !displayedSession(state, dataAt, Date.now(), connected).fresh) return; setFormError(''); confirm.mutate(preview.record.preview_id) }}>
-              {confirm.isPending ? 'Đang gửi…' : 'Xác nhận tưới'}
+            <Button type="button" disabled={!canStart || now >= preview.localExpires}
+              onClick={() => {
+                if (!canStart || client.isMutating({ mutationKey: confirmKey }) || Date.now() >= preview.localExpires ||
+                  !displayedSession(state, dataAt, Date.now(), connected).fresh) return
+                setFormError('')
+                confirm.mutate(preview.record.preview_id)
+              }}>
+              {sendingStart ? 'Đang gửi…' : 'Xác nhận tưới'}
             </Button>
           </DialogFooter>
         </> : <form className="space-y-3" onSubmit={event => {
           event.preventDefault()
-          if (!canStart || !displayedSession(state, dataAt, Date.now(), connected).fresh) return
-          const seconds = Number(minutes) * 60
-          if (seconds < 15 || seconds > max || seconds % 15 !== 0) { setFormError('Chọn thời lượng hợp lệ, theo bước 15 giây.'); return }
+          if (!canStart || getPreview.isPending || !displayedSession(state, dataAt, Date.now(), connected).fresh) return
+          const seconds = durationSeconds(startDuration, max)
+          if (seconds === null) { setFormError('Chọn thời lượng hợp lệ, theo bước 15 giây.'); return }
           setFormError(''); getPreview.mutate(seconds)
         }}>
-          <label htmlFor="garden-start-duration" className="grid gap-1 text-sm">
-            Thời lượng tưới (phút)
-            <Input id="garden-start-duration" type="number" value={minutes} min={0.25} max={max / 60} step={0.25} required
-              className="min-h-11 text-base" onChange={event => setMinutes(event.target.value)} />
-          </label>
-          <p className="text-sm text-muted-foreground">Tối đa {duration(max)} mỗi lượt theo bản đã áp dụng.</p>
+          <TimeField id="garden-start-duration" label="Thời lượng tưới" maxSeconds={max} value={startDuration} onChange={setStartDuration} disabled={getPreview.isPending} />
+          <p className="text-sm text-muted-foreground">Theo bước 15 giây. Tối đa {duration(max)} mỗi lượt theo bản đã áp dụng.</p>
           <DialogFooter>
             <Button type="button" variant="outline" onClick={() => setOpen(false)}>Hủy</Button>
             <Button type="submit" disabled={!canStart || getPreview.isPending}>{getPreview.isPending ? 'Đang kiểm tra…' : 'Xem trước'}</Button>
@@ -222,7 +266,9 @@ export function MiGardenScreen({ location, leave, configVersion }: {
   const history = !configuration && (route.get('tab') === 'history' || !route.has('tab') && route.get('history') === '1')
   const current = configuration ? 'config' : history ? 'history' : 'overview'
   const go = (target: string) => leave(() => navigate(target))
+  const openVersion = (ref: string) => go('/migarden?tab=history&version=' + encodeURIComponent(ref))
   const [tick, setNow] = useState(() => Date.now())
+  const [refreshing, setRefreshing] = useState(false)
   const active = useHumanActive()
   const inputAt = useHumanInputAt()
   const now = active ? Math.max(tick, inputAt) : tick
@@ -245,8 +291,8 @@ export function MiGardenScreen({ location, leave, configVersion }: {
     return () => window.clearTimeout(timer)
   }, [configuration, history, active, data, state.dataUpdatedAt])
   const connected = online && !state.isError
-  const fresh = data && displayedSession(data, state.dataUpdatedAt, now, connected).fresh
-  const refresh = () => refreshGarden(cache)
+  const fresh = data && active && displayedSession(data, state.dataUpdatedAt, now, connected).fresh
+  const refresh = () => { void refreshGarden(cache) }
   return <section aria-labelledby="migarden-title" data-testid="migarden-screen" className="space-y-4">
     <header className="flex flex-wrap items-start justify-between gap-3">
       <div className="flex min-w-0 flex-wrap items-start gap-x-6 gap-y-3">
@@ -261,9 +307,12 @@ export function MiGardenScreen({ location, leave, configVersion }: {
       <div className="flex flex-wrap items-center gap-2">
         <PrimaryLiveStatus query={history ? timeline.query : state} />
         {configuration && data && <ConfigStatus config={data.config} />}
-        <Button type="button" variant="ghost" className="min-h-11" onClick={refresh}
-          disabled={!online || (history ? timeline.badRange || timeline.query.isFetching : state.isFetching)}>
-          <RefreshCw aria-hidden="true" /> Cập nhật
+        <Button type="button" variant="ghost" className="min-h-11" onClick={() => {
+          setRefreshing(true)
+          void refreshGarden(cache).finally(() => setRefreshing(false))
+        }}
+          disabled={refreshing || !online || (history ? timeline.badRange || timeline.query.isFetching : state.isFetching)}>
+          <RefreshCw aria-hidden="true" /> {refreshing ? 'Đang cập nhật…' : 'Cập nhật'}
         </Button>
       </div>
     </header>
@@ -272,23 +321,21 @@ export function MiGardenScreen({ location, leave, configVersion }: {
       Không đọc được trạng thái mới. {data ? 'Đang hiển thị báo cáo cuối đã nhận.' : 'Dùng Cập nhật để thử lại.'}
     </p>}
     {!history && !data && <p>Chưa có xác nhận đầu ra</p>}
-    {data && <>
-      <div hidden={!configuration}>
-        {configuration && data.config.desired && <div className="mb-3 space-y-2"><ScheduleTrace config={data.config} /><Button variant="outline" onClick={() => go('/migarden?tab=history&version=' + encodeURIComponent(data.config.desired!.config_ref))}>Xem bản đã lưu</Button>{data.config.applied && <Button variant="ghost" onClick={() => go('/migarden?tab=history&version=' + encodeURIComponent(data.config.applied!.config_ref))}>Xem bản ESP xác nhận gần nhất</Button>}</div>}
-        <Configuration key={configVersion} config={data.config} connected={connected} onSaved={config => patchGardenState(cache, stateKey, { config })} />
-      </div>
-      {!configuration && !history && <>
+    {data && <div hidden={!configuration}>
+      {configuration && data.config.desired && <div className="mb-3 space-y-2"><ScheduleTrace config={data.config} /><Button variant="outline" onClick={() => openVersion(data.config.desired!.config_ref)}>Xem bản đã lưu</Button>{data.config.applied && <Button variant="ghost" onClick={() => openVersion(data.config.applied!.config_ref)}>Xem bản ESP xác nhận gần nhất</Button>}</div>}
+      <Configuration key={configVersion} config={data.config} connected={connected} onSaved={config => patchGardenState(cache, stateKey, { config })} />
+    </div>}
+    {current === 'overview' && <>
+      {data && <>
         <OverviewStatus state={data} dataAt={state.dataUpdatedAt} now={now} online={online} connected={connected} refresh={refresh} />
-        <div className="grid min-w-0 items-start gap-4 lg:grid-cols-[minmax(0,2.1fr)_minmax(17rem,1fr)]">
-          <WaterChart />
-          <div className="grid min-w-0 gap-4">
-            <NextSchedule next={data.next_schedule} fresh={!!fresh} config={data.config} />
-            <GardenHealth state={data} dataAt={state.dataUpdatedAt} now={now} />
-            <GardenRecent currentRequests={[data.start_request, data.stop_request]} onNavigate={() => go('/migarden?tab=history')} />
-          </div>
+        <div className="grid min-w-0 items-start gap-4 lg:grid-cols-[minmax(0,1fr)_minmax(0,1fr)]">
+          <NextSchedule next={data.next_schedule} fresh={!!fresh} config={data.config} onNavigate={() => go('/migarden?tab=config')} />
+          <GardenRecent currentRequests={[data.start_request, data.stop_request]} onNavigate={() => go('/migarden?tab=history')} onVersion={openVersion} />
         </div>
       </>}
+      <WaterChart />
+      {data && <GardenHealth state={data} dataAt={state.dataUpdatedAt} now={now} />}
     </>}
-    {history && <div className="grid min-w-0 items-start gap-4 xl:grid-cols-[minmax(0,1.35fr)_minmax(0,1fr)]"><GardenHistory timeline={timeline} onVersion={ref => go('/migarden?tab=history&version=' + encodeURIComponent(ref))} /><GardenVersions selected={route.get('version')} onSelect={ref => go('/migarden?tab=history&version=' + encodeURIComponent(ref))} /></div>}
+    {history && <div className="grid min-w-0 items-start gap-4 xl:grid-cols-[minmax(0,1.35fr)_minmax(0,1fr)]"><GardenHistory timeline={timeline} onVersion={openVersion} /><GardenVersions selected={route.get('version')} onSelect={openVersion} /></div>}
   </section>
 }

@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest'
 import type { Command, GardenState, HistoryItem } from './api'
-import { displayedSession, fromLocal, localInput, reconcileRecent } from './presentation'
+import { displayedSession, fromLocal, localInput, reconcileRecent, uptimeLabel } from './presentation'
+import { durationSeconds, intervalMinutes, MAX_INTERVAL_MINUTES } from './timeInput'
 
 describe('N01 display boundaries', () => {
   it('projects the latest matching command into recent history while a fetch is in flight', () => {
@@ -32,4 +33,29 @@ describe('N01 display boundaries', () => {
     expect(displayedSession(state, 1_000, 15_000, true)).toEqual({ fresh: false, live: false, elapsed: 7 })
     expect(displayedSession(state, 1_000, 3_000, false)).toEqual({ fresh: false, live: false, elapsed: 7 })
   })
+})
+
+describe('miGarden human time units', () => {
+  it('validates the same exact duration and bounds in seconds and minutes', () => {
+    expect(durationSeconds({ amount: '0.25', unit: 'minutes' })).toBe(15)
+    expect(durationSeconds({ amount: '15', unit: 'seconds' })).toBe(15)
+    expect(durationSeconds({ amount: '16', unit: 'seconds' })).toBeNull()
+    expect(durationSeconds({ amount: '30', unit: 'seconds' }, 15)).toBeNull()
+    expect(durationSeconds({ amount: '180', unit: 'minutes' })).toBe(10_800)
+    expect(durationSeconds({ amount: '180.25', unit: 'minutes' })).toBeNull()
+  })
+
+  it('round-trips whole wire minutes through hours and days without rounding invalid entries', () => {
+    for (const minutes of [1, 90, 1_440, MAX_INTERVAL_MINUTES]) {
+      expect(intervalMinutes({ amount: String(minutes / 60), unit: 'hours' })).toBe(minutes)
+      expect(intervalMinutes({ amount: String(minutes / 1440), unit: 'days' })).toBe(minutes)
+    }
+    expect(intervalMinutes({ amount: '1.01', unit: 'hours' })).toBeNull()
+    expect(intervalMinutes({ amount: '1.5', unit: 'minutes' })).toBeNull()
+    expect(intervalMinutes({ amount: String(MAX_INTERVAL_MINUTES + 1), unit: 'minutes' })).toBeNull()
+  })
+
+  it.each([[59, 'Dưới 1 phút'], [60, '1 phút'], [3599, '59 phút'], [3600, '1 giờ'], [86_399, '23 giờ'], [86_400, '1 ngày'], [710_040, '8 ngày']])(
+    'floors %d seconds of uptime to %s', (seconds, label) => expect(uptimeLabel(seconds)).toBe(label),
+  )
 })

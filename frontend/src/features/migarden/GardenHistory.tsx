@@ -10,7 +10,7 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@
 import { cn } from '@/lib/utils'
 import { garden, gardenOptions, gardenKey, type Command, type HistoryItem, type TimelineItem } from './api'
 import { historyPoll, type GardenTimelineModel } from './historyQuery'
-import { duration, explainReason, historyLabel, instantLabel, reconcileRecent, sources, statusLabels, timeLabel } from './presentation'
+import { activityLabel, dateLabel, duration, explainReason, historyLabel, instantLabel, isManualSource, reconcileRecent, sources, statusLabels, timeLabel } from './presentation'
 
 const results: Record<string, string> = {
   completed: 'Hoàn tất', stopped: 'Đã dừng', stop_processed: 'Xử lý Dừng',
@@ -26,11 +26,12 @@ const preciseTime = new Intl.DateTimeFormat('vi-VN', {
 
 const eventTime = (item: HistoryItem) => item.time_quality === 'unknown' ? null : item.occurred_at
 
-function resultLabel(item: TimelineItem) {
+function resultLabel(item: HistoryItem | TimelineItem) {
   if (scheduleEdits.has(item.kind)) return 'Đã lưu'
   if (item.kind === 'config_applied') return 'ESP xác nhận'
   if (item.kind === 'remote_stop' || item.kind === 'stop_processed') {
-    const result = item.evidence.find(event => event.kind === 'stop_processed')?.result ?? item.result
+    const report = 'evidence' in item ? item.evidence.find(event => event.kind === 'stop_processed') : undefined
+    const result = report?.result ?? item.result
     if (result === 'already_off') return 'Dừng khi đầu ra đã tắt'
     if (result === 'close_requested') return 'Đã yêu cầu tắt đầu ra'
   }
@@ -72,18 +73,21 @@ function TimelineMoment({ item }: { item: TimelineItem }) {
     : <Moment at={occurred} />
 }
 
-function TimelineDetails({ item }: { item: TimelineItem }) {
+function TimelineDetails({ item }: { item: HistoryItem | TimelineItem }) {
+  const session = 'evidence' in item && item.kind === 'session' ? item : null
+  const events = session?.evidence ?? [item, ...('evidence' in item ? item.evidence : [])]
   return <div className="space-y-3 text-sm">
-    {item.kind === 'session' && <dl className="grid grid-cols-2 gap-2">
-      <dt>Bắt đầu</dt><dd><Moment at={item.started_at} /></dd>
-      <dt>Kết thúc</dt><dd><Moment at={item.ended_at} /></dd>
+    {session && <dl className="grid grid-cols-2 gap-2">
+      <dt>Bắt đầu</dt><dd><Moment at={session.started_at} /></dd>
+      <dt>Kết thúc</dt><dd><Moment at={session.ended_at} /></dd>
       <dt>Thời lượng đã báo</dt><dd>{item.duration_seconds === null ? 'Chưa rõ' : duration(item.duration_seconds)}</dd>
     </dl>}
+    {!session && item.duration_seconds !== null && <p>Thời lượng đã báo: {duration(item.duration_seconds)}</p>}
     {item.planned_duration_seconds !== null && <p>Dự kiến: {duration(item.planned_duration_seconds)}</p>}
     {item.config_ref && <p className="break-all text-muted-foreground">
       {item.config_known ? 'Bản cấu hình: ' + item.config_ref : 'Thiếu bản cấu hình gốc.'}
     </p>}
-    {(item.kind === 'session' ? item.evidence : [item, ...item.evidence]).map(event => <div className="rounded-lg border border-border p-3" key={event.id}>
+    {events.map(event => <div className="rounded-lg border border-border p-3" key={event.id}>
       <p className="font-bold">{historyLabel(event)}</p>
       <p>{eventTime(event) ? instantLabel(eventTime(event)!) : 'Chưa rõ giờ nguồn'}</p>
       {event.received_at && <p className="text-muted-foreground">Web nhận: {instantLabel(event.received_at)}</p>}
@@ -95,36 +99,74 @@ function TimelineDetails({ item }: { item: TimelineItem }) {
   </div>
 }
 
-export function GardenRecent({ onNavigate, currentRequests }: {
-  onNavigate: () => void; currentRequests: (Command | null)[];
+function ActivityDetails({ item, close, onVersion, restoreFocus }: {
+  item: HistoryItem | TimelineItem | null
+  close: () => void
+  onVersion: (ref: string) => void
+  restoreFocus: () => void
 }) {
+  const version = item?.config_known ? item.config_ref : null
+  return <Dialog open={item !== null} onOpenChange={open => { if (!open) close() }}>
+    <DialogContent className="max-h-[85dvh] overflow-y-auto" onCloseAutoFocus={event => {
+      event.preventDefault()
+      restoreFocus()
+    }}>
+      <DialogHeader><DialogTitle>{item && (item.kind === 'session' && !isManualSource(item.source) ? 'Chi tiết lượt tưới' : activityLabel(item))}</DialogTitle>
+        <DialogDescription>{item && <>{resultLabel(item)} · <SourceLabel source={item.source} kind={item.kind} /> · Khu A</>}</DialogDescription>
+      </DialogHeader>
+      {item && <TimelineDetails item={item} />}
+      {version && <Button variant="outline" className="min-h-11" onClick={() => { close(); onVersion(version) }}>Xem phiên bản</Button>}
+    </DialogContent>
+  </Dialog>
+}
+
+export function GardenRecent({ onNavigate, onVersion, currentRequests }: {
+  onNavigate: () => void; onVersion: (ref: string) => void; currentRequests: (Command | null)[];
+}) {
+  const [selected, setSelected] = useState<HistoryItem | null>(null)
+  const opener = useRef<HTMLButtonElement>(null)
+  const historyLink = useRef<HTMLButtonElement>(null)
   const query = useQuery({
     queryKey: gardenKey('history', 'limit=4'),
     queryFn: ({ signal }) => garden.history(new URLSearchParams({ limit: '4' }), signal),
     ...gardenOptions, refetchInterval: historyPoll,
   })
   const items = reconcileRecent(query.data?.items ?? [], currentRequests)
+  const detail = items.find(item => item.id === selected?.id) ?? selected
   return <Card data-testid="garden-recent" className="min-w-0">
     <CardHeader className="flex flex-wrap items-center justify-between gap-2">
-      <h3 className="text-xl font-extrabold">Gần đây</h3>
-      <Button type="button" variant="ghost" className="min-h-11 text-primary" onClick={onNavigate}>Xem lịch sử</Button>
+      <h3 className="text-xl font-extrabold">Hoạt động gần đây</h3>
+      <Button ref={historyLink} type="button" variant="ghost" className="min-h-11 text-primary" onClick={onNavigate}>Xem lịch sử</Button>
     </CardHeader>
     <CardContent>
       {query.isPending && <p role="status">Đang tải lịch sử…</p>}
       {query.isError && <p role="alert">Không cập nhật được lịch sử.</p>}
       {query.data && !items.length && <p className="text-sm text-muted-foreground">Chưa nhận được sự kiện phù hợp.</p>}
-      <ul className="divide-y divide-muted">{items.map(item => <li key={item.id} className="grid min-w-0 grid-cols-[auto_minmax(0,1fr)] gap-2 py-2">
-        <p className="text-sm font-bold tabular-nums">{eventTime(item) ? timeLabel(eventTime(item)!) : 'Chưa rõ giờ'}</p>
-        <div className="min-w-0 break-words">
-          <p className="font-bold">{historyLabel(item)} · {item.source ? sources[item.source] : 'Chưa rõ nguồn'}</p>
-          <p className="text-sm text-muted-foreground">
-            {item.result && (statusLabels[item.result] ?? item.result)}
-            {item.duration_seconds !== null && ' · ' + duration(item.duration_seconds)}
-            {item.kind === 'session_ended' && item.duration_seconds === null && ' · Không đủ dữ liệu thời lượng'}
-          </p>
-        </div>
-      </li>)}</ul>
+      <ul className="divide-y divide-muted">{items.map(item => {
+        const at = eventTime(item)
+        return <li key={item.id}>
+          <Button type="button" variant="ghost" className="grid h-auto min-h-11 w-full grid-cols-[auto_minmax(0,1fr)_auto] gap-2 whitespace-normal px-1.5 py-2 text-left"
+            onClick={event => { opener.current = event.currentTarget; setSelected(item) }}>
+            {at ? <time dateTime={at} className="font-bold tabular-nums">
+              {timeLabel(at)}<span className="block text-xs font-medium text-muted-foreground">{dateLabel(at)}</span>
+            </time> : <span className="text-xs text-muted-foreground">Chưa rõ giờ</span>}
+            <span className="min-w-0 break-words">
+              <span className="block font-bold">{activityLabel(item)}</span>
+              <span className="block text-sm text-muted-foreground">
+                {[
+                  item.source ? sources[item.source] : 'Chưa rõ nguồn',
+                  item.result && (statusLabels[item.result] ?? item.result),
+                  item.duration_seconds !== null ? duration(item.duration_seconds) : item.kind === 'session_ended' ? 'Không đủ dữ liệu thời lượng' : null,
+                ].filter(Boolean).join(' · ')}
+              </span>
+            </span>
+            <ChevronRight aria-hidden="true" />
+          </Button>
+        </li>
+      })}</ul>
     </CardContent>
+    <ActivityDetails item={detail} close={() => setSelected(null)} onVersion={onVersion}
+      restoreFocus={() => (opener.current?.isConnected ? opener.current : historyLink.current)?.focus()} />
   </Card>
 }
 export function GardenHistory({ timeline, onVersion }: { timeline: GardenTimelineModel; onVersion: (ref: string) => void }) {
@@ -192,8 +234,11 @@ export function GardenHistory({ timeline, onVersion }: { timeline: GardenTimelin
               {item.kind === 'session' ? <>
                 <td className="px-3 py-2"><Moment at={item.started_at} /></td>
                 <td className="px-3 py-2"><Moment at={item.ended_at} /></td>
-              </> : <td colSpan={2} className="px-3 py-2"><span className="mr-2 font-semibold">{historyLabel(item)}</span><TimelineMoment item={item} /></td>}
-              <td className="px-3 py-2"><SourceLabel source={item.source} kind={item.kind} /></td>
+              </> : <td colSpan={2} className="px-3 py-2"><span className="mr-2 font-semibold">{activityLabel(item)}</span><TimelineMoment item={item} /></td>}
+              <td className="px-3 py-2">
+                {item.kind === 'session' && isManualSource(item.source) && <p className="font-semibold">{activityLabel(item)}</p>}
+                <SourceLabel source={item.source} kind={item.kind} />
+              </td>
               <td className="px-3 py-2">{item.duration_seconds === null ? '—' : duration(item.duration_seconds)}</td>
               <td className="px-3 py-2"><ResultLabel item={item} /></td>
               <td className="px-3 py-2"><Button type="button" variant="ghost" className="min-h-11" onClick={e => openDetail(item, e.currentTarget)}>Chi tiết</Button>{item.config_ref && item.config_known && <Button variant="outline" className="min-h-11" onClick={() => onVersion(item.config_ref!)}>Xem phiên bản</Button>}</td>
@@ -205,7 +250,10 @@ export function GardenHistory({ timeline, onVersion }: { timeline: GardenTimelin
             onClick={e => openDetail(item, e.currentTarget)}>
             <span className="min-w-0 space-y-1">
               <span className="block font-bold">
-                {item.kind === 'session' ? <><Moment at={item.started_at} /> – <Moment at={item.ended_at} /></> : <>{historyLabel(item)} · <TimelineMoment item={item} /></>}
+                {item.kind === 'session' ? <>
+                  {isManualSource(item.source) && <span className="block">{activityLabel(item)}</span>}
+                  <Moment at={item.started_at} /> – <Moment at={item.ended_at} />
+                </> : <>{activityLabel(item)} · <TimelineMoment item={item} /></>}
               </span>
               <span className="flex flex-wrap items-center gap-2 text-xs text-muted-foreground">
                 <SourceLabel source={item.source} kind={item.kind} /> · {item.duration_seconds === null ? '—' : duration(item.duration_seconds)}
@@ -225,18 +273,8 @@ export function GardenHistory({ timeline, onVersion }: { timeline: GardenTimelin
           Cũ hơn<ChevronRight aria-hidden="true" />
         </Button>
       </div>
-      <Dialog open={detail !== null} onOpenChange={open => { if (!open) setSelected(null) }}>
-        <DialogContent className="max-h-[85dvh] overflow-y-auto" onCloseAutoFocus={event => {
-          event.preventDefault()
-          if (opener.current?.isConnected) opener.current.focus()
-          else heading.current?.focus()
-        }}>
-          <DialogHeader><DialogTitle>{detail?.kind === 'session' ? 'Chi tiết lượt tưới' : detail && historyLabel(detail)}</DialogTitle>
-            <DialogDescription>{detail && resultLabel(detail)} · Khu A</DialogDescription></DialogHeader>
-          {detail && <TimelineDetails item={detail} />}
-          {detail?.config_ref && detail.config_known && <Button variant="outline" onClick={() => { setSelected(null); onVersion(detail.config_ref!) }}>Xem phiên bản</Button>}
-        </DialogContent>
-      </Dialog>
+      <ActivityDetails item={detail} close={() => setSelected(null)} onVersion={onVersion}
+        restoreFocus={() => (opener.current?.isConnected ? opener.current : heading.current)?.focus()} />
     </CardContent>
   </Card>
 }

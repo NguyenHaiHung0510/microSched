@@ -126,6 +126,35 @@ def test_idle_zero_sql_connections_lease_restart_reconnect_and_six_hour_boundary
     run_cell(case)
 
 
+def test_visible_state_reuses_zone_and_applied_config_rows(run_cell):
+    async def case(cell, *_):
+        ref = await cell.configured()
+        selects = []
+        engine = deps.get_sessionmaker().kw["bind"].sync_engine
+
+        def on_sql(_, __, statement, *rest):
+            if statement.startswith("SELECT"):
+                selects.append(statement)
+
+        event.listen(engine, "before_cursor_execute", on_sql)
+        try:
+            response = await cell.human.get(ROOT + "/state", headers={"X-MiGarden-Visible": "1"})
+        finally:
+            event.remove(engine, "before_cursor_execute", on_sql)
+        assert response.status_code == 200
+        config = response.json()["config"]
+        assert config["desired"] == config["applied"]
+        assert config["desired"]["config_ref"] == ref
+        assert config["desired_saved_at"] is not None
+        assert config["application_status"] == "applied"
+        gate = cell.device._transport.app.state.migarden_quiet
+        assert gate.routing_loaded and gate.human_until > gate.now()
+        assert sum("FROM microsched.migarden_zone" in statement for statement in selects) == 1
+        assert sum("FROM microsched.migarden_config" in statement for statement in selects) == 1
+
+    run_cell(case)
+
+
 def test_wrong_auth_cold_start_cannot_poison_valid_event_or_stop(run_cell, monkeypatch):
     async def case(cell, admin, __):
         ref = await cell.configured()

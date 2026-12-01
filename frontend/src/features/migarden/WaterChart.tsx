@@ -34,7 +34,7 @@ export function WaterChart() {
   const picked = points.find(point => point.day === selected)
   return <Card data-testid="migarden-chart" className="min-w-0">
     <CardHeader className="flex flex-wrap items-center justify-between gap-2">
-      <h3 className="text-xl font-extrabold">Phút tưới theo ngày</h3>
+      <h3 className="text-xl font-extrabold">Thời gian đầu ra theo ngày</h3>
       <div className="flex gap-2" aria-label="Khoảng biểu đồ">
         {([7, 30] as const).map(count => <Button key={count} type="button" aria-pressed={days === count}
           variant={days === count ? 'selected' : 'outline'} className="min-h-11"
@@ -99,16 +99,29 @@ export function WaterChart() {
           {dayLabel(forecast!.day!)} · {duration(forecast!.day_total_seconds!)} {possible ? 'có thể vẫn chạy theo bản ESP xác nhận trước; bản mới chưa được xác nhận.' : 'theo bản đã lưu. Tới giờ, Controller vẫn kiểm giới hạn.'}
         </p>}
         <p className="text-sm text-muted-foreground">Thời gian đầu ra từ các lượt đã kết thúc được báo về. Có thể còn thiếu báo cáo.</p>
-        <Button type="button" className="min-h-11" variant="ghost" aria-expanded={table} onClick={() => setTable(!table)}>
+        <Button type="button" className="min-h-11" variant="ghost" aria-expanded={table} aria-controls="garden-daily-table" onClick={() => setTable(!table)}>
           {table ? 'Ẩn số liệu theo ngày' : 'Xem số liệu theo ngày'}
         </Button>
-        {table && <ul className="grid gap-2 text-sm sm:grid-cols-2">
-          {points.map(point => <li key={point.day} className="rounded border border-muted bg-background p-2">
-            <time dateTime={point.day} className="font-bold">{dayLabel(point.day)}</time>{' · '}
-            {point.coverage === 'unknown' ? 'Thiếu dữ liệu' : series.filter(source => point[source.key] !== null)
-              .map(source => source.label + ': ' + duration(point[source.key]!)).join(' · ') + ' (đã nhận)'}
-          </li>)}
-        </ul>}
+        {table && <div className="rounded-lg border border-border">
+          <table id="garden-daily-table" className="w-full text-left text-sm">
+            <caption className="sr-only">Số liệu đầu ra theo ngày · Giờ Hà Nội</caption>
+            <thead className="bg-muted"><tr>
+              <th scope="col" className="px-3 py-2">Ngày</th>
+              <th scope="col" className="px-3 py-2">Thời gian đầu ra</th>
+            </tr></thead>
+            <tbody className="divide-y divide-border">
+              {points.map(point => <tr key={point.day}>
+                <th scope="row" className="px-3 py-2 tabular-nums"><time dateTime={point.day}>{dayLabel(point.day)}</time></th>
+                <td className="px-3 py-2">{point.coverage === 'unknown' ? 'Thiếu dữ liệu' : series.filter(source => point[source.key] !== null)
+                  .map(source => source.label + ': ' + duration(point[source.key]!)).join(' · ') + ' (đã nhận)'}</td>
+              </tr>)}
+              {hasForecast && <tr>
+                <th scope="row" className="px-3 py-2 tabular-nums"><time dateTime={forecast.day!}>{dayLabel(forecast.day!)}</time></th>
+                <td className="px-3 py-2">{possible ? 'Có thể chạy theo bản trước' : 'Dự kiến'} · {duration(forecast.day_total_seconds!)}</td>
+              </tr>}
+            </tbody>
+          </table>
+        </div>}
       </>}
     </CardContent>
   </Card>

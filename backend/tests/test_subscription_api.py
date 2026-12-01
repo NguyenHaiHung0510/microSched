@@ -280,10 +280,10 @@ def test_renew_is_idempotent_and_pushes_expiry_once(pg_dsn: str):
         try:
             tracker = await _create_tracker(client)
             tracker_ids.append(UUID(tracker["id"]))
-            # The anchor chain must stay in the future for any CI run date: use
-            # the LAST DAY of the current month (always >= today in +07:00).
+            # Use the next January 31 so every CI month exercises clamping in
+            # February and restoration of the original anchor in March.
             today = datetime.now(VN_TZ).date()
-            starts = today.replace(day=calendar.monthrange(today.year, today.month)[1])
+            starts = date(today.year + (today.month > 1), 1, 31)
             starts_iso = starts.isoformat()
             sub = await _create_subscription(
                 client,
@@ -302,18 +302,8 @@ def test_renew_is_idempotent_and_pushes_expiry_once(pg_dsn: str):
             assert first.json()["created"] is True
             first_expiry = first.json()["subscription"]["expires_on"]
 
-            def next_month_anchored(day: str, anchor: int) -> str:
-                """One period forward, keeping the ORIGINAL anchor day (§4.2)."""
-                value = date.fromisoformat(day)
-                if value.month == 12:
-                    year, month = value.year + 1, 1
-                else:
-                    year, month = value.year, value.month + 1
-                return date(
-                    year, month, min(anchor, calendar.monthrange(year, month)[1])
-                ).isoformat()
-
-            assert first_expiry == next_month_anchored(starts_iso, starts.day)
+            february_end = calendar.monthrange(starts.year, 2)[1]
+            assert first_expiry == date(starts.year, 2, february_end).isoformat()
 
             second = await client.post(f"/api/subscriptions/{sub['id']}/renew", json=payload)
             assert second.status_code == 200, second.text
@@ -330,17 +320,15 @@ def test_renew_is_idempotent_and_pushes_expiry_once(pg_dsn: str):
             finally:
                 await conn.close()
 
-            # A chained renewal keeps the anchor day: 31/01 → 28/02 → 31/03 (§4.2).
+            # A chained renewal restores the original anchor after February (§4.2).
             third = await client.post(
                 f"/api/subscriptions/{sub['id']}/renew",
                 json={"entry_id": str(_uuid7())},
             )
             assert third.status_code == 200, third.text
-            assert third.json()["subscription"]["expires_on"] == next_month_anchored(
-                first_expiry, starts.day
+            assert (
+                third.json()["subscription"]["expires_on"] == date(starts.year, 3, 31).isoformat()
             )
-            if starts.day == 31:
-                assert third.json()["subscription"]["expires_on"].endswith("-31")
         finally:
             await client.aclose()
             await engine.dispose()

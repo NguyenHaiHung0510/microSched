@@ -2,17 +2,26 @@ import { ApiError } from '@/api'
 import { gardenServerNow, OUTPUT_FRESH_MS } from './liveReading'
 import type { Command, GardenState, HistoryItem, Source, Schedule } from './api'
 
+export function intervalLabel(minutes: number) {
+  if (minutes % 1440 === 0) return `${minutes / 1440} ngày`
+  if (minutes % 60 === 0) return `${minutes / 60} giờ`
+  return `${minutes} phút`
+}
+
 export function scheduleLabel(schedule: Schedule) {
   const r = schedule.recurrence
   const when = r.kind === 'daily' ? `Hằng ngày · ${r.at_local_time}`
     : r.kind === 'weekly' ? `Thứ ISO ${r.days_of_week.join(', ')} · ${r.at_local_time}`
-      : r.kind === 'once' ? `Một lần · ${instantLabel(r.at)}` : `Mỗi ${r.interval_minutes} phút từ ${instantLabel(r.anchor_at)}`
+      : r.kind === 'once' ? `Một lần · ${instantLabel(r.at)}` : `Mỗi ${intervalLabel(r.interval_minutes)} từ ${instantLabel(r.anchor_at)}`
   return `${schedule.enabled ? when : 'Tạm dừng'} · ${duration(schedule.duration_seconds)}`
 }
 
 export const sources: Record<Source, string> = {
   schedule: 'Theo lịch', remote: 'Từ web', local_button: 'Tại nút',
 }
+export const manualOutputLabel = 'Bật đầu ra · Tự do'
+export const isManualSource = (source: Source | null) => source === 'remote' || source === 'local_button'
+
 const tz = 'Asia/Ho_Chi_Minh'
 const shortDate = new Intl.DateTimeFormat('vi-VN', { timeZone: tz, day: '2-digit', month: '2-digit' })
 const shortTime = new Intl.DateTimeFormat('vi-VN', { timeZone: tz, hour: '2-digit', minute: '2-digit', hourCycle: 'h23' })
@@ -27,6 +36,12 @@ export const dayLabel = (day: string) => day.slice(8, 10) + '/' + day.slice(5, 7
 export const duration = (seconds: number) =>
   [Math.floor(seconds / 60) ? Math.floor(seconds / 60) + ' phút' : '',
     seconds % 60 || !seconds ? seconds % 60 + ' giây' : ''].filter(Boolean).join(' ')
+export function uptimeLabel(seconds: number) {
+  if (seconds < 60) return 'Dưới 1 phút'
+  if (seconds < 3600) return `${Math.floor(seconds / 60)} phút`
+  if (seconds < 86_400) return `${Math.floor(seconds / 3600)} giờ`
+  return `${Math.floor(seconds / 86_400)} ngày`
+}
 export const stopwatch = (seconds: number) =>
   [Math.floor(seconds / 60), seconds % 60].map(unit => String(unit).padStart(2, '0')).join(':')
 export const localInput = (at: string) => {
@@ -139,4 +154,12 @@ export function historyLabel(item: HistoryItem): string {
   if (item.kind === 'session_ended') return 'Kết quả lượt tưới'
   if (item.kind === 'occurrence_decided') return 'Cơ hội lịch'
   return 'Yêu cầu bị từ chối'
+}
+
+export function activityLabel(item: HistoryItem): string {
+  if (item.kind === 'remote_start') return 'Yêu cầu bật đầu ra'
+  if (isManualSource(item.source) && ['session', 'session_started', 'session_ended'].includes(item.kind)) {
+    return manualOutputLabel
+  }
+  return item.kind === 'session' ? 'Lượt đầu ra' : historyLabel(item)
 }
