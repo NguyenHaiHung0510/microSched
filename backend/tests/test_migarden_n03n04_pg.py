@@ -155,6 +155,30 @@ def test_visible_state_reuses_zone_and_applied_config_rows(run_cell):
     run_cell(case)
 
 
+def test_current_config_exchange_does_not_read_config_rows(run_cell):
+    async def case(cell, *_):
+        ref = await cell.configured()
+        cell.tick(2)
+        config_reads = []
+        engine = deps.get_sessionmaker().kw["bind"].sync_engine
+
+        def on_sql(_, __, statement, *rest):
+            if "FROM microsched.migarden_config" in statement:
+                config_reads.append(statement)
+
+        event.listen(engine, "before_cursor_execute", on_sql)
+        try:
+            response = await post(cell, ref)
+        finally:
+            event.remove(engine, "before_cursor_execute", on_sql)
+        assert response.status_code == 200
+        assert response.json()["extension"] == EXTENSION
+        assert response.json()["desired_config"] is None
+        assert not config_reads
+
+    run_cell(case)
+
+
 def test_wrong_auth_cold_start_cannot_poison_valid_event_or_stop(run_cell, monkeypatch):
     async def case(cell, admin, __):
         ref = await cell.configured()
