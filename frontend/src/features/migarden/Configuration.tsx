@@ -7,16 +7,18 @@ import { Checkbox } from '@/components/ui/checkbox'
 import { Input } from '@/components/ui/input'
 import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@/components/ui/select'
 import { garden, gardenConfigMutation, gardenKey, type Bundle, type Config, type ConfigView, type Recurrence } from './api'
-import { duration, errorText, explainReason, fromLocal, instantLabel, localInput } from './presentation'
+import { duration, errorText, explainReason, fromLocal, instantLabel, intervalLabel, localInput } from './presentation'
+import { TimeField } from './TimeField'
+import { durationSeconds, intervalMinutes, minuteValue, type TimeValue } from './timeInput'
 
 const patterns = {
   once: 'Một lần', daily: 'Hằng ngày', weekly: 'Theo thứ', interval: 'Theo chu kỳ',
 }
 const weekdays = ['T2', 'T3', 'T4', 'T5', 'T6', 'T7', 'CN']
 type Form = {
-  enabled: boolean; effective: string; until: string; watering: string; kind: Recurrence['kind'];
-  at: string; localTime: string; weekdays: number[]; anchor: string; interval: string;
-  manual: string; perRun: string; total: string;
+  enabled: boolean; effective: string; until: string; watering: TimeValue; kind: Recurrence['kind'];
+  at: string; localTime: string; weekdays: number[]; anchor: string; interval: TimeValue;
+  manual: TimeValue; perRun: TimeValue; total: TimeValue;
 }
 type Draft = { baseline: Form; ref: string | null; value: Form }
 
@@ -27,32 +29,27 @@ function formFrom(config: Config | null, initialTime: string): Form {
   return {
     enabled: schedule?.enabled ?? false,
     effective, until: schedule?.effective_until ? localInput(schedule.effective_until) : '',
-    watering: String((schedule?.duration_seconds ?? 900) / 60),
+    watering: minuteValue((schedule?.duration_seconds ?? 900) / 60),
     kind: recurrence?.kind ?? 'daily',
     at: recurrence?.kind === 'once' ? localInput(recurrence.at) : effective,
     localTime: recurrence?.kind === 'daily' || recurrence?.kind === 'weekly' ? recurrence.at_local_time : '07:00',
     weekdays: recurrence?.kind === 'weekly' ? recurrence.days_of_week : [],
     anchor: recurrence?.kind === 'interval' ? localInput(recurrence.anchor_at) : effective,
-    interval: recurrence?.kind === 'interval' ? String(recurrence.interval_minutes) : '1440',
-    manual: String((config?.policy.manual_duration_seconds ?? 900) / 60),
-    perRun: String((config?.policy.max_session_seconds ?? 1800) / 60),
-    total: String((config?.policy.max_window_seconds ?? 7200) / 60),
+    interval: minuteValue(recurrence?.kind === 'interval' ? recurrence.interval_minutes : 1440),
+    manual: minuteValue((config?.policy.manual_duration_seconds ?? 900) / 60),
+    perRun: minuteValue((config?.policy.max_session_seconds ?? 1800) / 60),
+    total: minuteValue((config?.policy.max_window_seconds ?? 7200) / 60),
   }
-}
-
-function seconds(value: string): number {
-  const result = Number(value) * 60
-  if (!value || !Number.isFinite(result) || result < 15 || result > 10_800 || result % 15 !== 0) {
-    throw new Error('Thời lượng phải từ 0,25 đến 180 phút, theo bước 15 giây.')
-  }
-  return result
 }
 
 function bundleFrom(value: Form): Bundle {
-  const manual = seconds(value.manual)
-  const maxSession = seconds(value.perRun)
-  const maxWindow = seconds(value.total)
-  const watering = seconds(value.watering)
+  const manual = durationSeconds(value.manual)
+  const maxSession = durationSeconds(value.perRun)
+  const maxWindow = durationSeconds(value.total)
+  const watering = durationSeconds(value.watering)
+  if (manual === null || maxSession === null || maxWindow === null || watering === null) {
+    throw new Error('Thời lượng phải từ 15 giây đến 180 phút, theo bước 15 giây.')
+  }
   if (!(manual <= maxSession && maxSession <= maxWindow)) {
     throw new Error('Thời lượng nút START ≤ tối đa mỗi lượt ≤ tổng tối đa trong 3 giờ.')
   }
@@ -68,8 +65,8 @@ function bundleFrom(value: Form): Bundle {
     }
     recurrence = { kind: 'once', at }
   } else if (value.kind === 'interval') {
-    const n = Number(value.interval)
-    if (!Number.isInteger(n) || n < 1 || n > 2_147_483_647) throw new Error('Chu kỳ phải là số phút nguyên, lớn hơn 0.')
+    const n = intervalMinutes(value.interval)
+    if (n === null) throw new Error('Chu kỳ phải quy đổi thành số phút nguyên trong giới hạn cho phép.')
     recurrence = { kind: 'interval', anchor_at: fromLocal(value.anchor), interval_minutes: n }
   } else {
     if (!/^(?:[01][0-9]|2[0-3]):[0-5][0-9]$/.test(value.localTime)) throw new Error('Chọn giờ tưới.')
@@ -82,13 +79,6 @@ function bundleFrom(value: Form): Bundle {
     policy: { manual_duration_seconds: manual, max_session_seconds: maxSession, max_window_seconds: maxWindow, window_seconds: 10800 },
     schedule: { enabled: value.enabled, effective_from: start, effective_until: until, duration_seconds: watering, recurrence },
   }
-}
-
-function DurationField({ id, label, value, change, disabled }: { id: string; label: string; value: string; change: (v: string) => void; disabled: boolean }) {
-  return <label htmlFor={id} className="grid grid-cols-[minmax(0,1fr)_minmax(5rem,7rem)_auto] items-center gap-2 text-sm">
-    <span>{label}</span><Input id={id} type="number" value={value} min={0.25} max={180} step={0.25} required disabled={disabled}
-      className="min-h-11 text-base" onChange={event => change(event.target.value)} /><span>phút</span>
-  </label>
 }
 
 function DateField({ id, label, value, change, disabled, required = true }: {
@@ -130,6 +120,8 @@ export function Configuration({ config, connected, onSaved }: {
   const baseline = formFrom(config.desired, initial)
   const ref = config.desired?.config_ref ?? null
   const value = draft?.value ?? baseline
+  const wateringSeconds = durationSeconds(value.watering)
+  const repeatMinutes = value.kind === 'interval' ? intervalMinutes(value.interval) : null
   const dirty = Boolean(draft && JSON.stringify(draft.value) !== JSON.stringify(draft.baseline))
   const conflict = Boolean(draft && draft.ref !== ref)
   const write = useMutation({
@@ -182,10 +174,8 @@ export function Configuration({ config, connected, onSaved }: {
           {value.kind === 'once' && <DateField id="garden-once" label="Ngày và giờ tưới" value={value.at} change={v => edit('at', v)} disabled={pending} />}
           {value.kind === 'interval' && <>
             <DateField id="garden-anchor" label="Mốc đầu chu kỳ" value={value.anchor} change={v => edit('anchor', v)} disabled={pending} />
-            <label htmlFor="garden-interval" className="grid gap-1">Lặp mỗi (phút)
-              <Input id="garden-interval" className="min-h-11 text-base" type="number" min={1} max={2147483647}
-                required value={value.interval} disabled={pending} onChange={event => edit('interval', event.target.value)} />
-            </label>
+            <TimeField id="garden-interval" label="Lặp mỗi" interval value={value.interval} onChange={v => edit('interval', v)} disabled={pending} />
+            <p className="text-sm text-muted-foreground">Chu kỳ quy đổi về số phút nguyên. Chọn Phút để nhập các chu kỳ như 90 phút.</p>
           </>}
           {(value.kind === 'daily' || value.kind === 'weekly') && <label htmlFor="garden-time" className="grid min-w-0 gap-1">
             Giờ tưới<Input id="garden-time" className="min-h-11 w-full text-base" type="time" required
@@ -201,10 +191,11 @@ export function Configuration({ config, connected, onSaved }: {
               </Button>)}
             </div>
           </fieldset>}
-          <DurationField id="garden-watering" label="Thời lượng mỗi lần" value={value.watering} change={v => edit('watering', v)} disabled={pending} />
+          <TimeField id="garden-watering" label="Thời lượng mỗi lần" value={value.watering} onChange={v => edit('watering', v)} disabled={pending} />
           <p className="rounded-lg bg-accent p-3 font-bold text-accent-foreground">
-            {value.enabled ? patterns[value.kind] + (value.kind === 'daily' || value.kind === 'weekly' ? ' lúc ' + value.localTime : '') +
-              (Number(value.watering) > 0 ? ' · ' + duration(Math.round(Number(value.watering) * 60)) : '') : 'Lịch đang tạm dừng trong bản này'}
+            {value.enabled ? (repeatMinutes === null ? patterns[value.kind] : 'Mỗi ' + intervalLabel(repeatMinutes)) +
+              (value.kind === 'daily' || value.kind === 'weekly' ? ' lúc ' + value.localTime : '') +
+              (wateringSeconds === null ? '' : ' · ' + duration(wateringSeconds)) : 'Lịch đang tạm dừng trong bản này'}
           </p>
         </CardContent>
       </Card>
@@ -213,13 +204,13 @@ export function Configuration({ config, connected, onSaved }: {
           <h3 className="flex items-center gap-2 text-lg font-extrabold"><SlidersHorizontal aria-hidden="true" className="size-5 text-primary" /> Nút tại tủ và giới hạn tưới</h3>
         </CardHeader>
         <CardContent className="space-y-3">
-          <DurationField id="garden-manual" label="Thời lượng nút START" value={value.manual} change={v => edit('manual', v)} disabled={pending} />
-          <DurationField id="garden-run-max" label="Tối đa mỗi lượt" value={value.perRun} change={v => edit('perRun', v)} disabled={pending} />
-          <DurationField id="garden-window-max" label="Tổng tối đa" value={value.total} change={v => edit('total', v)} disabled={pending} />
+          <TimeField id="garden-manual" label="Thời lượng nút START" value={value.manual} onChange={v => edit('manual', v)} disabled={pending} />
+          <TimeField id="garden-run-max" label="Tối đa mỗi lượt" value={value.perRun} onChange={v => edit('perRun', v)} disabled={pending} />
+          <TimeField id="garden-window-max" label="Tổng tối đa" value={value.total} onChange={v => edit('total', v)} disabled={pending} />
           <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg bg-muted px-3 py-2">
             <span>Trong bất kỳ</span><strong>3 giờ nào</strong>
           </div>
-          <p className="text-sm text-muted-foreground">Giới hạn áp dụng chung cho lịch, web và nút tại tủ. Số phút có thể nhập theo bước 0,25 phút (15 giây).</p>
+          <p className="text-sm text-muted-foreground">Giới hạn áp dụng chung cho lịch, web và nút tại tủ. Thời lượng theo bước 15 giây.</p>
           <p className="text-sm text-muted-foreground">Bản mới áp dụng khi Controller rảnh. Lượt đang chạy giữ thời lượng đã nhận.</p>
         </CardContent>
       </Card>

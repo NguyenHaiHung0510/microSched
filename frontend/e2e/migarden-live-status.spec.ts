@@ -106,6 +106,8 @@ test('A228 keeps output and receipt through in-flight/error GET; errors still gu
   const cell = await fixture(page)
   await open(page)
   await expect(headline(page)).toHaveText('Đầu ra tắt')
+  await expect(headline(page)).toHaveAttribute('data-output', 'off')
+  await expect(page.getByTestId('garden-device-live')).toHaveText('live and fresh')
   const receipt = await page.getByTestId('garden-now').locator('time').first().getAttribute('dateTime')
   cell.hold()
   await tick(page, 1000)
@@ -115,7 +117,10 @@ test('A228 keeps output and receipt through in-flight/error GET; errors still gu
   await cell.release(503)
   await tick(page, 0)
   await expect(page.getByText(/Không đọc được trạng thái mới/)).toBeVisible()
+  await expect(page.getByTestId('garden-device-live')).toHaveCount(0)
   await expect(headline(page)).toHaveText('Đầu ra tắt')
+  await expect(headline(page)).toHaveAttribute('data-output', 'unknown')
+  await expect(page.getByTestId('garden-last-confirmed')).toHaveAttribute('data-output', 'off')
   await expect(start(page)).toBeDisabled()
   await expect(page.getByTestId('garden-now').locator('time').first()).toHaveAttribute('dateTime', receipt!)
 })
@@ -169,10 +174,12 @@ test('A228 exactly 15s expires locally once without a network wake; START/Previe
   await page.clock.runFor(epoch + 14_999 - await page.evaluate(() => Date.now()))
   await page.waitForTimeout(30)
   await expect(confirm).toBeEnabled()
+  await expect(page.getByTestId('garden-device-live')).toHaveText('live and fresh')
   const calls = cell.calls.length
   await page.clock.runFor(1)
   await expect(confirm).toBeDisabled()
   await expect(headline(page)).toHaveText('Chưa rõ trạng thái')
+  await expect(page.getByTestId('garden-device-live')).toHaveCount(0)
   expect(cell.calls.length).toBe(calls)
   await page.clock.runFor(1)
   expect(cell.calls.length).toBe(calls)
@@ -190,6 +197,7 @@ test('A228 repeated snapshots age out; newer same-value receipts renew age witho
   const cell = await fixture(page)
   await open(page)
   await expect(start(page)).toBeEnabled()
+  await page.getByRole('button', { name: 'Chi tiết thiết bị', exact: true }).click()
   await page.getByRole('button', { name: 'Xem 7 ngày sức khỏe', exact: true }).click()
   await tick(page, 0)
   await tick(page, 15_000)
@@ -213,6 +221,8 @@ test('A228 actual ON/UNKNOWN preserve the matching last-confirmed line, active e
   cell.state = { ...cell.state, start_block_reason: 'busy', snapshot: { ...cell.state.snapshot!, active_session: { session_id: 'synthetic-on', request_id: null, trigger_source: 'schedule', started_at: at(), duration_seconds: 900, elapsed_seconds: 7, config_ref: 'synthetic-config' } } }
   await tick(page, 1000)
   await expect(headline(page)).toHaveText('Đang tưới')
+  await expect(headline(page)).toHaveAttribute('data-output', 'on')
+  await expect(headline(page)).toHaveAttribute('data-received-at', onReceipt)
   await expect(start(page)).toBeDisabled()
   await tick(page, 14_000)
   await expect(headline(page)).toHaveText('Chưa rõ trạng thái')
@@ -276,6 +286,7 @@ test('A228 same-ref evidence follows bounded history reads, not heartbeat receip
   await expect(page.getByTestId('garden-history')).toContainText('Tại nút')
   expect(cell.count('state')).toBe(stateCount)
   await page.getByRole('button', { name: 'Tổng quan', exact: true }).click()
+  await page.getByRole('button', { name: 'Chi tiết thiết bị', exact: true }).click()
   await page.getByRole('button', { name: 'Xem 7 ngày sức khỏe', exact: true }).click()
   await expect(page.getByRole('region', { name: 'Lịch sử sức khỏe' })).toBeVisible()
   const healthReads = cell.count('health'), dailyReads = cell.count('daily')
@@ -303,6 +314,106 @@ test('A228 accepted command cancels a delayed old GET and never stamps a fresh s
   await expect(page.getByTestId('garden-now').locator('time').first()).toHaveAttribute('dateTime', at())
   await tick(page, 14_000)
   await expect(headline(page)).toHaveText('Chưa rõ trạng thái')
+})
+
+test('D190 distinguishes pending clicks, HTTP acceptance and the last authenticated OFF', async ({ page }, info) => {
+  const cell = await fixture(page)
+  let confirmRoute: Route | undefined
+  let stopRoute: Route | undefined
+  await page.route('**/api/migarden/start/preview', route => {
+    expect(route.request().postDataJSON()).toEqual({ duration_seconds: 15 })
+    return route.fulfill({ json: {
+      preview_id: 'synthetic-15-seconds', duration_seconds: 15, expires_at: at(45_000), context: {
+        zone_id: cell.state.zone_id, binding_ref: cell.state.binding_ref, config_ref: cell.state.config.applied!.config_ref,
+        boot_id: 'synthetic-boot', control_epoch: 0,
+      },
+    } })
+  })
+  await page.route('**/api/migarden/start/confirm', route => { confirmRoute = route })
+  await page.route('**/api/migarden/stop', route => { stopRoute = route })
+  await open(page)
+
+  cell.hold()
+  await refresh(page).click()
+  await expect(page.getByRole('button', { name: 'Đang cập nhật…', exact: true })).toBeDisabled()
+  await expect.poll(() => cell.pending.length).toBe(1)
+  await expect(headline(page)).toHaveText('Đầu ra tắt')
+  await cell.release()
+  await tick(page, 0)
+
+  await start(page).click()
+  const dialog = page.getByRole('dialog')
+  const amount = dialog.getByLabel('Thời lượng tưới', { exact: true })
+  const unit = dialog.getByRole('combobox', { name: 'Đơn vị thời lượng tưới', exact: true })
+  await expect(unit).toHaveText('Phút')
+  await amount.fill('0.25')
+  await unit.click()
+  await page.getByRole('option', { name: 'Giây', exact: true }).click()
+  await expect(amount).toHaveValue('15')
+  await dialog.getByRole('button', { name: 'Xem trước', exact: true }).click()
+  await tick(page, 0)
+  await expect(dialog).toContainText('15 giây')
+  await dialog.getByRole('button', { name: 'Xác nhận tưới', exact: true }).click()
+  await tick(page, 0)
+  await expect(dialog.getByRole('status')).toHaveText('Đang gửi yêu cầu…')
+  await expect(dialog.getByRole('button', { name: 'Dừng tưới', exact: true })).toBeEnabled()
+  await expect.poll(() => confirmRoute !== undefined).toBe(true)
+  expect(confirmRoute!.request().postDataJSON()).toEqual({ preview_id: 'synthetic-15-seconds' })
+  const command = { request_id: 'synthetic-15-seconds', kind: 'start' as const, status: 'pending',
+    confirmed_at: at(1), expires_at: at(45_001), reason: null, duration_seconds: 15, config_ref: cell.state.config.applied!.config_ref }
+  cell.state = { ...cell.state, start_request: command, start_block_reason: 'start_pending' }
+  await confirmRoute!.fulfill({ json: command })
+  await tick(page, 0)
+  const control = page.getByTestId('garden-now')
+  await expect(control).toContainText('Đã gửi · Đang chờ thiết bị')
+  await expect(page.getByTestId('garden-start-status')).toHaveAttribute('data-status', 'pending')
+  const stopStatus = page.getByTestId('garden-stop-status')
+  await expect(page.getByTestId('garden-last-confirmed')).toContainText('Đầu ra tắt')
+  await expect(page.getByTestId('garden-last-confirmed').locator('time')).toHaveAttribute('dateTime', at())
+  await expect(start(page)).toBeDisabled()
+  await expect(page.getByTestId('garden-elapsed')).toHaveCount(0)
+
+  await control.getByRole('button', { name: 'Dừng tưới', exact: true }).click()
+  await tick(page, 0)
+  await expect(control).toContainText('Đang gửi lệnh dừng…')
+  await expect(stopStatus).toHaveAttribute('data-status', 'sending')
+  await expect(stopStatus).not.toHaveAttribute('data-request-id', /./)
+  await expect.poll(() => stopRoute !== undefined).toBe(true)
+  expect(stopRoute!.request().postDataJSON()).toEqual({})
+  const stop = { ...command, request_id: 'synthetic-stop', kind: 'stop' as const,
+    status: 'stop_requested', duration_seconds: null, expires_at: null }
+  cell.state = { ...cell.state, stop_request: stop, start_block_reason: 'stop_pending' }
+  await stopRoute!.fulfill({ json: stop })
+  await tick(page, 0)
+  await expect(control).toContainText('Đã gửi yêu cầu Dừng')
+  await expect(stopStatus).toHaveAttribute('data-status', 'stop_requested')
+  await expect(control).not.toContainText('Controller đã xử lý Dừng')
+  await expect(headline(page)).toHaveText('Đầu ra tắt')
+  await page.screenshot({ path: info.outputPath('stop-queued-last-off.png'), fullPage: true })
+
+  await tick(page, 15_000)
+  await expect(headline(page)).toHaveText('Chưa rõ trạng thái')
+  await expect(page.getByTestId('garden-last-confirmed')).toContainText('Đầu ra tắt')
+  await expect(page.getByTestId('garden-device-live')).toHaveCount(0)
+  cell.state = { ...cell.state, start_request: { ...command, status: 'stopped' }, stop_request: { ...stop, status: 'stop_confirmed' } }
+  cell.timeline({ coverage: 'partial', next_cursor: null, totals: null, items: [{
+    id: 'synthetic-late-terminal', kind: 'session_ended', source: 'remote', result: 'stopped', reason: 'remote_stop',
+    occurred_at: at(5_000), received_at: at(15_010), time_quality: 'synced', session_id: 'synthetic-short-session',
+    request_id: command.request_id, config_ref: command.config_ref, config_known: true,
+    duration_seconds: 3, planned_duration_seconds: null, scheduled_at: null, started_at: null, ended_at: null, evidence: [],
+  }] })
+  await refresh(page).click()
+  await tick(page, 0)
+  await expect(page.getByTestId('garden-recent')).toContainText('3 giây')
+  await expect(stopStatus).toHaveAttribute('data-status', 'stop_confirmed')
+  await expect(stopStatus).toHaveAttribute('data-request-id', 'synthetic-stop')
+  await expect(stopStatus).toContainText('Controller đã xử lý Dừng')
+  await expect(headline(page)).toHaveAttribute('data-output', 'unknown')
+  await expect(page.getByTestId('garden-last-confirmed').locator('time')).toHaveAttribute('dateTime', at())
+  await expect(page.getByTestId('garden-elapsed')).toHaveCount(0)
+  await info.attach('command-payloads', { body: JSON.stringify({
+    preview: { duration_seconds: 15 }, confirm: confirmRoute!.request().postDataJSON(), stop: stopRoute!.request().postDataJSON(),
+  }), contentType: 'application/json' })
 })
 
 test('A228 accepted config survives a delayed GET; dirty draft/conflict guard and background reads stay independent', async ({ page }) => {

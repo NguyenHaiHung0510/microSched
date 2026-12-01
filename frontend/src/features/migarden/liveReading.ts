@@ -69,8 +69,8 @@ export function invalidateGardenDependencies(client: QueryClient, previous: Gard
   }, { cancelRefetch: false })
 }
 export function refreshGarden(client: QueryClient) {
-  if (!humanActive()) return
-  void client.refetchQueries({ type: 'active', predicate: query => query.queryKey[0] === 'migarden' }, { cancelRefetch: false })
+  if (!humanActive()) return Promise.resolve()
+  return client.refetchQueries({ type: 'active', predicate: query => query.queryKey[0] === 'migarden' }, { cancelRefetch: false })
 }
 export async function patchGardenState(client: QueryClient, key: QueryKey, patch: Partial<Pick<GardenState, 'config' | 'start_request' | 'stop_request'>>) {
   await client.cancelQueries({ queryKey: key, exact: true })
