@@ -45,9 +45,14 @@ Owner = Annotated[AuthSession, Depends(require_session)]
 
 @router.get("/state")
 async def state(request: Request, db: Database) -> StateView:
-    result = await query_state(db, now_utc())
-    if request.headers.get("x-migarden-visible") == "1":
-        gate(request).remember_zone(await read_zone(db))
+    now = now_utc()
+    zone = await read_zone(db)
+    visible = request.headers.get("x-migarden-visible") == "1"
+    if visible:
+        # Publish the routing hint before awaiting the other projection reads.
+        gate(request).remember_zone(zone)
+    result = await query_state(db, zone, now)
+    if visible:
         mark_present(request, read_presence_seconds(request))
     return result
 
