@@ -1,11 +1,11 @@
-import { useState } from 'react'
+import { memo, useState } from 'react'
 import { useQuery } from '@tanstack/react-query'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardHeader } from '@/components/ui/card'
 import { cn } from '@/lib/utils'
 import { garden, gardenOptions, gardenKey, type DailyPoint } from './api'
 import { dayLabel, duration } from './presentation'
-import { humanActive } from '@/human-activity'
+import { useHumanActive } from '@/human-activity'
 
 const series = [
   { key: 'schedule_seconds', label: 'Theo lịch', cls: 'garden-schedule' },
@@ -16,13 +16,15 @@ function total(point: DailyPoint) {
   return series.reduce((sum, source) => sum + (point[source.key] ?? 0), 0)
 }
 
-export function WaterChart() {
+export const WaterChart = memo(function WaterChart() {
+  const active = useHumanActive()
   const [days, setDays] = useState<7 | 30>(7)
   const [selected, choose] = useState<string | null>(null)
   const [table, setTable] = useState(false)
   const daily = useQuery({
     queryKey: gardenKey('daily', days), queryFn: ({ signal }) => garden.daily(days, signal),
-    ...gardenOptions, refetchInterval: query => !humanActive() ? false : query.state.status === 'error' ? 60_000 : 30_000,
+    ...gardenOptions,
+    refetchInterval: active ? query => query.state.status === 'error' ? 60_000 : 30_000 : false,
   })
   const projection = daily.data?.schedule_projection
   const forecast = projection ? projection.possible_previous_run ? projection.last_confirmed : projection.saved : daily.data?.forecast
@@ -125,4 +127,4 @@ export function WaterChart() {
       </>}
     </CardContent>
   </Card>
-}
+})
