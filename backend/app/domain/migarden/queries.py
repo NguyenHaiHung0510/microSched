@@ -9,6 +9,7 @@ from typing import Literal
 from pydantic import Field, TypeAdapter, ValidationError
 from sqlalchemy import Select, and_, case, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
+from sqlalchemy.orm import aliased
 
 from app.domain.migarden.attribution import reported_session_purpose
 from app.domain.migarden.commands import (
@@ -31,15 +32,26 @@ from app.domain.migarden.models import (
     ZoneState,
 )
 from app.domain.migarden.schedule import ONE_DAY, Forecast, day_start, forecast, local_day
+from app.domain.migarden.schedule_controls import (
+    RECEIPT_KEY,
+    Authoring,
+    BlockLabel,
+    ScheduleRollout,
+    confirmed_block,
+    resolve_blocks,
+)
 from app.domain.migarden.storage import Rejected, read_zone
 from app.domain.migarden.wire import (
     BINDING,
+    BLOCK_WINDOW_ACTIVE,
     HOLDOFF,
     ZONE,
+    ReservationRef,
     Snapshot,
     Source,
     UTCDateTime,
     WireModel,
+    omit_none,
 )
 
 Connection = Literal["unconfigured", "waiting", "fresh", "stale"]
@@ -63,11 +75,16 @@ class StateView(WireModel):
     stop_request: CommandView | None = None
     next_schedule: Forecast
     health: dict | None = None
+    schedule_authoring: Authoring
+    active_block: BlockLabel | None = Field(default=None, exclude_if=omit_none)
 
 
-async def state(db: AsyncSession, zone: ZoneState | None, now: datetime) -> StateView:
+async def state(
+    db: AsyncSession, zone: ZoneState | None, now: datetime, rollout: ScheduleRollout
+) -> StateView:
     config = await read_config(db, zone, now)
-    reason = await start_block_reason(db, zone, now)
+    active_block = await confirmed_block(db, zone, now, applied=config.applied)
+    reason = await start_block_reason(db, zone, now, window=active_block)
     last_start = await latest(db, "start") if zone else None
     last_stop = await latest(db, "stop") if zone else None
     snapshot = Snapshot.model_validate(zone.snapshot) if zone and zone.snapshot else None
@@ -97,6 +114,23 @@ async def state(db: AsyncSession, zone: ZoneState | None, now: datetime) -> Stat
             connection = "stale"
         else:
             connection = "fresh"
+    current_start = command_view(last_start, now) if last_start else None
+    if current_start and current_start.reason == BLOCK_WINDOW_ACTIVE:
+        reference = current_start.block
+        if reference is None:
+            receipt = await db.scalar(
+                select(ReportRecord).where(
+                    ReportRecord.event_id == request_block_receipt(last_start)
+                )
+            )
+            reference = report_schedule_fields(receipt).get("block") if receipt else None
+        if reference:
+            labels = await resolve_blocks(db, [reference])
+            current_start = current_start.model_copy(
+                update={
+                    "block": labels[(reference.config_ref, reference.block_id)],
+                }
+            )
     return StateView(
         server_time=now,
         connection=connection,
@@ -112,10 +146,12 @@ async def state(db: AsyncSession, zone: ZoneState | None, now: datetime) -> Stat
             and (zone.stop_target_boot_id or zone.boot_id)
             and zone.revoked_at is None
         ),
-        start_request=command_view(last_start, now) if last_start else None,
+        start_request=current_start,
         stop_request=command_view(last_stop, now) if last_stop else None,
         next_schedule=forecast(config.applied, now),
         health=await latest_health(db),
+        schedule_authoring=rollout.authoring(zone, now),
+        active_block=active_block if connection == "fresh" else None,
     )
 
 
@@ -132,6 +168,7 @@ class DailyView(WireModel):
     days: list[DailyPoint]
     forecast: Forecast
     schedule_projection: ScheduleProjection | None = None
+    schedule_controls_applied: bool = Field(default=False, exclude_if=lambda enabled: not enabled)
 
 
 def allocate_reported(
@@ -194,7 +231,8 @@ async def daily(db: AsyncSession, days: int, now: datetime) -> DailyView:
         for day, seconds in allocate_reported(cursor, session.ended_at, elapsed):
             if day in buckets:
                 bucket = buckets[day]
-                bucket[session.source] = bucket.get(session.source, 0) + seconds
+                source = "schedule" if session.source == "reservation" else session.source
+                bucket[source] = bucket.get(source, 0) + seconds
                 if purpose == "plant":
                     bucket["plant"] = bucket.get("plant", 0) + seconds
     zone = await read_zone(db)
@@ -213,6 +251,7 @@ async def daily(db: AsyncSession, days: int, now: datetime) -> DailyView:
         ],
         forecast=forecast(config.applied, now),
         schedule_projection=config.schedule_projection,
+        schedule_controls_applied=bool(config.applied and config.applied.schedule_controls),
     )
 
 
@@ -233,6 +272,8 @@ class HistoryItem(WireModel):
     duration_seconds: int | None = None
     planned_duration_seconds: int | None = None
     scheduled_at: datetime | None = None
+    block: BlockLabel | None = Field(default=None, exclude_if=omit_none)
+    reservation: ReservationRef | None = Field(default=None, exclude_if=omit_none)
 
 
 class HistoryView(WireModel):
@@ -333,6 +374,59 @@ def history_command_status(now: datetime):
     )
 
 
+def request_block_receipt(command=CommandRecord):
+    payload = ReportRecord.body["payload"]
+    return (
+        select(ReportRecord.event_id)
+        .where(
+            command.kind == "start",
+            command.reason == BLOCK_WINDOW_ACTIVE,
+            ReportRecord.kind == "request_rejected",
+            ReportRecord.source == "remote",
+            ReportRecord.boot_id == command.boot_id,
+            ReportRecord.config_ref == command.config_ref,
+            ReportRecord.sequence == command.last_report_sequence,
+            ReportRecord.body["request_id"].as_string() == command.request_id,
+            payload["reason"].as_string() == BLOCK_WINDOW_ACTIVE,
+        )
+        .correlate(CommandRecord)
+        .limit(1)
+        .scalar_subquery()
+    )
+
+
+def report_schedule_fields(report: ReportRecord) -> dict:
+    if RECEIPT_KEY not in report.body:
+        return {}
+    payload = report.body["payload"]
+    block = payload.get("block")
+    reservation = payload.get("reservation")
+    return {
+        "block": BlockLabel.model_validate(block) if block else None,
+        "reservation": ReservationRef.model_validate(reservation) if reservation else None,
+    }
+
+
+async def attribute_blocks[T: HistoryItem](db: AsyncSession, items: list[T]) -> list[T]:
+    entries = [entry for item in items for entry in (item, *getattr(item, "evidence", []))]
+    labels = await resolve_blocks(db, (entry.block for entry in entries if entry.block))
+
+    def attributed(entry: HistoryItem):
+        block = entry.block
+        return (
+            entry.model_copy(update={"block": labels[(block.config_ref, block.block_id)]})
+            if block
+            else entry
+        )
+
+    return [
+        attributed(item).model_copy(update={"evidence": [attributed(e) for e in item.evidence]})
+        if getattr(item, "evidence", None)
+        else attributed(item)
+        for item in items
+    ]
+
+
 async def history(db: AsyncSession, criteria: HistoryFilter, now: datetime) -> HistoryView:
     validate_history_dates(criteria)
     cursor = decode_cursor(criteria.cursor) if criteria.cursor else None
@@ -345,11 +439,14 @@ async def history(db: AsyncSession, criteria: HistoryFilter, now: datetime) -> H
         else (requested,)
     )
     if criteria.source in (None, "remote"):
-        query = select(CommandRecord)
+        receipt = aliased(ReportRecord)
+        query = select(CommandRecord, receipt).outerjoin(
+            receipt, receipt.event_id == request_block_receipt()
+        )
         if requested:
             query = query.where(history_command_status(now).in_(selected))
-        for row in (
-            await db.scalars(
+        for row, report in (
+            await db.execute(
                 bound_history(
                     query,
                     criteria,
@@ -362,6 +459,7 @@ async def history(db: AsyncSession, criteria: HistoryFilter, now: datetime) -> H
             )
         ).all():
             view = command_view(row, now)
+            block = report_schedule_fields(report).get("block") if report else view.block
             merged.append(
                 (
                     (row.confirmed_at, "c", row.request_id),
@@ -378,6 +476,7 @@ async def history(db: AsyncSession, criteria: HistoryFilter, now: datetime) -> H
                         request_id=row.request_id,
                         config_ref=row.config_ref,
                         planned_duration_seconds=row.duration_seconds,
+                        block=block,
                     ),
                 )
             )
@@ -430,6 +529,7 @@ async def history(db: AsyncSession, criteria: HistoryFilter, now: datetime) -> H
                     session_id=data.get("session_id"),
                     config_ref=row.config_ref,
                     scheduled_at=payload.get("scheduled_at"),
+                    **report_schedule_fields(row),
                 ),
             )
         )
@@ -481,6 +581,7 @@ async def history(db: AsyncSession, criteria: HistoryFilter, now: datetime) -> H
                         config_ref=session.config_ref,
                         duration_seconds=None if start else session.output_duration_seconds,
                         planned_duration_seconds=session.planned_duration_seconds,
+                        **report_schedule_fields(report),
                     ),
                 )
             )
@@ -516,5 +617,6 @@ async def history(db: AsyncSession, criteria: HistoryFilter, now: datetime) -> H
             )
         )
     return HistoryView(
-        items=result, next_cursor=encode_cursor(page[-1][0]) if len(ordered) > len(page) else None
+        items=await attribute_blocks(db, result),
+        next_cursor=encode_cursor(page[-1][0]) if len(ordered) > len(page) else None,
     )

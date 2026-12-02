@@ -21,9 +21,32 @@ import { useHumanActive, useHumanInputAt } from '@/human-activity'
 import { gardenServerNow, OUTPUT_FRESH_MS, patchGardenState, refreshGarden, type GardenReading } from './liveReading'
 import { TimeField } from './TimeField'
 import { durationSeconds, minuteValue } from './timeInput'
+import { ScheduleControlsPanel } from './ScheduleControlsPanel'
+import { canAuthorSchedule } from './schedulePlan'
 import './garden.css'
 
 function NextSchedule({ next, fresh, config, onNavigate }: { next: Forecast; fresh: boolean; config: ConfigView; onNavigate: () => void }) {
+  if (config.applied_opportunities) return <Card data-testid="garden-next-schedule" className="min-w-0">
+    <CardHeader className="flex flex-wrap items-center justify-between gap-2">
+      <h3 className="text-xl font-extrabold">Lượt sắp tới</h3>
+      <Button type="button" variant="ghost" className="min-h-11 text-primary" onClick={onNavigate}>Mở lịch</Button>
+    </CardHeader>
+    <CardContent className="space-y-2">
+      <ScheduleTrace config={config} />
+      {config.applied_opportunities.length > 0 ? <ul className="divide-y divide-border">
+        {config.applied_opportunities.map(item => <li key={item.reservation_id ?? item.at} className="grid grid-cols-[auto_minmax(0,1fr)_auto] items-start gap-2 py-2 text-sm sm:gap-3">
+          <time dateTime={item.at} className="font-extrabold tabular-nums">{timeLabel(item.at)}</time>
+          <div className="min-w-0 break-words">
+            <p className="font-bold">{item.source === 'reservation' ? 'Đặt trước' : 'Lịch định kỳ'}</p>
+            <p className="text-muted-foreground">{dateLabel(item.at)}</p>
+            {item.reason && <p className="font-semibold text-warn">{item.block ? 'Dự kiến bị chặn · ' : 'Dự kiến bỏ qua · '}{explainReason(item.reason, item.block)}</p>}
+          </div>
+          <span className="text-right">{duration(item.duration_seconds)}</span>
+        </li>)}
+      </ul> : <p>{config.applied ? 'Chưa có lượt sắp tới.' : 'Chưa có lịch được ESP32 xác nhận.'}</p>}
+      <p className="text-sm text-muted-foreground">{fresh ? 'Dự kiến theo bản ESP32 xác nhận. Tới giờ, thiết bị kiểm tra điều kiện tại tủ.' : 'Dự kiến theo bản cuối đã xác nhận. Trạng thái hiện tại của ESP32 chưa rõ.'}</p>
+    </CardContent>
+  </Card>
   const projection = config.schedule_projection
   const possible = projection?.possible_previous_run
   next = projection ? (possible ? projection.last_confirmed : projection.saved) : next
@@ -67,7 +90,7 @@ function RequestStatus({ kind, command, sending }: { kind: Command['kind']; comm
     {sending ? <p className="font-bold">{kind === 'start' ? 'Đang gửi yêu cầu…' : 'Đang gửi lệnh dừng…'}</p> : command && <>
       <span className="font-bold">{kind === 'start' ? 'Yêu cầu bật đầu ra' : 'Yêu cầu Dừng'} · </span>
       {kind === 'start' && command.status === 'pending' ? 'Đã gửi · Đang chờ thiết bị' : statusLabels[command.status] ?? command.status}
-      {command.reason && <span className="break-words text-muted-foreground"> · {explainReason(command.reason)}</span>}
+      {command.reason && <span className="break-words text-muted-foreground"> · {explainReason(command.reason, command.block)}</span>}
     </>}
   </div>
 }
@@ -149,8 +172,9 @@ function OverviewStatus({ state, dataAt, now, online, connected, refresh }: {
     }}>
     <Square aria-hidden="true" /> {sendingStop ? 'Đang gửi Dừng…' : 'Dừng tưới'}
   </Button>
+  const activeBlock = connected && human && display.fresh ? state.active_block : null
   const blockReason = !online ? 'Web mất kết nối. Lệnh tưới cần kết nối.' :
-    explainReason(state.start_block_reason) ?? (display.fresh ? null : 'Chờ báo cáo mới trước khi tưới từ web.')
+    explainReason(state.start_block_reason, activeBlock) ?? (display.fresh ? null : 'Chờ báo cáo mới trước khi tưới từ web.')
   return <>
     <div className={cn('rounded-xl border px-3 py-2.5 sm:px-4', live ? 'border-primary/25 bg-accent' : 'border-border bg-card')}
       data-testid="garden-now">
@@ -194,7 +218,9 @@ function OverviewStatus({ state, dataAt, now, online, connected, refresh }: {
           {confirmed ? <>Lần cuối xác nhận · {confirmed.output === 'on' ? 'Đầu ra bật' : 'Đầu ra tắt'} · <time dateTime={confirmed.receivedAt}>{instantLabel(confirmed.receivedAt)}</time></> : 'Chưa có xác nhận đầu ra'}
         </p>}
         {!canStart && !live && blockReason && <p>{blockReason}</p>}
-        {device?.blocked_reason && !device.ready && <p className="break-words">{explainReason(device.blocked_reason)}</p>}
+        {device?.blocked_reason && !device.ready && device.blocked_reason !== state.start_block_reason && <p className="break-words">{explainReason(device.blocked_reason, activeBlock)}</p>}
+        {activeBlock && state.start_block_reason !== 'BLOCK_WINDOW_ACTIVE' && device?.blocked_reason !== 'BLOCK_WINDOW_ACTIVE' &&
+          <p className="break-words">{explainReason('BLOCK_WINDOW_ACTIVE', activeBlock)}</p>}
         <div role="status" className="space-y-1 empty:hidden">
           <RequestStatus kind="start" command={state.start_request} sending={sendingStart} />
           <RequestStatus kind="stop" command={state.stop_request} sending={sendingStop} />
@@ -223,6 +249,7 @@ function OverviewStatus({ state, dataAt, now, online, connected, refresh }: {
           </dl>
           {now >= preview.localExpires && <p role="status">Bản xem trước đã hết hạn. Hãy xem trước lại.</p>}
           {!display.fresh && <p role="status">Cần báo cáo mới để xác nhận tưới.</p>}
+          {state.start_block_reason === 'BLOCK_WINDOW_ACTIVE' && activeBlock && <p role="status" className="break-words">{blockReason}</p>}
           {sendingStart && <p role="status" className="font-bold">Đang gửi yêu cầu…</p>}
           <DialogFooter>
             {(sendingStart || confirm.isError) && stopButton}
@@ -292,6 +319,7 @@ export function MiGardenScreen({ location, leave, configVersion }: {
   const timeline = useGardenTimeline(history)
   const cache = useQueryClient()
   const data = state.data
+  const authoring = data?.schedule_authoring
   useEffect(() => {
     if (configuration || history || !active) return
     const id = window.setInterval(() => { if (!document.hidden) setNow(Date.now()) }, 1000)
@@ -304,8 +332,18 @@ export function MiGardenScreen({ location, leave, configVersion }: {
     const timer = window.setTimeout(() => setNow(Date.now()), remaining)
     return () => window.clearTimeout(timer)
   }, [configuration, history, active, data, state.dataUpdatedAt])
+  useEffect(() => {
+    if (!configuration || !active || !data || !authoring?.expires_at) return
+    const remaining = Date.parse(authoring.expires_at) - gardenServerNow(data, state.dataUpdatedAt, Date.now())
+    if (remaining <= 0) return
+    const timer = window.setTimeout(() => setNow(Date.now()), remaining)
+    return () => window.clearTimeout(timer)
+  }, [configuration, active, data, authoring?.expires_at, state.dataUpdatedAt])
   const connected = online && !state.isError
   const fresh = data && active && displayedSession(data, state.dataUpdatedAt, now, connected).fresh
+  const serverNow = () => data ? gardenServerNow(data, state.dataUpdatedAt, Date.now()) : Date.now()
+  const planNow = data ? gardenServerNow(data, state.dataUpdatedAt, now) : now
+  const extended = Boolean(authoring?.blocks_released || data?.config.applied_opportunities)
   const refresh = () => { void refreshGarden(cache) }
   return <section aria-labelledby="migarden-title" data-testid="migarden-screen" className="space-y-4">
     <header className="flex flex-wrap items-start justify-between gap-3">
@@ -315,7 +353,7 @@ export function MiGardenScreen({ location, leave, configVersion }: {
         <nav className="flex flex-wrap gap-2" aria-label="Mục trong miGarden">
           {gardenTabs.map(tab => <Button key={tab.id} type="button"
             variant={current === tab.id ? 'selected' : 'outline'} aria-current={current === tab.id ? 'page' : undefined}
-            className="min-h-11" onClick={() => { if (current !== tab.id) go(tab.target) }}>{tab.label}</Button>)}
+            className="min-h-11" onClick={() => { if (current !== tab.id) go(tab.target) }}>{tab.id === 'config' && extended ? 'Lịch tưới' : tab.label}</Button>)}
         </nav>
       </div>
       <div className="flex flex-wrap items-center gap-2">
@@ -337,7 +375,12 @@ export function MiGardenScreen({ location, leave, configVersion }: {
     {!history && !data && <p>Chưa có xác nhận đầu ra</p>}
     {data && <div hidden={!configuration}>
       {configuration && data.config.desired && <div className="mb-3 space-y-2"><ScheduleTrace config={data.config} /><Button variant="outline" onClick={() => openVersion(data.config.desired!.config_ref)}>Xem bản đã lưu</Button>{data.config.applied && <Button variant="ghost" onClick={() => openVersion(data.config.applied!.config_ref)}>Xem bản ESP xác nhận gần nhất</Button>}</div>}
-      <Configuration key={configVersion} config={data.config} connected={connected} onSaved={config => patchGardenState(cache, stateKey, { config })} />
+      <div className={extended ? 'grid min-w-0 items-start gap-4 lg:grid-cols-2' : 'contents'}>
+        <Configuration key={configVersion} config={data.config} connected={connected} compact={extended} onSaved={config => patchGardenState(cache, stateKey, { config })} />
+        {extended && configuration && <ScheduleControlsPanel config={data.config} authoring={authoring}
+          available={canAuthorSchedule(authoring, planNow, active && connected)} now={planNow} serverNow={serverNow}
+          onSaved={config => patchGardenState(cache, stateKey, { config })} />}
+      </div>
     </div>}
     {current === 'overview' && <>
       {data && <>

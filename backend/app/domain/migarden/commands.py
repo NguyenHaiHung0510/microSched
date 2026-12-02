@@ -2,15 +2,19 @@
 
 from collections.abc import Callable
 from datetime import datetime
+from types import EllipsisType
 from uuid import uuid4
 
+from pydantic import Field
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.domain.migarden.models import CommandRecord, SessionRecord, WateringPurpose, ZoneState
 from app.domain.migarden.recovery import settlement_exists
+from app.domain.migarden.schedule_controls import BlockLabel, confirmed_block
 from app.domain.migarden.storage import Rejected, get_config, lock_zone
 from app.domain.migarden.wire import (
+    BLOCK_WINDOW_ACTIVE,
     CLOCK_LEAD,
     HOLDOFF,
     Candidate,
@@ -21,6 +25,7 @@ from app.domain.migarden.wire import (
     StartContext,
     Stop,
     WireModel,
+    omit_none,
 )
 
 WAITING = ("pending", "received")
@@ -55,10 +60,15 @@ class CommandView(WireModel):
     duration_seconds: int | None
     config_ref: str | None
     purpose: WateringPurpose | None = None
+    block: BlockLabel | None = Field(default=None, exclude_if=omit_none)
 
 
 def command_view(row: CommandRecord, now: datetime) -> CommandView:
     status, reason = row.status, row.reason
+    block = None
+    if row.config_ref and reason and reason.startswith("app_block:"):
+        block = BlockLabel(config_ref=row.config_ref, block_id=int(reason.split(":", 1)[1]))
+        reason = BLOCK_WINDOW_ACTIVE
     if row.expires_at is not None and now >= row.expires_at:
         if status in WAITING:
             status, reason = "expired", "expired_before_grant"
@@ -76,6 +86,7 @@ def command_view(row: CommandRecord, now: datetime) -> CommandView:
         duration_seconds=row.duration_seconds,
         config_ref=row.config_ref,
         purpose=row.purpose,
+        block=block,
     )
 
 
@@ -134,7 +145,12 @@ def context_matches(row: CommandRecord, zone: ZoneState) -> bool:
 
 
 async def start_block_reason(
-    db: AsyncSession, zone: ZoneState | None, now: datetime, *, ignore_waiting: bool = False
+    db: AsyncSession,
+    zone: ZoneState | None,
+    now: datetime,
+    *,
+    ignore_waiting: bool = False,
+    window: BlockLabel | None | EllipsisType = ...,
 ) -> str | None:
     if zone is None or zone.device_id is None:
         return "controller_not_provisioned"
@@ -174,15 +190,27 @@ async def start_block_reason(
         or snapshot.observed_at < now - HOLDOFF
     ):
         return "clock_or_observation_untrusted"
+    if zone.applied_ref is None or zone.applied_ref != snapshot.applied_config_ref:
+        return "config_unconfirmed" if snapshot.ready else "controller_not_ready"
+    if snapshot.blocked_reason == BLOCK_WINDOW_ACTIVE:
+        return BLOCK_WINDOW_ACTIVE
     if not snapshot.ready:
         return "controller_not_ready"
-    if zone.applied_ref is None or zone.applied_ref != snapshot.applied_config_ref:
-        return "config_unconfirmed"
+    if window is ...:
+        window = await confirmed_block(db, zone, now)
+    if window is not None:
+        return BLOCK_WINDOW_ACTIVE
     if not ignore_waiting:
         pending = await waiting_start(db)
         if pending and pending.expires_at and now < pending.expires_at:
             return "start_pending"
     return None
+
+
+async def reject_start(db: AsyncSession, zone: ZoneState, now: datetime, reason: str) -> None:
+    if reason == BLOCK_WINDOW_ACTIVE and (block := await confirmed_block(db, zone, now)):
+        raise Rejected(reason, detail={"block": block.model_dump(mode="json")})
+    raise Rejected(reason)
 
 
 async def prepare(
@@ -192,7 +220,7 @@ async def prepare(
     now = clock()
     reason = await start_block_reason(db, zone, now)
     if reason:
-        raise Rejected(reason)
+        await reject_start(db, zone, now, reason)
     context = context_of(zone)
     assert context is not None
     config = await get_config(db, context.config_ref)
@@ -239,7 +267,7 @@ async def confirm(
         raise Rejected("preview_purpose_mismatch")
     reason = await start_block_reason(db, zone, now)
     if reason:
-        raise Rejected(reason)
+        await reject_start(db, zone, now, reason)
     pending = await waiting_start(db)
     if pending is not None:
         expire_or_cancel(pending, now)

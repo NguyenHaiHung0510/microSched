@@ -79,4 +79,4 @@ async def verdict[T](action: Callable[[], Awaitable[T]]) -> T:
     try:
         return await action()
     except Rejected as error:
-        raise HTTPException(error.status, error.code) from None
+        raise HTTPException(error.status, error.detail) from None

@@ -26,6 +26,7 @@ def context(packet: ExchangeEnvelope) -> tuple:
         s.blocked_reason,
         s.time_quality,
         s.active_session.session_id if s.active_session else None,
+        packet.schedule_controls,
     )
 
 

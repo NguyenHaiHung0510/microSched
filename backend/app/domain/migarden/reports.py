@@ -25,9 +25,14 @@ from app.domain.migarden.recovery import (
     validate_late_interruption_evidence,
     validate_recovery,
 )
-from app.domain.migarden.storage import Rejected
+from app.domain.migarden.schedule_controls import RECEIPT_KEY
+from app.domain.migarden.storage import Rejected, get_config
 from app.domain.migarden.wire import (
+    BLOCK_WINDOW_ACTIVE,
     CLOCK_LEAD,
+    SCHEDULE_EXTENSION,
+    ConfigAppliedReport,
+    ConfigRejectedReport,
     EndedReport,
     ExchangeEnvelope,
     OccurrenceReport,
@@ -55,6 +60,15 @@ def report_result(report: Report) -> str | None:
 
 
 _REPORT = TypeAdapter(Report)
+
+
+def enhanced(report: Report) -> bool:
+    payload = report.payload
+    return bool(
+        getattr(payload, "schedule_controls", None)
+        or getattr(payload, "block", None)
+        or getattr(payload, "reservation", None)
+    )
 
 
 async def ingest_reports(
@@ -93,7 +107,7 @@ async def ingest_reports(
             continue
         try:
             async with db.begin_nested():
-                await ingest_report(db, report, now)
+                await ingest_report(db, report, now, packet)
                 await db.flush()
         except Rejected, IntegrityError:
             failed.append(key)
@@ -105,11 +119,16 @@ async def ingest_reports(
     return [event_id for event_id in by_id if event_id in acked], accepted, failed
 
 
-async def ingest_report(db: AsyncSession, report: Report, now: datetime) -> None:
+async def ingest_report(
+    db: AsyncSession, report: Report, now: datetime, packet: ExchangeEnvelope
+) -> None:
     data = report.model_dump(mode="json")
+    metadata = packet.schedule_controls
+    if enhanced(report) and metadata is None:
+        raise Rejected("schedule_report_without_negotiation")
     existing = await db.scalar(select(ReportRecord).where(ReportRecord.event_id == report.event_id))
     if existing is not None:
-        if existing.body != data:
+        if {key: value for key, value in existing.body.items() if key != RECEIPT_KEY} != data:
             raise Rejected("event_id_conflict")
         if isinstance(report, StopProcessedReport):
             # A legacy row is not proof of proper STOP correlation.
@@ -122,6 +141,22 @@ async def ingest_report(db: AsyncSession, report: Report, now: datetime) -> None
     )
     if collision is not None:
         raise Rejected("event_sequence_conflict")
+    if isinstance(report, (ConfigAppliedReport, ConfigRejectedReport)):
+        config = await get_config(db, report.config_ref)
+        extension = config is not None and config.schedule_controls is not None
+        if isinstance(report, ConfigAppliedReport) and config is not None:
+            if (report.payload.schedule_controls == SCHEDULE_EXTENSION) != extension:
+                raise Rejected("application_marker_mismatch")
+        keep_provenance = extension
+    else:
+        keep_provenance = False
+    if metadata is not None and (enhanced(report) or keep_provenance):
+        data[RECEIPT_KEY] = {
+            "device_id": packet.device_id,
+            "binding_ref": report.binding_ref,
+            "received_boot_id": packet.boot_id,
+            "received_build_id": metadata.build_id,
+        }
     observed = report.occurred_at
     trusted = (
         observed is not None and report.time_quality != "unknown" and observed <= now + CLOCK_LEAD
@@ -217,6 +252,15 @@ async def project(
     elif command.kind == "stop":
         # A rejection/negative receipt is not positive evidence of processing.
         observe_command(command, report, "stop_unconfirmed", report.payload.reason)
+    elif (
+        command.status == "rejected"
+        and command.reason
+        and command.reason.startswith("app_block:")
+        and report.payload.reason == BLOCK_WINDOW_ACTIVE
+    ):
+        # A candidate in transit can be rejected independently by the device.
+        # Prefer the exact device reason when it later reaches the journal.
+        observe_command(command, report, "rejected", report.payload.reason)
     elif command.status in (*WAITING, "granted"):
         observe_command(command, report, "rejected", report.payload.reason)
 
@@ -316,6 +360,19 @@ async def project_session(
         )
         db.add(session)
     elif (
+        session.source == "schedule"
+        and report.trigger_source == "reservation"
+        and session.config_ref == report.config_ref
+        and session.request_id == report.request_id
+        and (session.boot_id == report.boot_id or recovery)
+        and session.started_event_id is None
+        and session.ended_event_id is None
+        and session.started_at == report.payload.started_at
+    ):
+        # A first/fallback v1 snapshot can flatten a reservation into schedule.
+        # The durable negotiated report may refine that provisional observation.
+        session.source = "reservation"
+    elif (
         session.source != report.trigger_source
         or session.config_ref != report.config_ref
         or (session.request_id and report.request_id and session.request_id != report.request_id)
@@ -371,6 +428,13 @@ async def project_session(
                 or session.reason != payload.reason
             ):
                 raise Rejected("session_terminal_conflict")
+            if payload.block or payload.reservation:
+                prior = await db.scalar(
+                    select(ReportRecord).where(ReportRecord.event_id == session.ended_event_id)
+                )
+                for key in ("block", "reservation"):
+                    if prior.body["payload"].get(key) != row.body["payload"].get(key):
+                        raise Rejected("session_schedule_evidence_conflict")
             return
         if recovery:
             return

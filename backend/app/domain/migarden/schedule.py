@@ -53,7 +53,10 @@ def first_at_or_after(schedule: Schedule, lower: datetime) -> datetime | None:
         hour, minute = map(int, pattern.at_local_time.split(":"))
         candidate = None
         for offset in range(8):
-            day = local_day(lower) + timedelta(days=offset)
+            try:
+                day = local_day(lower) + timedelta(days=offset)
+            except OverflowError:
+                break
             if isinstance(pattern, Weekly) and day.isoweekday() not in pattern.days_of_week:
                 continue
             slot = day_start(day) + timedelta(hours=hour, minutes=minute)

@@ -15,24 +15,30 @@ from app.domain.migarden.queries import (
     encode_cursor,
     validate_history_dates,
 )
+from app.domain.migarden.schedule_controls import RECEIPT_KEY
 from app.domain.migarden.storage import Rejected, config_record, read_zone
 from app.domain.migarden.wire import CLOCK_LEAD
+
+PLAN_FIELDS = ("schedule", "schedule_controls", "block_labels")
 
 
 def schedule_versions():
     order = (ConfigRecord.saved_at, ConfigRecord.id)
+    plan = func.jsonb_build_array(*(ConfigRecord.bundle[key] for key in PLAN_FIELDS))
     return select(
         ConfigRecord.config_ref,
         ConfigRecord.saved_at,
         ConfigRecord.bundle["schedule"].label("schedule"),
         func.lag(ConfigRecord.bundle["schedule"]).over(order_by=order).label("previous"),
+        plan.label("plan"),
+        func.lag(plan).over(order_by=order).label("previous_plan"),
     ).cte("schedule_versions")
 
 
 def changed_refs():
     versions = schedule_versions()
     return select(versions.c.config_ref).where(
-        versions.c.schedule.is_distinct_from(versions.c.previous)
+        versions.c.plan.is_distinct_from(versions.c.previous_plan)
     )
 
 
@@ -81,7 +87,7 @@ async def version_detail(db: AsyncSession, ref: str) -> dict:
         "previous_ref": previous.config_ref if previous else None,
         "previous_bundle": previous.bundle if previous else None,
         "schedule_changed": previous is None
-        or row.bundle["schedule"] != previous.bundle["schedule"],
+        or any(row.bundle.get(key) != previous.bundle.get(key) for key in PLAN_FIELDS),
         "last_confirmed_ref": zone.applied_ref if zone else None,
         "evidence": [
             {
@@ -96,6 +102,11 @@ async def version_detail(db: AsyncSession, ref: str) -> dict:
                 "received_at": report.received_at,
                 "time_quality": report.body["time_quality"],
                 "reason": report.body["payload"].get("reason"),
+                **(
+                    {"received_build_id": report.body[RECEIPT_KEY]["received_build_id"]}
+                    if RECEIPT_KEY in report.body
+                    else {}
+                ),
             }
             for report in reports
         ],
@@ -149,7 +160,7 @@ async def config_events(
         query = (
             select(ConfigRecord, versions.c.previous)
             .join(versions, versions.c.config_ref == ConfigRecord.config_ref)
-            .where(versions.c.schedule.is_distinct_from(versions.c.previous))
+            .where(versions.c.plan.is_distinct_from(versions.c.previous_plan))
         )
         for row, previous in (
             await db.execute(

@@ -85,6 +85,11 @@ class Settings(BaseSettings):
     # Dark until migration + commissioning. A device credential has its own scope.
     migarden_enabled: bool = False
     migarden_public_origin: str | None = None
+    migarden_schedule_build_id: str | None = Field(
+        default=None, pattern=r"^[a-zA-Z0-9][a-zA-Z0-9_.:-]{0,127}$"
+    )
+    migarden_schedule_blocks_enabled: bool = False
+    migarden_schedule_reservations_enabled: bool = False
 
     @field_validator("migarden_public_origin")
     @classmethod
