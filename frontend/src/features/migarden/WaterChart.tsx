@@ -32,13 +32,13 @@ export const WaterChart = memo(function WaterChart() {
   const projection = daily.data?.schedule_projection
   const forecast = projection ? projection.possible_previous_run ? projection.last_confirmed : projection.saved : daily.data?.forecast
   const possible = projection?.possible_previous_run
-  const hasForecast = forecast?.status === 'scheduled' && forecast.day !== null
+  const hasForecast = !daily.data?.schedule_controls_applied && forecast?.status === 'scheduled' && forecast.day !== null
   const points = daily.data?.days ?? []
   const outputTotal = points.some(point => point.coverage === 'partial')
     ? points.reduce((sum, point) => sum + total(point), 0) : null
   const plantTotal = points.reduce<number | null>((sum, point) =>
     point.plant_seconds == null ? sum : (sum ?? 0) + point.plant_seconds, null)
-  const maxMinutes = Math.max(15, Math.ceil(Math.max(0, ...points.map(total), forecast?.day_total_seconds ?? 0) / 300) * 5)
+  const maxMinutes = Math.max(15, Math.ceil(Math.max(0, ...points.map(total), hasForecast ? forecast.day_total_seconds ?? 0 : 0) / 300) * 5)
   const columns = points.length + (hasForecast ? 1 : 0)
   const picked = points.find(point => point.day === selected)
   return <Card data-testid="migarden-chart" className="min-w-0">
@@ -107,7 +107,7 @@ export const WaterChart = memo(function WaterChart() {
           {series.map(source => <span key={source.key} className="inline-flex items-center gap-1.5">
             <i className={cn('size-3 rounded-sm', source.cls)} aria-hidden="true" />{source.label}
           </span>)}
-          <span className="inline-flex items-center gap-1.5"><i className="garden-forecast size-3 rounded-sm" aria-hidden="true" />{possible ? 'Có thể chạy theo bản trước' : 'Dự kiến'}</span>
+          {hasForecast && <span className="inline-flex items-center gap-1.5"><i className="garden-forecast size-3 rounded-sm" aria-hidden="true" />{possible ? 'Có thể chạy theo bản trước' : 'Dự kiến'}</span>}
           <span className="inline-flex items-center gap-1.5"><i className="garden-missing size-3 rounded-sm" aria-hidden="true" />Thiếu dữ liệu</span>
         </div>
         {picked && <p role="status" className="rounded-lg bg-muted p-2 text-sm">

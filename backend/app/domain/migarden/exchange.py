@@ -2,6 +2,7 @@
 
 from datetime import datetime
 
+from pydantic import ValidationError
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -17,13 +18,23 @@ from app.domain.migarden.commands import (
     stop_message,
     waiting_start,
 )
+from app.domain.migarden.health import HealthSample
 from app.domain.migarden.models import BootRecord, ReportRecord, ZoneState
 from app.domain.migarden.reconciliation import reconcile
 from app.domain.migarden.reports import ingest_reports, observe_active
-from app.domain.migarden.storage import config_record, get_config
+from app.domain.migarden.schedule_controls import (
+    RECEIPT_KEY,
+    ScheduleReading,
+    block_at,
+    confirmed_block,
+)
+from app.domain.migarden.storage import StoredConfig, config_record, get_config
 from app.domain.migarden.wire import (
+    BINDING,
+    BLOCK_WINDOW_ACTIVE,
     CLOCK_LEAD,
     HOLDOFF,
+    SCHEDULE_EXTENSION,
     ExchangeEnvelope,
     ExchangeOut,
     Snapshot,
@@ -118,8 +129,9 @@ async def observe_snapshot(
 
 
 async def confirm_applied(
-    db: AsyncSession, zone: ZoneState, snapshot: Snapshot, now: datetime
+    db: AsyncSession, zone: ZoneState, packet: ExchangeEnvelope, now: datetime
 ) -> None:
+    snapshot = packet.snapshot
     ref = snapshot.applied_config_ref
     if not ref or ref == zone.applied_ref or not trusted_observation(snapshot, now):
         return
@@ -134,18 +146,65 @@ async def confirm_applied(
         return
     # An unordered snapshot never establishes applied. Current ordered snapshot
     # corroborates the exact immutable config even if its durable report was delayed.
-    proof = await db.scalar(
-        select(ReportRecord.event_id)
-        .where(ReportRecord.kind == "config_applied", ReportRecord.config_ref == ref)
-        .limit(1)
+    proof = select(ReportRecord.event_id).where(
+        ReportRecord.kind == "config_applied",
+        ReportRecord.config_ref == ref,
+        ReportRecord.body["binding_ref"].as_string() == BINDING,
     )
-    if proof is not None:
+    if candidate.bundle.get("schedule_controls") is not None:
+        if packet.schedule_controls is None or not packet.schedule_controls.applied:
+            return
+        receipt = ReportRecord.body[RECEIPT_KEY]
+        proof = proof.where(
+            ReportRecord.body["payload"]["schedule_controls"].as_string() == SCHEDULE_EXTENSION,
+            receipt["device_id"].as_string() == packet.device_id,
+            receipt["binding_ref"].as_string() == BINDING,
+            receipt["received_build_id"].as_string().is_not(None),
+            receipt["received_boot_id"].as_string().is_not(None),
+        )
+    if await db.scalar(proof.limit(1)) is not None:
         zone.applied_ref, zone.applied_confirmed_at = ref, now
 
 
+def schedule_context_matches(packet: ExchangeEnvelope, installed: StoredConfig | None) -> bool:
+    metadata = packet.schedule_controls
+    if metadata is None:
+        return True
+    if installed is None and packet.snapshot.applied_config_ref is not None:
+        return False
+    has_extension = installed is not None and installed.schedule_controls is not None
+    if metadata.applied != has_extension:
+        return False
+    if packet.health is not None:
+        try:
+            health = HealthSample.model_validate(packet.health)
+        except ValidationError:
+            pass  # Invalid optional quiet telemetry cannot authorize or deny this exchange.
+        else:
+            if health.boot_id == packet.boot_id and health.build_id != metadata.build_id:
+                return False
+    if has_extension and packet.snapshot.observed_at is not None:
+        if metadata.active_reservation and not any(
+            entry.reservation_id == metadata.active_reservation.reservation_id
+            and entry.at == metadata.active_reservation.scheduled_at
+            for entry in installed.schedule_controls.reservations
+        ):
+            return False
+        expected = block_at(installed, packet.snapshot.observed_at)
+        return (expected.block_id if expected else None) == (
+            metadata.active_block.block_id if metadata.active_block else None
+        )
+    return True
+
+
 async def exchange(
-    db: AsyncSession, zone: ZoneState, packet: ExchangeEnvelope, now: datetime
-) -> ExchangeOut:
+    db: AsyncSession,
+    zone: ZoneState,
+    packet: ExchangeEnvelope,
+    now: datetime,
+    *,
+    schedule_offered: bool,
+) -> tuple[ExchangeOut, ScheduleReading | None]:
     await observe_stop_target(db, zone, packet, now)
     await db.flush()  # Flush outer target changes outside report savepoints.
     acked, accepted, failed = await ingest_reports(db, packet, now)
@@ -169,12 +228,27 @@ async def exchange(
         # cannot certify a snapshot, change desired delivery, or offer OPEN.
         return ExchangeOut(
             server_time=now, stops=stops, acked_event_ids=acked, retry_after_seconds=30
-        )
+        ), None
 
+    previous_observed = zone.last_observed_at
     current_observation = await observe_snapshot(db, zone, packet, now)
+    known_snapshot = (
+        await get_config(db, packet.snapshot.applied_config_ref)
+        if packet.schedule_controls is not None
+        or (zone.desired_ref is not None and zone.desired_ref != packet.snapshot.applied_config_ref)
+        else None
+    )
+    matching = schedule_context_matches(packet, known_snapshot)
+    reading = None
     if current_observation:
-        await confirm_applied(db, zone, packet.snapshot, now)
+        if matching:
+            await confirm_applied(db, zone, packet, now)
         await observe_active(db, zone, packet.snapshot, packet.boot_id)
+        if trusted_observation(packet.snapshot, now):
+            advancing = previous_observed is None or packet.snapshot.observed_at > previous_observed
+            reading = ScheduleReading.current(
+                packet, zone, metadata_matches=matching, advancing=advancing
+            )
     current_boot = zone.boot_id == packet.boot_id
     desired = None
     if (
@@ -183,6 +257,26 @@ async def exchange(
         and (current_boot or await boot_seen(db, packet.boot_id) is None)
     ):
         desired = await get_config(db, zone.desired_ref)
+        # Hold the whole revision when the wire is legacy, or when the device
+        # might be enforcing a revision the app does not have. Never strip lists.
+        installed_extension = known_snapshot and known_snapshot.schedule_controls is not None
+        declares_extension = packet.schedule_controls and packet.schedule_controls.applied
+        if desired and (
+            (desired.schedule_controls is not None and not schedule_offered)
+            or ((installed_extension or declares_extension) and desired.schedule_controls is None)
+            or (declares_extension and not matching)
+            or (
+                packet.snapshot.applied_config_ref is not None
+                and known_snapshot is None
+                and (desired.schedule_controls is not None or declares_extension)
+            )
+        ):
+            desired = None
+        if desired and installed_extension:
+            installed_row = await config_record(db, known_snapshot.config_ref)
+            desired_row = await config_record(db, desired.config_ref)
+            if (desired_row.saved_at, desired_row.id) < (installed_row.saved_at, installed_row.id):
+                desired = None
 
     candidates, grants = [], []
     if pending is not None and reconciled is None:
@@ -192,8 +286,16 @@ async def exchange(
                 pending, now, cancel="context_changed" if not stops else "canceled_by_stop"
             )
         if pending.status in WAITING and current_observation:
-            reason = await start_block_reason(db, zone, now, ignore_waiting=True)
+            reason = (
+                await start_block_reason(db, zone, now, ignore_waiting=True)
+                if matching
+                else "config_unconfirmed"
+            )
             if reason:
+                if reason == BLOCK_WINDOW_ACTIVE and (
+                    block := await confirmed_block(db, zone, now)
+                ):
+                    reason = f"app_block:{block.block_id}"
                 pending.status, pending.reason = "rejected", reason
             elif pending.status == "received":
                 grants.append(mark_granted(pending))
@@ -207,4 +309,4 @@ async def exchange(
         grants=grants,
         stops=stops,
         acked_event_ids=acked,
-    )
+    ), reading

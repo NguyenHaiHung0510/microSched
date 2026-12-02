@@ -17,7 +17,7 @@ const results: Record<string, string> = {
   fault: 'Có lỗi', unknown: 'Chưa rõ', rejected: 'Từ chối', skipped: 'Bỏ qua', started: 'Đã báo bắt đầu',
   recovered: 'Đã đối soát',
 }
-const sourceIcons = { schedule: CalendarDays, remote: Laptop, local_button: Hand }
+const sourceIcons = { schedule: CalendarDays, remote: Laptop, local_button: Hand, reservation: CalendarDays }
 const scheduleEdits = new Set(['schedule_saved', 'schedule_changed', 'schedule_paused', 'schedule_resumed'])
 const configReports = new Set(['config_applied', 'config_rejected'])
 const preciseTime = new Intl.DateTimeFormat('vi-VN', {
@@ -29,6 +29,7 @@ const eventTime = (item: HistoryItem) => item.time_quality === 'unknown' ? null 
 function resultLabel(item: HistoryItem | TimelineItem) {
   if (scheduleEdits.has(item.kind)) return 'Đã lưu'
   if (item.kind === 'config_applied') return 'ESP xác nhận'
+  if (item.reason === 'BLOCK_WINDOW_ACTIVE') return item.result === 'stopped' ? 'Đã dừng theo khoảng chặn' : 'Bị chặn tưới'
   if (item.kind === 'remote_stop' || item.kind === 'stop_processed') {
     const report = 'evidence' in item ? item.evidence.find(event => event.kind === 'stop_processed') : undefined
     const result = report?.result ?? item.result
@@ -56,6 +57,7 @@ function ResultLabel({ item }: { item: TimelineItem }) {
   const Icon = success ? Check : stopped ? Square : CircleHelp
   return <Badge variant="secondary" className={cn('h-auto max-w-full whitespace-normal px-2 py-1', success && 'bg-ok-bg text-ok', stopped && 'bg-bad-bg text-bad')}>
     <Icon aria-hidden="true" />{resultLabel(item)}
+    {item.block?.label && <span className="min-w-0 break-words">· {item.block.label}</span>}
   </Badge>
 }
 
@@ -88,6 +90,7 @@ function TimelineDetails({ item }: { item: HistoryItem | TimelineItem }) {
     </dl>}
     {!session && item.duration_seconds !== null && <p>Thời lượng đã báo: {duration(item.duration_seconds)}</p>}
     {item.planned_duration_seconds !== null && <p>Dự kiến: {duration(item.planned_duration_seconds)}</p>}
+    {item.reservation && <p>Đặt trước lúc {instantLabel(item.reservation.scheduled_at)}</p>}
     {item.config_ref && <p className="break-all text-muted-foreground">
       {item.config_known ? 'Bản cấu hình: ' + item.config_ref : 'Thiếu bản cấu hình gốc.'}
     </p>}
@@ -96,9 +99,10 @@ function TimelineDetails({ item }: { item: HistoryItem | TimelineItem }) {
       <p>{eventTime(event) ? instantLabel(eventTime(event)!) : 'Chưa rõ giờ nguồn'}</p>
       {event.received_at && <p className="text-muted-foreground">Web nhận: {instantLabel(event.received_at)}</p>}
       {event.result && <p>{event.result === 'applied' ? 'ESP xác nhận' : statusLabels[event.result] ?? results[event.result] ?? event.result}</p>}
-      {event.reason && <p className="break-words">{explainReason(event.reason)}</p>}
+      {event.reason && <p className="break-words">{explainReason(event.reason, event.block)}</p>}
+      {event.block && event.block.config_ref !== event.config_ref &&
+        <p className="break-all text-muted-foreground">Bản áp dụng khoảng chặn: {event.block.config_ref}</p>}
     </div>)}
-    {item.reason && item.kind === 'session' && <p className="break-words">{explainReason(item.reason)}</p>}
     <p className="text-muted-foreground">Đây là thời gian và trạng thái do Controller báo; không đo lượng nước.</p>
   </div>
 }
@@ -120,6 +124,8 @@ function ActivityDetails({ item, close, onVersion, restoreFocus }: {
       </DialogHeader>
       {item && <TimelineDetails item={item} />}
       {version && <Button variant="outline" className="min-h-11" onClick={() => { close(); onVersion(version) }}>Xem phiên bản</Button>}
+      {item?.block?.label && item.block.config_ref !== version &&
+        <Button variant="outline" className="min-h-11" onClick={() => { close(); onVersion(item.block!.config_ref) }}>Xem bản chứa khoảng chặn</Button>}
     </DialogContent>
   </Dialog>
 }
@@ -160,6 +166,7 @@ export function GardenRecent({ onNavigate, onVersion, currentRequests }: {
                 {[
                   item.source ? sources[item.source] : 'Chưa rõ nguồn',
                   item.result && (statusLabels[item.result] ?? item.result),
+                  item.reason === 'BLOCK_WINDOW_ACTIVE' ? explainReason(item.reason, item.block) : null,
                   item.duration_seconds !== null ? duration(item.duration_seconds) : item.kind === 'session_ended' ? 'Không đủ dữ liệu thời lượng' : null,
                 ].filter(Boolean).join(' · ')}
               </span>
@@ -193,8 +200,8 @@ export function GardenHistory({ timeline, onVersion }: { timeline: GardenTimelin
         {totals && totals.recorded_seconds !== null ? <>
           <p><strong>{duration(totals.recorded_seconds)}</strong> đã ghi nhận</p>
           <p className="flex flex-wrap gap-x-3 text-muted-foreground">
-            {([['schedule_seconds', 'Theo lịch'], ['remote_seconds', 'Từ web'], ['local_button_seconds', 'Tại nút']] as const).map(([key, label]) =>
-              totals[key] === null ? null : <span key={key}>{label}: {duration(totals[key]!)}</span>)}
+            {([['schedule_seconds', 'Theo lịch'], ['reservation_seconds', 'Đặt trước'], ['remote_seconds', 'Từ web'], ['local_button_seconds', 'Tại nút']] as const).map(([key, label]) =>
+              totals[key] == null ? null : <span key={key}>{label}: {duration(totals[key])}</span>)}
           </p>
         </> : <p className="text-muted-foreground">{totals ? 'Chưa có thời lượng đã báo trong khoảng lọc.' : 'Không có tổng cho bộ lọc này. Chọn khoảng đến 31 ngày để xem tổng đã báo.'}</p>}
       </div>}

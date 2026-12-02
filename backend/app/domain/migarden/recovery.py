@@ -91,6 +91,8 @@ async def validate_late_interruption_evidence(
         (expected_duration is not None and report.boot_id != session.boot_id)
         or (expected_duration is not None and report.payload.duration_seconds != expected_duration)
         or (session.started_at is not None and report.payload.started_at != session.started_at)
+        or report.payload.model_dump(mode="json").get("reservation")
+        != terminal.body["payload"].get("reservation")
         or report.sequence >= terminal.sequence
         or (
             report.time_quality != "unknown"
@@ -138,6 +140,7 @@ async def validate_recovery(
         or payload.get("outcome") != "unknown"
         or payload.get("reason") != INTERRUPTED
         or payload.get("output_duration_seconds") is not None
+        or payload.get("reservation") != report.payload.model_dump(mode="json").get("reservation")
         # The firmware journal sequence is durable across boots. A boot name
         # is not a clock, and rewriting the marker for its upload boot loses proof.
         or report.sequence <= terminal.sequence

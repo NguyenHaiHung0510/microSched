@@ -2,10 +2,11 @@ import { useEffect, useRef, useState } from 'react'
 import { useQuery } from '@tanstack/react-query'
 import { Button } from '@/components/ui/button'
 import { Card, CardContent, CardHeader } from '@/components/ui/card'
-import { garden, gardenOptions, gardenKey, type Bundle } from './api'
+import { garden, gardenOptions, gardenKey, type Config } from './api'
 import { duration, explainReason, instantLabel, scheduleLabel } from './presentation'
+import { blockDescription } from './schedulePlan'
 
-function contentRows(bundle: Bundle): Record<string, string> {
+function contentRows(bundle: Config): Record<string, string> {
   return {
     'Lịch': scheduleLabel(bundle.schedule),
     'Hiệu lực từ': instantLabel(bundle.schedule.effective_from),
@@ -13,6 +14,12 @@ function contentRows(bundle: Bundle): Record<string, string> {
     'Nút START': duration(bundle.policy.manual_duration_seconds),
     'Tối đa mỗi lượt': duration(bundle.policy.max_session_seconds),
     'Tổng tối đa trong 3 giờ': duration(bundle.policy.max_window_seconds),
+    ...(bundle.schedule_controls && {
+      'Khoảng chặn': bundle.schedule_controls.blocks.map(block =>
+        [bundle.block_labels?.[block.block_id], blockDescription(block)].filter(Boolean).join(' · ')).join(' / ') || 'Không có',
+      'Đặt trước': bundle.schedule_controls.reservations.map(item =>
+        instantLabel(item.at) + ' · ' + duration(item.duration_seconds)).join(' / ') || 'Không có',
+    }),
   }
 }
 

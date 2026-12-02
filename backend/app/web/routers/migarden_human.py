@@ -34,6 +34,7 @@ from app.web.migarden_http import (
 )
 from app.web.migarden_presence import mark_present, read_presence_seconds
 from app.web.migarden_quiet import gate
+from app.web.migarden_schedule import schedule_rollout
 
 router = APIRouter(
     prefix="/migarden",
@@ -51,7 +52,7 @@ async def state(request: Request, db: Database) -> StateView:
     if visible:
         # Publish the routing hint before awaiting the other projection reads.
         gate(request).remember_zone(zone)
-    result = await query_state(db, zone, now)
+    result = await query_state(db, zone, now, schedule_rollout(request))
     if visible:
         mark_present(request, read_presence_seconds(request))
     return result
@@ -83,8 +84,8 @@ async def health(criteria: Annotated[HistoryFilter, Query()], db: Database) -> d
 
 @router.put("/config")
 async def put_config(request: Request, db: Database) -> ConfigView:
-    form = await json_body(request, SaveConfig, 4096)
-    result = await verdict(lambda: save_config(db, form, now_utc()))
+    form = await json_body(request, SaveConfig, 24_576)
+    result = await verdict(lambda: save_config(db, form, now_utc, schedule_rollout(request)))
     mark_present(request)
     return result
 
