@@ -11,13 +11,14 @@ from app.domain.migarden.credentials import TOKEN, allows, digest
 from app.domain.migarden.exchange import exchange
 from app.domain.migarden.health import ingest_health
 from app.domain.migarden.storage import lock_zone, read_zone
-from app.domain.migarden.wire import ExchangeEnvelope
+from app.domain.migarden.wire import SCHEDULE_EXTENSION, ExchangeEnvelope
 from app.web.deps import get_session
 from app.web.migarden_http import json_body, now_utc, require_enabled, verdict
 from app.web.migarden_presence import hint_idle
 from app.web.migarden_quiet import EXTENSION, gate
+from app.web.migarden_schedule import schedule_runtime
 
-BODY_LIMIT = 32 * 1024
+BODY_LIMIT = 24_576
 BURST = 24
 PER_SECOND = 8
 
@@ -59,6 +60,11 @@ async def device_exchange(request: Request):
     limit_device_load(request, known=token_hash == quiet.routing_hash)
     envelope = await json_body(request, ExchangeEnvelope, BODY_LIMIT)
     negotiated = request.headers.get("x-migarden-extension") == EXTENSION
+    schedule_offered = request.headers.getlist("x-migarden-schedule-extension") == [
+        SCHEDULE_EXTENSION
+    ]
+    if envelope.schedule_controls is not None and not schedule_offered:
+        raise HTTPException(422, "schedule_extension_required")
     known = quiet.known(token_hash, envelope.device_id)
     if negotiated:
         if known:
@@ -83,12 +89,16 @@ async def device_exchange(request: Request):
                 raise unauthorized()
             authenticated = True
             now = now_utc()
-            result = await exchange(db, zone, envelope, now)
+            result, schedule_reading = await exchange(
+                db, zone, envelope, now, schedule_offered=schedule_offered
+            )
             if negotiated:
                 await ingest_health(db, envelope, zone, now)
             result = await hint_idle(request, db, envelope, result, zone)
             terminal = bool(db.info.get("migarden_new_terminal"))
         # The outer commit above must finish before ACK, negotiation or gate state.
+        if schedule_reading is not None:
+            schedule_runtime(request).committed(schedule_reading, offered=schedule_offered)
         if negotiated and result.retry_after_seconds == 30:
             quiet.failed()
         elif negotiated:
@@ -110,6 +120,8 @@ async def device_exchange(request: Request):
             else:
                 quiet.bootstrap_busy = False
     payload = result.model_dump(mode="json")
+    if schedule_offered:
+        payload["schedule_extension"] = SCHEDULE_EXTENSION
     if negotiated:
         payload["extension"] = EXTENSION
         if result.retry_after_seconds is None:

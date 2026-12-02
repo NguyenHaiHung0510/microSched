@@ -5,7 +5,7 @@ import { gardenPresenceHeaders, listenGardenActivity } from './presence'
 import { humanActive, useHumanActive } from '@/human-activity'
 import { acceptGardenReading, invalidateGardenDependencies, type GardenReading } from './liveReading'
 
-export type Source = 'schedule' | 'remote' | 'local_button'
+export type Source = 'schedule' | 'remote' | 'local_button' | 'reservation'
 export type Recurrence =
   | { kind: 'once'; at: string }
   | { kind: 'daily'; at_local_time: string }
@@ -24,8 +24,37 @@ export type Schedule = {
   duration_seconds: number
   recurrence: Recurrence
 }
+export type BlockWindow =
+  | { kind: 'once'; start_at: string; end_at: string }
+  | { kind: 'weekly'; days_of_week: number[]; start_local_time: string; duration_minutes: number }
+export type Block = BlockWindow & { block_id: number }
+export type BlockEdit = BlockWindow & { block_id?: number; label: string }
+export type Reservation = { reservation_id: number; at: string; duration_seconds: number }
+export type ReservationEdit = Omit<Reservation, 'reservation_id'> & { reservation_id?: number }
+export type ReservationRef = { reservation_id: number; scheduled_at: string }
+export type BlockLabel = { config_ref: string; block_id: number; label: string | null }
+export type ScheduleEdit = {
+  blocks?: BlockEdit[]
+  reservations?: ReservationEdit[]
+  move_legacy_once?: boolean
+}
+export type ScheduleControls = {
+  version: 'schedule-controls-v1'; timezone: 'Asia/Saigon'; blocks: Block[]; reservations: Reservation[]
+}
+export type ScheduleAuthoring = {
+  blocks: boolean; reservations: boolean; blocks_released: boolean; reservations_released: boolean
+  expires_at: string | null; reason: string | null
+}
+export type Opportunity = {
+  at: string; config_ref: string; source: 'schedule' | 'reservation'; duration_seconds: number
+  reservation_id: number | null; reason: string | null; block: BlockLabel | null
+}
 export type Bundle = { policy: Policy; schedule: Schedule }
-export type Config = Bundle & { zone_id: string; binding_ref: string; config_ref: string }
+export type Config = Bundle & {
+  zone_id: string; binding_ref: string; config_ref: string
+  schedule_controls?: ScheduleControls
+  block_labels?: Record<number, string>
+}
 export type ConfigView = {
   desired: Config | null
   desired_saved_at: string | null
@@ -34,6 +63,9 @@ export type ConfigView = {
   application_status: 'not_saved' | 'pending' | 'applied' | 'rejected'
   reason: string | null
   schedule_projection?: ScheduleProjection
+  applied_opportunities?: Opportunity[]
+  reservation_previews?: Opportunity[]
+  reservation_outcomes?: (ReservationRef & { result: string | null; reason: string | null })[]
 }
 export type ScheduleProjection = { saved: Forecast; last_confirmed: Forecast; application_status: ConfigView['application_status']; possible_previous_run: boolean }
 export type Health = { sample_id: string; received_at: string; sample: { build_id: string; boot_id: string; sampled_at: string | null; time_quality: string; uptime_seconds: number; reset_reason: number | null; free_heap: number; minimum_heap: number; wifi_phase: string; sync_status: string; pending_reports: number; evidence_gaps: number } }
@@ -57,6 +89,7 @@ export type Command = {
   expires_at: string | null
   duration_seconds: number | null
   config_ref: string | null
+  block?: BlockLabel
 }
 export type Forecast = {
   status: 'no_applied_config' | 'paused' | 'no_future_occurrence' | 'scheduled'
@@ -89,6 +122,8 @@ export type GardenState = {
   stop_request: Command | null
   next_schedule: Forecast
   health?: Health | null
+  schedule_authoring?: ScheduleAuthoring
+  active_block?: BlockLabel
 }
 export type Preview = {
   preview_id: string
@@ -112,6 +147,8 @@ export type HistoryItem = {
   duration_seconds: number | null
   planned_duration_seconds: number | null
   scheduled_at: string | null
+  block?: BlockLabel
+  reservation?: ReservationRef
 }
 export type HistoryView = { items: HistoryItem[]; next_cursor: string | null; coverage: 'partial' }
 export type TimelineItem = HistoryItem & {
@@ -123,7 +160,7 @@ export type HistoryTimeline = {
   items: TimelineItem[]
   next_cursor: string | null
   coverage: 'partial'
-  totals: { recorded_seconds: number | null; schedule_seconds: number | null; remote_seconds: number | null; local_button_seconds: number | null } | null
+  totals: { recorded_seconds: number | null; schedule_seconds: number | null; remote_seconds: number | null; local_button_seconds: number | null; reservation_seconds?: number } | null
 }
 export type DailyPoint = {
   day: string
@@ -132,7 +169,9 @@ export type DailyPoint = {
   local_button_seconds: number | null
   coverage: 'unknown' | 'partial'
 }
-export type DailyView = { days: DailyPoint[]; forecast: Forecast; schedule_projection?: ScheduleProjection }
+export type DailyView = {
+  days: DailyPoint[]; forecast: Forecast; schedule_projection?: ScheduleProjection; schedule_controls_applied?: boolean
+}
 
 const root = '/api/migarden'
 export const gardenConfigMutation = ['migarden', 'save-config'] as const
@@ -145,8 +184,8 @@ function mutate<T>(path: string, body: object, method = 'POST') {
   })
 }
 export const garden = {
-  save: (bundle: Bundle, expected_config_ref: string | null) =>
-    mutate<ConfigView>('/config', { ...bundle, expected_config_ref }, 'PUT'),
+  save: (bundle: Bundle, expected_config_ref: string | null, schedule_controls?: ScheduleEdit) =>
+    mutate<ConfigView>('/config', { ...bundle, expected_config_ref, schedule_controls }, 'PUT'),
   preview: (duration_seconds: number) => mutate<Preview>('/start/preview', { duration_seconds }),
   confirm: (preview_id: string) => mutate<Command>('/start/confirm', { preview_id }),
   stop: () => mutate<Command>('/stop', {}),

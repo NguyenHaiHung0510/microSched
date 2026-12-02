@@ -91,8 +91,9 @@ function DateField({ id, label, value, change, disabled, required = true }: {
 }
 
 export function ConfigStatus({ config }: { config: ConfigView }) {
+  const paused = config.desired?.schedule.enabled === false && !config.desired.schedule_controls
   const heading = {
-    not_saved: 'Chưa lưu cấu hình', pending: config.desired?.schedule.enabled === false ? 'Đã lưu tạm dừng · Chờ ESP xác nhận' : 'Đã lưu · Chờ ESP32 áp dụng',
+    not_saved: 'Chưa lưu cấu hình', pending: paused ? 'Đã lưu tạm dừng · Chờ ESP xác nhận' : 'Đã lưu · Chờ ESP32 áp dụng',
     rejected: 'ESP32 báo chưa áp dụng được', applied: 'ESP32 đã xác nhận áp dụng',
   }[config.application_status]
   return <div role="status" className="max-w-full space-y-0.5 text-sm">
@@ -106,8 +107,8 @@ export function ConfigStatus({ config }: { config: ConfigView }) {
   </div>
 }
 
-export function Configuration({ config, connected, onSaved }: {
-  config: ConfigView; connected: boolean; onSaved: (value: ConfigView) => Promise<void>;
+export function Configuration({ config, connected, compact = false, onSaved }: {
+  config: ConfigView; connected: boolean; compact?: boolean; onSaved: (value: ConfigView) => Promise<void>;
 }) {
   const [initial] = useState(() => localInput(new Date().toISOString()))
   const [draft, setDraft] = useState<Draft | null>(null)
@@ -149,10 +150,10 @@ export function Configuration({ config, connected, onSaved }: {
     }
     catch (error) { setValidation(error instanceof Error ? error.message : 'Kiểm tra lại các trường.') }
   }}>
-    <div className="grid items-start gap-4 lg:grid-cols-2">
+    <div className={compact ? 'grid items-start gap-4' : 'grid items-start gap-4 lg:grid-cols-2'}>
       <Card>
         <CardHeader className="border-b border-muted bg-background pb-3">
-          <h3 className="flex items-center gap-2 text-lg font-extrabold"><CalendarDays aria-hidden="true" className="size-5 text-primary" /> Lịch tưới</h3>
+          <h3 className="flex items-center gap-2 text-lg font-extrabold"><CalendarDays aria-hidden="true" className="size-5 text-primary" /> {compact && value.kind !== 'once' ? 'Lịch định kỳ' : 'Lịch tưới'}</h3>
         </CardHeader>
         <CardContent className="space-y-3">
           <div className="flex min-h-11 items-center gap-4">
@@ -210,8 +211,8 @@ export function Configuration({ config, connected, onSaved }: {
           <div className="flex flex-wrap items-center justify-between gap-2 rounded-lg bg-muted px-3 py-2">
             <span>Trong bất kỳ</span><strong>3 giờ nào</strong>
           </div>
-          <p className="text-sm text-muted-foreground">Giới hạn áp dụng chung cho lịch, web và nút tại tủ. Thời lượng theo bước 15 giây.</p>
-          <p className="text-sm text-muted-foreground">Bản mới áp dụng khi Controller rảnh. Lượt đang chạy giữ thời lượng đã nhận.</p>
+          <p className="text-sm text-muted-foreground">Giới hạn áp dụng chung cho lịch{compact && ', đặt trước'}, web và nút tại tủ. Thời lượng theo bước 15 giây.</p>
+          <p className="text-sm text-muted-foreground">Bản mới áp dụng khi Controller rảnh.</p>
         </CardContent>
       </Card>
     </div>

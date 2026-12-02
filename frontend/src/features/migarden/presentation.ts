@@ -1,6 +1,6 @@
 import { ApiError } from '@/api'
 import { gardenServerNow, OUTPUT_FRESH_MS } from './liveReading'
-import type { Command, GardenState, HistoryItem, Source, Schedule } from './api'
+import type { BlockLabel, Command, GardenState, HistoryItem, Source, Schedule } from './api'
 
 export function intervalLabel(minutes: number) {
   if (minutes % 1440 === 0) return `${minutes / 1440} ngày`
@@ -17,7 +17,7 @@ export function scheduleLabel(schedule: Schedule) {
 }
 
 export const sources: Record<Source, string> = {
-  schedule: 'Theo lịch', remote: 'Từ web', local_button: 'Tại nút',
+  schedule: 'Theo lịch', remote: 'Từ web', local_button: 'Tại nút', reservation: 'Đặt trước',
 }
 export const manualOutputLabel = 'Bật đầu ra · Tự do'
 export const isManualSource = (source: Source | null) => source === 'remote' || source === 'local_button'
@@ -91,6 +91,30 @@ const reasonLabels: Record<string, string> = {
   preview_expired: 'Bản xem trước đã hết hạn. Hãy xem trước lại.',
   preview_context_changed: 'Controller hoặc cấu hình đã thay đổi. Hãy xem trước lại.',
   duration_exceeds_applied_limit: 'Thời lượng vượt giới hạn mỗi lượt đã áp dụng.',
+  schedule_rollout_disabled: 'Chưa mở chỉnh sửa phần này.',
+  schedule_capability_unavailable: 'Chờ ESP32 đồng bộ với hỗ trợ lịch mới để chỉnh sửa.',
+  schedule_build_unconfirmed: 'Bản firmware hiện tại chưa được xác nhận để chỉnh sửa lịch mới.',
+  schedule_config_drift: 'Bản đã lưu và bản ESP32 đang giữ cần đối soát trước khi sửa.',
+  block_changed: 'Khoảng chặn đã thay đổi. Mở lại bản mới để sửa.',
+  block_capacity: 'Đã đạt giới hạn khoảng chặn.',
+  reservation_changed: 'Lượt đặt trước đã thay đổi. Mở lại bản mới để sửa.',
+  reservation_elapsed: 'Giờ này đã qua hoặc ESP32 đã xét. Chọn một mốc mới.',
+  reservation_duplicate: 'Đã có lượt đặt trước vào phút này.',
+  reservation_capacity: 'Chỉ lưu tối đa 16 lượt đặt trước.',
+  reservation_id_exhausted: 'ESP32 đã dùng hết mã lượt đặt trước.',
+  reservation_recurring_required: 'Chuyển lịch Một lần hoặc tạm dừng lịch đó trước khi thêm lượt đặt trước.',
+  reservation_exceeds_limit: 'Có lượt đặt trước vượt mức tối đa mỗi lượt. Sửa thời lượng của lượt đó trước.',
+  legacy_once_unavailable: 'Lượt Một lần này không còn đủ điều kiện để chuyển.',
+  legacy_once_already_moved: 'Lượt Một lần ở phút này đã được chuyển sang đặt trước.',
+  legacy_once_choose_migration: 'Chọn có chuyển lượt Một lần còn hạn trước khi lưu cùng hàng đợi.',
+  BLOCK_WINDOW_ACTIVE: 'Đang trong khoảng chặn tưới.',
+  RECURRING_PRIORITY: 'Lịch định kỳ được ưu tiên ở phút này.',
+  BUSY: 'Đầu ra đang bận.',
+  MISSED_BOUNDARY: 'Đã lỡ mốc đặt lịch.',
+  CLOCK_JUMP: 'Giờ thiết bị thay đổi qua mốc đã đặt.',
+  TIME_UNKNOWN: 'ESP32 chưa có giờ đủ tin cậy.',
+  SCHEDULE_DOWNGRADE: 'ESP32 đang giữ khoảng chặn hoặc lượt đặt trước đã áp dụng.',
+  INVALID_CONFIG: 'ESP32 từ chối cấu hình. Kiểm tra các mốc, thời lượng và các lượt đã qua.',
   migarden_invalid_payload: 'Kiểm tra ngày giờ, thời lượng và giới hạn rồi thử lại.',
   canceled_by_stop: 'Lệnh Dừng đã hủy yêu cầu chưa được cấp quyền.',
   expired_before_grant: 'Hết hạn trước khi cấp quyền tưới.',
@@ -103,14 +127,15 @@ const reasonLabels: Record<string, string> = {
   REBOOT_INTERRUPTED: 'Lượt tưới bị ngắt khi Controller khởi động lại; chưa rõ thời lượng thực tế.',
   REBOOT_INTERRUPTED_RECOVERED: 'Đã đối soát lượt bị ngắt sau khởi động lại. Lượt cũ không chạy lại; thời lượng thực tế vẫn chưa rõ.',
 }
-export function explainReason(code: string | null | undefined): string | null {
+export function explainReason(code: string | null | undefined, block?: BlockLabel | null): string | null {
+  if (code === 'BLOCK_WINDOW_ACTIVE' && block?.label) return 'Khoảng chặn · ' + block.label
   return code ? (reasonLabels[code] ?? code) : null
 }
 export function errorText(error: unknown, fallback: string): string {
   if (error instanceof ApiError) {
-    const detail = (error.body as { detail?: string | { code?: string } } | null)?.detail
+    const detail = (error.body as { detail?: string | { code?: string; block?: BlockLabel } } | null)?.detail
     const code = typeof detail === 'string' ? detail : detail?.code
-    if (code && reasonLabels[code]) return reasonLabels[code]
+    if (code && reasonLabels[code]) return explainReason(code, typeof detail === 'object' ? detail.block : null)!
     if (error.status === 503) return 'Chưa kết nối được dữ liệu. Thử lại khi dịch vụ sẵn sàng.'
   }
   return fallback
@@ -142,7 +167,7 @@ export function reconcileRecent(items: HistoryItem[], current: (Command | null)[
   return items.map(item => {
     if (item.kind !== 'remote_start' && item.kind !== 'remote_stop') return item
     const command = current.find(value => value?.request_id === item.request_id)
-    return command ? { ...item, result: command.status, reason: command.reason } : item
+    return command ? { ...item, result: command.status, reason: command.reason, block: command.block ?? item.block } : item
   })
 }
 export function historyLabel(item: HistoryItem): string {
@@ -152,7 +177,7 @@ export function historyLabel(item: HistoryItem): string {
   if (item.kind === 'remote_stop' || item.kind === 'stop_processed') return 'Dừng tưới'
   if (item.kind === 'session_started' || item.kind === 'remote_start') return 'Bắt đầu tưới'
   if (item.kind === 'session_ended') return 'Kết quả lượt tưới'
-  if (item.kind === 'occurrence_decided') return 'Cơ hội lịch'
+  if (item.kind === 'occurrence_decided') return item.source === 'reservation' ? 'Lượt đặt trước' : 'Cơ hội lịch'
   return 'Yêu cầu bị từ chối'
 }
 

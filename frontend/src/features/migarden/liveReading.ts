@@ -23,12 +23,12 @@ export function acceptGardenReading(previous: GardenReading | undefined, state: 
   // writes also cancel the pre-write GET before patching this same cache entry.
   if (matching && Date.parse(state.server_time) < Date.parse(matching.server_time)) return matching
   if (matching?.snapshot_received_at && state.snapshot_received_at && Date.parse(state.snapshot_received_at) < Date.parse(matching.snapshot_received_at)) {
-    state = { ...state, snapshot: matching.snapshot, snapshot_received_at: matching.snapshot_received_at }
+    state = { ...state, snapshot: matching.snapshot, snapshot_received_at: matching.snapshot_received_at, schedule_authoring: undefined, active_block: undefined }
   }
   if (matching) {
     const before = (a: string | null, b: string | null) => !!b && (!a || Date.parse(a) < Date.parse(b))
     if (before(state.config.desired_saved_at, matching.config.desired_saved_at) || before(state.config.applied_confirmed_at, matching.config.applied_confirmed_at)) {
-      state = { ...state, config: matching.config }
+      state = { ...state, config: matching.config, schedule_authoring: undefined, active_block: undefined }
     }
     for (const key of ['start_request', 'stop_request'] as const) {
       if (before(state[key]?.confirmed_at ?? null, matching[key]?.confirmed_at ?? null)) state = { ...state, [key]: matching[key] }
@@ -44,9 +44,9 @@ const changed = (a: unknown, b: unknown) => JSON.stringify(a) !== JSON.stringify
 export function gardenDependencyChanges(previous: GardenState | undefined, next: GardenState) {
   const changes = new Set<string>()
   if (!previous || !sameGarden(previous, next)) return changes
-  const { schedule_projection: previousProjection, ...previousConfig } = previous.config
-  const { schedule_projection: nextProjection, ...nextConfig } = next.config
-  const config = changed(previousConfig, nextConfig)
+  const version = ({ desired, desired_saved_at, applied, applied_confirmed_at, application_status, reason }: GardenState['config']) =>
+    ({ desired, desired_saved_at, applied, applied_confirmed_at, application_status, reason })
+  const config = changed(version(previous.config), version(next.config))
   const phase = (state: GardenState) => {
     const snapshot = state.snapshot, session = snapshot?.active_session
     return [snapshot?.output, session?.session_id, session?.request_id, session?.trigger_source, session?.started_at, session?.duration_seconds, session?.config_ref]
@@ -54,8 +54,9 @@ export function gardenDependencyChanges(previous: GardenState | undefined, next:
   // Heartbeat receipt, observed_at and elapsed are deliberately excluded.
   const report = changed(phase(previous), phase(next))
   const command = changed([previous.start_request, previous.stop_request], [next.start_request, next.stop_request])
-  if (config || report || command) changes.add('history')
-  if (config || report || changed(previous.next_schedule, next.next_schedule) || changed(previousProjection, nextProjection)) changes.add('daily')
+  const reservations = changed(previous.config.reservation_outcomes, next.config.reservation_outcomes)
+  if (config || report || command || reservations) changes.add('history')
+  if (config || report || changed(previous.next_schedule, next.next_schedule) || changed(previous.config.schedule_projection, next.config.schedule_projection)) changes.add('daily')
   if (config) { changes.add('versions'); changes.add('version') }
   if (changed(previous.health, next.health)) changes.add('health')
   return changes

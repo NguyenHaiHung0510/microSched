@@ -16,15 +16,18 @@ from app.domain.migarden.queries import (
     Cursor,
     HistoryFilter,
     HistoryItem,
+    attribute_blocks,
     bound_history,
     decode_cursor,
     encode_cursor,
     history_command_status,
+    report_schedule_fields,
+    request_block_receipt,
     validate_history_dates,
 )
 from app.domain.migarden.schedule import ONE_DAY, day_start
 from app.domain.migarden.versions import config_events
-from app.domain.migarden.wire import WireModel
+from app.domain.migarden.wire import WireModel, omit_none
 
 TIMELINE_GROUPS = ("a", "c", "h", "r", "v")
 STOP_RECEIPTS = ("close_requested", "already_off")
@@ -42,6 +45,7 @@ class HistoryTotals(WireModel):
     schedule_seconds: int | None
     remote_seconds: int | None
     local_button_seconds: int | None
+    reservation_seconds: int | None = Field(default=None, exclude_if=omit_none)
 
 
 class TimelineView(WireModel):
@@ -66,6 +70,7 @@ def report_item(report: ReportRecord, **fields) -> TimelineItem:
         session_id=body.get("session_id"),
         config_ref=report.config_ref,
         scheduled_at=body["payload"].get("scheduled_at"),
+        **report_schedule_fields(report),
         **fields,
     )
 
@@ -144,6 +149,7 @@ async def session_rows(
                     started_at=session.started_at,
                     ended_at=session.ended_at,
                     evidence=events,
+                    **report_schedule_fields(main),
                 ),
             )
         )
@@ -187,7 +193,7 @@ async def command_rows(
     )
     query = (
         select(CommandRecord, receipt)
-        .outerjoin(receipt, receipt.event_id == best_stop)
+        .outerjoin(receipt, receipt.event_id == func.coalesce(best_stop, request_block_receipt()))
         .where(
             or_(CommandRecord.kind == "stop", ~has_session),
         )
@@ -226,6 +232,7 @@ async def command_rows(
                 config_ref=command.config_ref,
                 planned_duration_seconds=command.duration_seconds,
                 evidence=[report_item(row)] if row else [],
+                block=(report_schedule_fields(row).get("block") if row else view.block),
             ),
         )
         for command, row in rows
@@ -312,6 +319,7 @@ async def history_totals(db: AsyncSession, criteria: HistoryFilter) -> HistoryTo
         schedule_seconds=by_source.get("schedule"),
         remote_seconds=by_source.get("remote"),
         local_button_seconds=by_source.get("local_button"),
+        reservation_seconds=by_source.get("reservation"),
     )
 
 
@@ -340,9 +348,13 @@ async def timeline(db: AsyncSession, criteria: HistoryFilter, now: datetime) -> 
         else set()
     )
     return TimelineView(
-        items=[
-            item.model_copy(update={"config_known": item.config_ref in known}) for _, item in page
-        ],
+        items=await attribute_blocks(
+            db,
+            [
+                item.model_copy(update={"config_known": item.config_ref in known})
+                for _, item in page
+            ],
+        ),
         next_cursor=encode_cursor(page[-1][0]) if len(merged) > len(page) else None,
         totals=await history_totals(db, criteria),
     )
