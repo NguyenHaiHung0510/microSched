@@ -15,6 +15,9 @@ const series = [
 function total(point: DailyPoint) {
   return series.reduce((sum, source) => sum + (point[source.key] ?? 0), 0)
 }
+function recordedDuration(seconds: number | null | undefined) {
+  return seconds == null ? 'Chưa ghi nhận' : duration(seconds)
+}
 
 export const WaterChart = memo(function WaterChart() {
   const active = useHumanActive()
@@ -31,6 +34,10 @@ export const WaterChart = memo(function WaterChart() {
   const possible = projection?.possible_previous_run
   const hasForecast = forecast?.status === 'scheduled' && forecast.day !== null
   const points = daily.data?.days ?? []
+  const outputTotal = points.some(point => point.coverage === 'partial')
+    ? points.reduce((sum, point) => sum + total(point), 0) : null
+  const plantTotal = points.reduce<number | null>((sum, point) =>
+    point.plant_seconds == null ? sum : (sum ?? 0) + point.plant_seconds, null)
   const maxMinutes = Math.max(15, Math.ceil(Math.max(0, ...points.map(total), forecast?.day_total_seconds ?? 0) / 300) * 5)
   const columns = points.length + (hasForecast ? 1 : 0)
   const picked = points.find(point => point.day === selected)
@@ -50,6 +57,16 @@ export const WaterChart = memo(function WaterChart() {
         <Button type="button" variant="outline" onClick={() => void daily.refetch()}>Thử lại</Button>
       </div>}
       {daily.data && <>
+        <dl className="grid grid-cols-2 gap-2">
+          <div className="min-w-0 rounded-lg bg-muted px-3 py-2">
+            <dt className="text-sm text-muted-foreground">Tổng thời gian đầu ra</dt>
+            <dd className="font-extrabold tabular-nums">{recordedDuration(outputTotal)}</dd>
+          </div>
+          <div className="min-w-0 rounded-lg bg-muted px-3 py-2">
+            <dt className="text-sm text-muted-foreground">Thời gian Tưới cây</dt>
+            <dd className="font-extrabold tabular-nums">{recordedDuration(plantTotal)}</dd>
+          </div>
+        </dl>
         <div className="flex gap-2" aria-label={'Biểu đồ ' + days + ' ngày theo giờ Hà Nội'}>
           <div className="garden-chart-axis" aria-hidden="true">
             <span>{maxMinutes} phút</span><span>{Math.round(maxMinutes / 2)}</span><span>0</span>
@@ -94,13 +111,15 @@ export const WaterChart = memo(function WaterChart() {
           <span className="inline-flex items-center gap-1.5"><i className="garden-missing size-3 rounded-sm" aria-hidden="true" />Thiếu dữ liệu</span>
         </div>
         {picked && <p role="status" className="rounded-lg bg-muted p-2 text-sm">
-          {dayLabel(picked.day)} · {picked.coverage === 'unknown' ? 'Chưa đủ dữ liệu' :
-            series.map(source => source.label + ': ' + (picked[source.key] == null ? 'chưa rõ' : duration(picked[source.key]!))).join(' · ')}
+          {dayLabel(picked.day)} · {picked.coverage === 'unknown' ? 'Chưa đủ dữ liệu' : [
+            ...series.map(source => source.label + ': ' + (picked[source.key] == null ? 'chưa rõ' : duration(picked[source.key]!))),
+            'Tưới cây: ' + recordedDuration(picked.plant_seconds),
+          ].join(' · ')}
         </p>}
         {selected === 'forecast' && hasForecast && <p role="status" className="rounded-lg bg-accent p-2 text-sm">
           {dayLabel(forecast!.day!)} · {duration(forecast!.day_total_seconds!)} {possible ? 'có thể vẫn chạy theo bản ESP xác nhận trước; bản mới chưa được xác nhận.' : 'theo bản đã lưu. Tới giờ, Controller vẫn kiểm giới hạn.'}
         </p>}
-        <p className="text-sm text-muted-foreground">Thời gian đầu ra từ các lượt đã kết thúc được báo về. Có thể còn thiếu báo cáo.</p>
+        <p className="text-sm text-muted-foreground">Tổng từ các lượt đã báo kết thúc. Tưới tự do và lượt chưa rõ mục đích chỉ tính vào thời gian đầu ra.</p>
         <Button type="button" className="min-h-11" variant="ghost" aria-expanded={table} aria-controls="garden-daily-table" onClick={() => setTable(!table)}>
           {table ? 'Ẩn số liệu theo ngày' : 'Xem số liệu theo ngày'}
         </Button>
@@ -110,16 +129,22 @@ export const WaterChart = memo(function WaterChart() {
             <thead className="bg-muted"><tr>
               <th scope="col" className="px-3 py-2">Ngày</th>
               <th scope="col" className="px-3 py-2">Thời gian đầu ra</th>
+              <th scope="col" className="px-3 py-2">Tưới cây</th>
             </tr></thead>
             <tbody className="divide-y divide-border">
               {points.map(point => <tr key={point.day}>
                 <th scope="row" className="px-3 py-2 tabular-nums"><time dateTime={point.day}>{dayLabel(point.day)}</time></th>
-                <td className="px-3 py-2">{point.coverage === 'unknown' ? 'Thiếu dữ liệu' : series.filter(source => point[source.key] !== null)
-                  .map(source => source.label + ': ' + duration(point[source.key]!)).join(' · ') + ' (đã nhận)'}</td>
+                <td className="px-3 py-2">{point.coverage === 'unknown' ? 'Thiếu dữ liệu' : <>
+                  <strong>{duration(total(point))}</strong>
+                  <p className="text-muted-foreground">{series.filter(source => point[source.key] !== null)
+                    .map(source => source.label + ': ' + duration(point[source.key]!)).join(' · ')}</p>
+                </>}</td>
+                <td className="px-3 py-2">{recordedDuration(point.plant_seconds)}</td>
               </tr>)}
               {hasForecast && <tr>
                 <th scope="row" className="px-3 py-2 tabular-nums"><time dateTime={forecast.day!}>{dayLabel(forecast.day!)}</time></th>
                 <td className="px-3 py-2">{possible ? 'Có thể chạy theo bản trước' : 'Dự kiến'} · {duration(forecast.day_total_seconds!)}</td>
+                <td className="px-3 py-2">—</td>
               </tr>}
             </tbody>
           </table>

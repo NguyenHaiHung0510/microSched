@@ -23,7 +23,10 @@ export function acceptGardenReading(previous: GardenReading | undefined, state: 
   // writes also cancel the pre-write GET before patching this same cache entry.
   if (matching && Date.parse(state.server_time) < Date.parse(matching.server_time)) return matching
   if (matching?.snapshot_received_at && state.snapshot_received_at && Date.parse(state.snapshot_received_at) < Date.parse(matching.snapshot_received_at)) {
-    state = { ...state, snapshot: matching.snapshot, snapshot_received_at: matching.snapshot_received_at }
+    state = {
+      ...state, snapshot: matching.snapshot, snapshot_received_at: matching.snapshot_received_at,
+      active_session_purpose: matching.active_session_purpose,
+    }
   }
   if (matching) {
     const before = (a: string | null, b: string | null) => !!b && (!a || Date.parse(a) < Date.parse(b))

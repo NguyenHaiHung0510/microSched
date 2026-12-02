@@ -6,7 +6,7 @@ import { Card, CardContent, CardHeader } from '@/components/ui/card'
 import { Dialog, DialogContent, DialogDescription, DialogFooter, DialogHeader, DialogTitle } from '@/components/ui/dialog'
 import { navigate, queryParams } from '@/lib/route'
 import { cn } from '@/lib/utils'
-import { garden, gardenKey, useGardenState, type Command, type Forecast, type Preview } from './api'
+import { garden, gardenKey, useGardenState, type Command, type Forecast, type Preview, type WateringPurpose } from './api'
 import { PrimaryLiveStatus } from '@/LiveStatus'
 import { Configuration, ConfigStatus } from './Configuration'
 import { GardenHistory, GardenRecent } from './GardenHistory'
@@ -16,7 +16,7 @@ import { ScheduleTrace } from './ScheduleTrace'
 import { GardenVersions } from './GardenVersions'
 import { GardenHealth } from './GardenHealth'
 import type { ConfigView } from './api'
-import { dateLabel, displayedSession, duration, errorText, explainReason, instantLabel, isManualSource, manualOutputLabel, sources, statusLabels, stopwatch, timeLabel } from './presentation'
+import { dateLabel, displayedSession, duration, errorText, explainReason, instantLabel, isManualSource, manualOutputLabel, sources, statusLabels, stopwatch, timeLabel, wateringPurposeLabels } from './presentation'
 import { useHumanActive, useHumanInputAt } from '@/human-activity'
 import { gardenServerNow, OUTPUT_FRESH_MS, patchGardenState, refreshGarden, type GardenReading } from './liveReading'
 import { TimeField } from './TimeField'
@@ -85,6 +85,7 @@ function OverviewStatus({ state, dataAt, now, online, connected, refresh }: {
   const outputLabel = useRef<HTMLParagraphElement>(null)
   const [open, setOpen] = useState(false)
   const [startDuration, setStartDuration] = useState(() => minuteValue(0))
+  const [purpose, setPurpose] = useState<WateringPurpose>('free')
   const [preview, setPreview] = useState<{ record: Preview; localExpires: number } | null>(null)
   const [formError, setFormError] = useState('')
   const [startNotice, setStartNotice] = useState('')
@@ -107,7 +108,11 @@ function OverviewStatus({ state, dataAt, now, online, connected, refresh }: {
   const getPreview = useMutation({
     mutationFn: garden.preview, retry: false, networkMode: 'always',
     onMutate: () => Date.now(),
-    onSuccess: (record, _minutes, at) => {
+    onSuccess: (record, input, at) => {
+      if (record.purpose !== input.purpose) {
+        setFormError('Chưa nhận được bản xem trước đúng mục đích. Hãy thử lại.')
+        return
+      }
       setPreview({ record, localExpires: Math.min((at ?? Date.now()) + 45_000, Date.now() + Math.max(0, Date.parse(record.expires_at) - gardenServerNow(state, dataAt, Date.now()))) })
     },
     onError: error => { setFormError(errorText(error, 'Không lấy được bản xem trước. Kiểm tra kết nối và thử lại.')); refresh() },
@@ -131,8 +136,9 @@ function OverviewStatus({ state, dataAt, now, online, connected, refresh }: {
     },
   })
   const manual = active && isManualSource(active.trigger_source)
+  const plant = state.active_session_purpose === 'plant'
   const headline = display.fresh && device?.output === 'off' ? 'Đầu ra tắt'
-    : display.fresh && device?.output === 'on' ? (live && !manual ? 'Đang tưới' : 'Đầu ra bật') : 'Chưa rõ trạng thái'
+    : display.fresh && device?.output === 'on' ? (live && (!manual || plant) ? 'Đang tưới' : 'Đầu ra bật') : 'Chưa rõ trạng thái'
   const confirmed = state.confirmedOutput
   const stopButton = <Button type="button" variant="destructive" className="min-h-11" disabled={!canStop}
     onClick={() => {
@@ -159,7 +165,7 @@ function OverviewStatus({ state, dataAt, now, online, connected, refresh }: {
             {freshOutput && <span className="text-xs text-muted-foreground">Thiết bị · <span data-testid="garden-device-live" lang="en" className="font-bold text-ok">live and fresh</span></span>}
           </div>
           {active && <div className="flex flex-wrap items-baseline gap-x-4 gap-y-1 sm:border-l sm:border-muted sm:pl-4">
-            {manual && <span className="text-sm font-bold">{manualOutputLabel}</span>}
+            {manual && <span className="text-sm font-bold">{plant ? wateringPurposeLabels.plant : manualOutputLabel}</span>}
             <span className="text-sm">{sources[active.trigger_source]}</span>
             {active.started_at && <span className="text-sm">Bắt đầu {timeLabel(active.started_at)}</span>}
             <span>{live ? 'Đã chạy ' : 'Lần cuối đã báo '}
@@ -172,6 +178,7 @@ function OverviewStatus({ state, dataAt, now, online, connected, refresh }: {
         <div className="flex flex-wrap items-center gap-2">
           <Button ref={opener} type="button" className="min-h-11" disabled={!canStart || getPreview.isPending} onClick={() => {
             getPreview.reset(); confirm.reset(); setPreview(null); setFormError('')
+            setPurpose('free')
             setStartDuration(minuteValue(Math.min(state.config.applied?.policy.manual_duration_seconds ?? 900, max) / 60))
             setOpen(true)
           }}>Tưới ngay</Button>
@@ -206,11 +213,11 @@ function OverviewStatus({ state, dataAt, now, online, connected, refresh }: {
         <DialogHeader><DialogTitle>{preview ? 'Xác nhận tưới Khu A' : 'Tưới ngay · Khu A'}</DialogTitle>
           <DialogDescription>{preview
             ? 'Controller sẽ kiểm tra lại điều kiện tại tủ trước khi bắt đầu.'
-            : 'Chọn thời lượng rồi xem trước yêu cầu. Chưa gửi lệnh tưới ở bước này.'}</DialogDescription>
+            : 'Chọn mục đích và thời lượng. Xem trước chưa bật đầu ra.'}</DialogDescription>
         </DialogHeader>
         {preview ? <>
           <dl className="grid grid-cols-2 gap-2 rounded-lg bg-background p-3">
-            <dt>Khu</dt><dd className="font-bold">Khu A</dd>
+            <dt>Mục đích</dt><dd className="font-bold">{wateringPurposeLabels[preview.record.purpose]}</dd>
             <dt>Thời lượng</dt><dd className="font-bold">{duration(preview.record.duration_seconds)}</dd>
             <dt>Còn thời gian xác nhận</dt><dd>{Math.ceil(Math.max(0, preview.localExpires - now) / 1000)} giây</dd>
           </dl>
@@ -220,14 +227,14 @@ function OverviewStatus({ state, dataAt, now, online, connected, refresh }: {
           <DialogFooter>
             {(sendingStart || confirm.isError) && stopButton}
             <Button type="button" variant="outline" onClick={() => { setPreview(null); setFormError('') }} disabled={sendingStart}>
-              Đổi thời lượng
+              Sửa yêu cầu
             </Button>
             <Button type="button" disabled={!canStart || now >= preview.localExpires}
               onClick={() => {
                 if (!canStart || client.isMutating({ mutationKey: confirmKey }) || Date.now() >= preview.localExpires ||
                   !displayedSession(state, dataAt, Date.now(), connected).fresh) return
                 setFormError('')
-                confirm.mutate(preview.record.preview_id)
+                confirm.mutate({ preview_id: preview.record.preview_id, expected_purpose: preview.record.purpose })
               }}>
               {sendingStart ? 'Đang gửi…' : 'Xác nhận tưới'}
             </Button>
@@ -237,8 +244,15 @@ function OverviewStatus({ state, dataAt, now, online, connected, refresh }: {
           if (!canStart || getPreview.isPending || !displayedSession(state, dataAt, Date.now(), connected).fresh) return
           const seconds = durationSeconds(startDuration, max)
           if (seconds === null) { setFormError('Chọn thời lượng hợp lệ, theo bước 15 giây.'); return }
-          setFormError(''); getPreview.mutate(seconds)
+          setFormError(''); getPreview.mutate({ duration_seconds: seconds, purpose })
         }}>
+          <fieldset className="grid grid-cols-2 gap-2">
+            <legend className="mb-1 text-sm font-semibold">Mục đích</legend>
+            {(['free', 'plant'] as const).map(option => <Button key={option} type="button"
+              variant={purpose === option ? 'selected' : 'outline'} aria-pressed={purpose === option}
+              className="min-h-11" disabled={getPreview.isPending}
+              onClick={() => setPurpose(option)}>{wateringPurposeLabels[option]}</Button>)}
+          </fieldset>
           <TimeField id="garden-start-duration" label="Thời lượng tưới" maxSeconds={max} value={startDuration} onChange={setStartDuration} disabled={getPreview.isPending} />
           <p className="text-sm text-muted-foreground">Theo bước 15 giây. Tối đa {duration(max)} mỗi lượt theo bản đã áp dụng.</p>
           <DialogFooter>

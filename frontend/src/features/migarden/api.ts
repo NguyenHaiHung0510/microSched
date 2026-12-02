@@ -6,6 +6,7 @@ import { humanActive, useHumanActive } from '@/human-activity'
 import { acceptGardenReading, invalidateGardenDependencies, type GardenReading } from './liveReading'
 
 export type Source = 'schedule' | 'remote' | 'local_button'
+export type WateringPurpose = 'free' | 'plant'
 export type Recurrence =
   | { kind: 'once'; at: string }
   | { kind: 'daily'; at_local_time: string }
@@ -57,6 +58,7 @@ export type Command = {
   expires_at: string | null
   duration_seconds: number | null
   config_ref: string | null
+  purpose?: WateringPurpose | null
 }
 export type Forecast = {
   status: 'no_applied_config' | 'paused' | 'no_future_occurrence' | 'scheduled'
@@ -73,6 +75,7 @@ export type GardenState = {
   connection: 'unconfigured' | 'waiting' | 'fresh' | 'stale'
   last_seen_at: string | null
   snapshot_received_at: string | null
+  active_session_purpose?: WateringPurpose | null
   snapshot: {
     observed_at: string | null
     time_quality: 'synced' | 'holdover' | 'unknown'
@@ -93,6 +96,7 @@ export type GardenState = {
 export type Preview = {
   preview_id: string
   duration_seconds: number
+  purpose: WateringPurpose
   expires_at: string
   context: { zone_id: string; binding_ref: string; config_ref: string; boot_id: string; control_epoch: number }
 }
@@ -100,6 +104,7 @@ export type HistoryItem = {
   id: string
   kind: string
   source: Source | null
+  purpose?: WateringPurpose | null
   result: string | null
   reason: string | null
   occurred_at: string | null
@@ -130,6 +135,7 @@ export type DailyPoint = {
   schedule_seconds: number | null
   remote_seconds: number | null
   local_button_seconds: number | null
+  plant_seconds?: number | null
   coverage: 'unknown' | 'partial'
 }
 export type DailyView = { days: DailyPoint[]; forecast: Forecast; schedule_projection?: ScheduleProjection }
@@ -147,8 +153,10 @@ function mutate<T>(path: string, body: object, method = 'POST') {
 export const garden = {
   save: (bundle: Bundle, expected_config_ref: string | null) =>
     mutate<ConfigView>('/config', { ...bundle, expected_config_ref }, 'PUT'),
-  preview: (duration_seconds: number) => mutate<Preview>('/start/preview', { duration_seconds }),
-  confirm: (preview_id: string) => mutate<Command>('/start/confirm', { preview_id }),
+  preview: (input: { duration_seconds: number; purpose: WateringPurpose }) =>
+    mutate<Preview>('/start/preview', input),
+  confirm: (input: { preview_id: string; expected_purpose: WateringPurpose }) =>
+    mutate<Command>('/start/confirm', input),
   stop: () => mutate<Command>('/stop', {}),
   state: (signal?: AbortSignal) => apiRequest<GardenState>(root + '/state', {
     signal, cache: 'no-store',

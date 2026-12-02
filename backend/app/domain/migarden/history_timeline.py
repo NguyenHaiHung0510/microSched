@@ -8,6 +8,7 @@ from sqlalchemy import and_, case, func, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import aliased
 
+from app.domain.migarden.attribution import reported_session_purpose
 from app.domain.migarden.commands import command_view
 from app.domain.migarden.models import CommandRecord, ConfigRecord, ReportRecord, SessionRecord
 from app.domain.migarden.queries import (
@@ -89,7 +90,7 @@ async def session_rows(
         else_=start.body["time_quality"].as_string(),
     )
     query = (
-        select(SessionRecord, start, end)
+        select(SessionRecord, start, end, reported_session_purpose(start, end))
         .outerjoin(start, start.event_id == SessionRecord.started_event_id)
         .outerjoin(end, end.event_id == SessionRecord.ended_event_id)
         .where(order.is_not(None))
@@ -115,15 +116,23 @@ async def session_rows(
         )
     ).all()
     items = []
-    for session, started, ended in rows:
+    for session, started, ended, purpose in rows:
         main = ended or started
         events = []
         if started is not None:
             events.append(
-                report_item(started, planned_duration_seconds=session.planned_duration_seconds)
+                report_item(
+                    started,
+                    planned_duration_seconds=session.planned_duration_seconds,
+                    purpose=purpose,
+                )
             )
         if ended is not None:
-            events.append(report_item(ended, duration_seconds=session.output_duration_seconds))
+            events.append(
+                report_item(
+                    ended, duration_seconds=session.output_duration_seconds, purpose=purpose
+                )
+            )
         items.append(
             (
                 (session.end_sort_at or session.start_sort_at, "h", session.session_id),
@@ -131,6 +140,7 @@ async def session_rows(
                     id=f"h:{session.session_id}",
                     kind="session",
                     source=session.source,
+                    purpose=purpose,
                     result=session.outcome or "started",
                     reason=session.reason,
                     occurred_at=main.occurred_at,
@@ -217,6 +227,7 @@ async def command_rows(
                 id=f"c:{command.request_id}",
                 kind=f"remote_{command.kind}",
                 source="remote",
+                purpose=view.purpose,
                 result=view.status,
                 reason=view.reason,
                 occurred_at=command.confirmed_at,

@@ -1,7 +1,7 @@
 """Persisted state, immutable configuration and reports for the single binding."""
 
 from datetime import datetime
-from typing import ClassVar
+from typing import ClassVar, Literal
 
 from sqlalchemy import (
     BigInteger,
@@ -10,6 +10,7 @@ from sqlalchemy import (
     Column,
     DateTime,
     Index,
+    String,
     UniqueConstraint,
     text,
 )
@@ -17,6 +18,8 @@ from sqlalchemy.dialects.postgresql import JSONB
 from sqlmodel import Field
 
 from app.domain.models import SCHEMA, Gate, UUIDTimestampModel
+
+WateringPurpose = Literal["free", "plant"]
 
 
 def timestamp(*, optional: bool = True):
@@ -118,6 +121,10 @@ class CommandRecord(UUIDTimestampModel, table=True):
     __tablename__ = "migarden_command"
     __table_args__ = (
         CheckConstraint("kind IN ('start', 'stop')", name="kind"),
+        CheckConstraint(
+            "purpose IS NULL OR (kind = 'start' AND purpose IN ('free', 'plant'))",
+            name="start_purpose",
+        ),
         Index("ix_migarden_command_kind_confirmed", "kind", "confirmed_at", "request_id"),
         Index(
             "ix_migarden_command_inflight",
@@ -139,6 +146,7 @@ class CommandRecord(UUIDTimestampModel, table=True):
     confirmed_at: datetime = timestamp(optional=False)
     expires_at: datetime | None = timestamp()
     duration_seconds: int | None = None
+    purpose: WateringPurpose | None = Field(default=None, sa_type=String(5))
     config_ref: str | None = Field(default=None, foreign_key=f"{SCHEMA}.migarden_config.config_ref")
     boot_id: str = Field(max_length=128)
     control_epoch: int = Field(sa_type=BigInteger)

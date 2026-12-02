@@ -1,6 +1,6 @@
 import { ApiError } from '@/api'
 import { gardenServerNow, OUTPUT_FRESH_MS } from './liveReading'
-import type { Command, GardenState, HistoryItem, Source, Schedule } from './api'
+import type { Command, GardenState, HistoryItem, Source, Schedule, WateringPurpose } from './api'
 
 export function intervalLabel(minutes: number) {
   if (minutes % 1440 === 0) return `${minutes / 1440} ngày`
@@ -20,6 +20,10 @@ export const sources: Record<Source, string> = {
   schedule: 'Theo lịch', remote: 'Từ web', local_button: 'Tại nút',
 }
 export const manualOutputLabel = 'Bật đầu ra · Tự do'
+export const wateringPurposeLabels = {
+  free: 'Tưới tự do',
+  plant: 'Tưới cây',
+} satisfies Record<WateringPurpose, string>
 export const isManualSource = (source: Source | null) => source === 'remote' || source === 'local_button'
 
 const tz = 'Asia/Ho_Chi_Minh'
@@ -90,6 +94,7 @@ const reasonLabels: Record<string, string> = {
   preview_missing: 'Bản xem trước không còn hiệu lực. Hãy xem trước lại.',
   preview_expired: 'Bản xem trước đã hết hạn. Hãy xem trước lại.',
   preview_context_changed: 'Controller hoặc cấu hình đã thay đổi. Hãy xem trước lại.',
+  preview_purpose_mismatch: 'Mục đích không khớp với bản xem trước. Hãy kiểm tra yêu cầu.',
   duration_exceeds_applied_limit: 'Thời lượng vượt giới hạn mỗi lượt đã áp dụng.',
   migarden_invalid_payload: 'Kiểm tra ngày giờ, thời lượng và giới hạn rồi thử lại.',
   canceled_by_stop: 'Lệnh Dừng đã hủy yêu cầu chưa được cấp quyền.',
@@ -142,7 +147,7 @@ export function reconcileRecent(items: HistoryItem[], current: (Command | null)[
   return items.map(item => {
     if (item.kind !== 'remote_start' && item.kind !== 'remote_stop') return item
     const command = current.find(value => value?.request_id === item.request_id)
-    return command ? { ...item, result: command.status, reason: command.reason } : item
+    return command ? { ...item, result: command.status, reason: command.reason, purpose: command.purpose ?? item.purpose } : item
   })
 }
 export function historyLabel(item: HistoryItem): string {
@@ -157,9 +162,11 @@ export function historyLabel(item: HistoryItem): string {
 }
 
 export function activityLabel(item: HistoryItem): string {
-  if (item.kind === 'remote_start') return 'Yêu cầu bật đầu ra'
-  if (isManualSource(item.source) && ['session', 'session_started', 'session_ended'].includes(item.kind)) {
-    return manualOutputLabel
+  if (item.kind === 'remote_start') return item.purpose
+    ? 'Yêu cầu · ' + wateringPurposeLabels[item.purpose] : 'Yêu cầu bật đầu ra'
+  if (['session', 'session_started', 'session_ended'].includes(item.kind)) {
+    if (item.purpose === 'plant') return wateringPurposeLabels.plant
+    if (isManualSource(item.source)) return manualOutputLabel
   }
   return item.kind === 'session' ? 'Lượt đầu ra' : historyLabel(item)
 }

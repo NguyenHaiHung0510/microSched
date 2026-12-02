@@ -6,18 +6,24 @@ Human: session microSched. Mutations gửi JSON, `X-MiGarden-CSRF: 1`, Origin đ
 
 | API | Input | Response |
 |---|---|---|
-| GET state | — | `zone_id, binding_ref, server_time, connection, last_seen_at, snapshot, snapshot_received_at, config, start_block_reason, stop_available, start_request, stop_request, next_schedule, health` |
+| GET state | — | `zone_id, binding_ref, server_time, connection, last_seen_at, snapshot, snapshot_received_at, active_session_purpose, config, start_block_reason, stop_available, start_request, stop_request, next_schedule, health` |
 | GET config | — | `desired, desired_saved_at, applied, applied_confirmed_at, application_status, reason` |
 | PUT config | `{expected_config_ref, policy, schedule}` | Cùng model GET config; 409 nếu CAS sai, 422 nếu nội dung sai. Các key policy/schedule y hệt wire |
 | GET config/versions | Bộ lọc ngày, limit/cursor | Danh sách các bản đã lưu theo ref và trạng thái áp dụng |
 | GET config/versions/{config_ref} | Ref bất biến | Bundle, thay đổi lịch so với bản trước và bằng chứng Controller |
 | GET health | Bộ lọc ngày, limit/cursor | `{items, next_cursor, boots, coverage, time_basis}` với coverage `partial`, theo giờ server nhận |
-| POST start/preview | `{duration_seconds}` | `{preview_id, expires_at, context: {zone_id, binding_ref, config_ref, boot_id, control_epoch}, duration_seconds}` |
-| POST start/confirm | `{preview_id}` | `{request_id, kind, status, reason, confirmed_at, expires_at, duration_seconds, config_ref}`. Lặp lại cùng preview đã confirm đọc kết quả cùng ID |
+| POST start/preview | `{duration_seconds, purpose?}` | `{preview_id, expires_at, context: {zone_id, binding_ref, config_ref, boot_id, control_epoch}, duration_seconds, purpose}` |
+| POST start/confirm | `{preview_id, expected_purpose?}` | `{request_id, kind, status, reason, confirmed_at, expires_at, duration_seconds, config_ref, purpose}`. Lặp lại cùng preview đã confirm đọc kết quả cùng ID và mục đích |
 | POST stop | `{}` | Cùng response request; ghi yêu cầu, không trả giả rằng đã dừng |
-| GET history | `limit` 1–50, cursor, from_day/to_day, source, result (tùy chọn) | `{items, next_cursor, coverage}`; mỗi item giữ event/received time, source, ref, result, duration đã báo nếu có |
+| GET history | `limit` 1–50, cursor, from_day/to_day, source, result (tùy chọn) | `{items, next_cursor, coverage}`. Mỗi item giữ event/received time, source, purpose, ref, result và duration đã báo nếu có |
 | GET history (N02) | `view=sessions`, cùng tham số lọc/phân trang và `category` (`all`, `watering` hoặc `configuration`) | `{items, next_cursor, coverage, totals}`; một dòng mỗi phiên có báo cáo bền, thêm các thao tác riêng kể cả Dừng khi đã tắt. Mỗi dòng có `started_at`, `ended_at` và `evidence` từ bản ghi liên quan. View mặc định trả event. Timeline có mục đổi/tạm dừng/tiếp tục lịch và báo cáo áp dụng nếu có bằng chứng, tách khỏi phiên tưới. |
-| GET daily | `days` là 7 hoặc 30 | `{days: [{day, schedule_seconds, remote_seconds, local_button_seconds, coverage}], forecast}` |
+| GET daily | `days` là 7 hoặc 30 | `{days: [{day, schedule_seconds, remote_seconds, local_button_seconds, plant_seconds, coverage}], forecast}` |
+
+Web mặc định **Tưới tự do** (`free`), có thể chọn **Tưới cây** (`plant`). API giữ `null` nếu client cũ bỏ qua mục đích. Bản xem trước giữ mục đích cùng thời lượng và bối cảnh. `expected_purpose` chỉ kiểm tra giá trị đã lưu, kể cả khi gửi lại sau mất phản hồi. Giá trị khác trả 409 `preview_purpose_mismatch`. START lưu mục đích từ bản xem trước. STOP luôn có `purpose: null`.
+
+Phiên từ web lấy mục đích qua báo cáo phiên khớp START đã cấp quyền, cùng request, boot và bản cấu hình. Phiên theo lịch được tính **Tưới cây** khi báo cáo phiên khớp bản cấu hình bất biến có lịch bật. Lượt từ nút và lượt web cũ thiếu mục đích giữ `null`. **Bật đầu ra · Tự do** là nhãn tóm tắt cho lượt tay chưa có mục đích. Chi tiết hiển thị **Chưa ghi nhận**.
+
+Dữ liệu theo ngày giữ ba tổng theo nguồn. `plant_seconds` là phần thời gian đã báo thuộc **Tưới cây**, chia qua nửa đêm cùng quy tắc với tổng đầu ra. Trường này là `null` khi chưa có thời lượng Tưới cây đã ghi nhận trong ngày. Chạy migration `0024` trước khi bật app mới. Schema mở rộng chấp nhận app cũ. Khi quay về app cũ, giữ cột để giữ các mục đích đã ghi.
 
 `connection`: `unconfigured | waiting | fresh | stale`. `application_status`: `not_saved | pending | applied | rejected`. `snapshot` là projection wire, có thể null. Stale không làm mới bởi event cũ. `next_schedule`/`forecast`: `{status, config_ref, next_at, day, duration_seconds, day_total_seconds}`; forecast của bản **đã áp dụng**, không phải cam kết Controller sẽ thực thi. Wire v1 không có watermark xác nhận đầy đủ một ngày; ngày không có duration định vị được giữ unknown, có tổng đã báo thì partial.
 

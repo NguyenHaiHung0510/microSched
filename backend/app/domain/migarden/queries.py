@@ -10,8 +10,10 @@ from pydantic import Field, TypeAdapter, ValidationError
 from sqlalchemy import Select, and_, case, or_, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
+from app.domain.migarden.attribution import reported_session_purpose
 from app.domain.migarden.commands import (
     STOP_PENDING,
+    UNCERTAIN,
     WAITING,
     CommandView,
     command_view,
@@ -25,6 +27,7 @@ from app.domain.migarden.models import (
     ConfigRecord,
     ReportRecord,
     SessionRecord,
+    WateringPurpose,
     ZoneState,
 )
 from app.domain.migarden.schedule import ONE_DAY, Forecast, day_start, forecast, local_day
@@ -51,6 +54,7 @@ class StateView(WireModel):
     connection: Connection
     last_seen_at: datetime | None = None
     snapshot: Snapshot | None = None
+    active_session_purpose: WateringPurpose | None = None
     snapshot_received_at: datetime | None = None
     config: ConfigView
     start_block_reason: str | None
@@ -66,6 +70,25 @@ async def state(db: AsyncSession, zone: ZoneState | None, now: datetime) -> Stat
     reason = await start_block_reason(db, zone, now)
     last_start = await latest(db, "start") if zone else None
     last_stop = await latest(db, "stop") if zone else None
+    snapshot = Snapshot.model_validate(zone.snapshot) if zone and zone.snapshot else None
+    active = snapshot.active_session if snapshot else None
+    active_purpose = None
+    # Match the granted START to the authenticated active snapshot, never just
+    # the latest request's purpose. Unidentified execution stays unattributed.
+    if (
+        zone
+        and not zone.unidentified_execution
+        and active
+        and active.trigger_source == "remote"
+        and last_start
+        and last_start.status in UNCERTAIN
+        and last_start.grant_id
+        and last_start.request_id == active.request_id
+        and last_start.boot_id == zone.boot_id
+        and last_start.config_ref == active.config_ref
+        and last_start.duration_seconds == active.duration_seconds
+    ):
+        active_purpose = last_start.purpose
     connection: Connection = "unconfigured"
     if zone is not None and zone.device_id is not None:
         if zone.snapshot_received_at is None:
@@ -78,7 +101,8 @@ async def state(db: AsyncSession, zone: ZoneState | None, now: datetime) -> Stat
         server_time=now,
         connection=connection,
         last_seen_at=zone.last_seen_at if zone else None,
-        snapshot=Snapshot.model_validate(zone.snapshot) if zone and zone.snapshot else None,
+        snapshot=snapshot,
+        active_session_purpose=active_purpose,
         snapshot_received_at=zone.snapshot_received_at if zone else None,
         config=config,
         start_block_reason=reason,
@@ -100,6 +124,7 @@ class DailyPoint(WireModel):
     schedule_seconds: int | None = None
     remote_seconds: int | None = None
     local_button_seconds: int | None = None
+    plant_seconds: int | None = None
     coverage: Literal["unknown", "partial"] = "unknown"
 
 
@@ -140,7 +165,7 @@ async def daily(db: AsyncSession, days: int, now: datetime) -> DailyView:
     oldest = today - timedelta(days=days - 1)
     records = (
         await db.execute(
-            select(SessionRecord, ReportRecord)
+            select(SessionRecord, ReportRecord, reported_session_purpose(ReportRecord))
             .join(ReportRecord, ReportRecord.event_id == SessionRecord.ended_event_id)
             .where(
                 SessionRecord.outcome.in_(("completed", "stopped", "fault")),
@@ -153,7 +178,7 @@ async def daily(db: AsyncSession, days: int, now: datetime) -> DailyView:
         )
     ).all()
     buckets: dict[date, dict[str, int]] = {oldest + timedelta(days=i): {} for i in range(days)}
-    for session, report in records:
+    for session, report, purpose in records:
         if report.body["time_quality"] == "unknown" or session.ended_at > now:
             continue
         # Bound projection work even for a fault report claiming an extreme output
@@ -170,6 +195,8 @@ async def daily(db: AsyncSession, days: int, now: datetime) -> DailyView:
             if day in buckets:
                 bucket = buckets[day]
                 bucket[session.source] = bucket.get(session.source, 0) + seconds
+                if purpose == "plant":
+                    bucket["plant"] = bucket.get("plant", 0) + seconds
     zone = await read_zone(db)
     config = await read_config(db, zone, now)
     return DailyView(
@@ -179,6 +206,7 @@ async def daily(db: AsyncSession, days: int, now: datetime) -> DailyView:
                 schedule_seconds=source.get("schedule"),
                 remote_seconds=source.get("remote"),
                 local_button_seconds=source.get("local_button"),
+                plant_seconds=source.get("plant"),
                 coverage="partial" if source else "unknown",
             )
             for day, source in buckets.items()
@@ -192,6 +220,7 @@ class HistoryItem(WireModel):
     id: str
     kind: str
     source: Source | None
+    purpose: WateringPurpose | None = None
     result: str | None
     reason: str | None = None
     occurred_at: datetime | None
@@ -340,6 +369,7 @@ async def history(db: AsyncSession, criteria: HistoryFilter, now: datetime) -> H
                         id=f"c:{row.request_id}",
                         kind=f"remote_{row.kind}",
                         source="remote",
+                        purpose=view.purpose,
                         result=view.status,
                         reason=view.reason,
                         occurred_at=row.confirmed_at,
@@ -410,7 +440,7 @@ async def history(db: AsyncSession, criteria: HistoryFilter, now: datetime) -> H
             continue
         by_time = SessionRecord.start_sort_at if start else SessionRecord.end_sort_at
         event_id = SessionRecord.started_event_id if start else SessionRecord.ended_event_id
-        query = select(SessionRecord, ReportRecord).join(
+        query = select(SessionRecord, ReportRecord, reported_session_purpose(ReportRecord)).join(
             ReportRecord, ReportRecord.event_id == event_id
         )
         if criteria.source:
@@ -431,7 +461,7 @@ async def history(db: AsyncSession, criteria: HistoryFilter, now: datetime) -> H
                 )
             )
         ).all()
-        for session, report in pairs:
+        for session, report, purpose in pairs:
             at = session.start_sort_at if start else session.end_sort_at
             merged.append(
                 (
@@ -440,6 +470,7 @@ async def history(db: AsyncSession, criteria: HistoryFilter, now: datetime) -> H
                         id=f"{group}:{session.session_id}",
                         kind="session_started" if start else "session_ended",
                         source=session.source,
+                        purpose=purpose,
                         result="started" if start else session.outcome,
                         reason=None if start else session.reason,
                         occurred_at=report.occurred_at,

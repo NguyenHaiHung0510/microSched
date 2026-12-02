@@ -175,7 +175,7 @@ export function Configuration({ config, connected, onSaved }: {
           {value.kind === 'interval' && <>
             <DateField id="garden-anchor" label="Mốc đầu chu kỳ" value={value.anchor} change={v => edit('anchor', v)} disabled={pending} />
             <TimeField id="garden-interval" label="Lặp mỗi" interval value={value.interval} onChange={v => edit('interval', v)} disabled={pending} />
-            <p className="text-sm text-muted-foreground">Chu kỳ quy đổi về số phút nguyên. Chọn Phút để nhập các chu kỳ như 90 phút.</p>
+            <p className="text-sm text-muted-foreground">Chu kỳ phải quy ra phút nguyên.</p>
           </>}
           {(value.kind === 'daily' || value.kind === 'weekly') && <label htmlFor="garden-time" className="grid min-w-0 gap-1">
             Giờ tưới<Input id="garden-time" className="min-h-11 w-full text-base" type="time" required

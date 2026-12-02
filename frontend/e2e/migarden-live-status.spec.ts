@@ -43,7 +43,8 @@ async function fixture(page: Page) {
     }
     if (path === '/api/migarden/start/preview') {
       const now = await currentTime()
-      return route.fulfill({ json: { preview_id: 'synthetic-preview', duration_seconds: 900, expires_at: new Date(now + 45_000).toISOString(), context: { zone_id: config.zone_id, binding_ref: config.binding_ref, config_ref: config.config_ref, boot_id: 'synthetic-boot', control_epoch: 0 } } })
+      const { duration_seconds, purpose } = request.postDataJSON()
+      return route.fulfill({ json: { preview_id: 'synthetic-preview', duration_seconds, purpose, expires_at: new Date(now + 45_000).toISOString(), context: { zone_id: config.zone_id, binding_ref: config.binding_ref, config_ref: config.config_ref, boot_id: 'synthetic-boot', control_epoch: 0 } } })
     }
     if (path === '/api/migarden/start/confirm' || path === '/api/migarden/stop') {
       const stop = path.endsWith('/stop')
@@ -183,7 +184,7 @@ test('A228 exactly 15s expires locally once without a network wake; START/Previe
   expect(cell.calls.length).toBe(calls)
   await page.clock.runFor(1)
   expect(cell.calls.length).toBe(calls)
-  await page.getByRole('button', { name: 'Đổi thời lượng', exact: true }).click()
+  await page.getByRole('button', { name: 'Sửa yêu cầu', exact: true }).click()
   await expect(page.getByRole('button', { name: 'Xem trước', exact: true })).toBeDisabled()
   await page.getByRole('button', { name: 'Hủy', exact: true }).click()
   await expect(start(page)).toBeDisabled()
@@ -321,9 +322,9 @@ test('D190 distinguishes pending clicks, HTTP acceptance and the last authentica
   let confirmRoute: Route | undefined
   let stopRoute: Route | undefined
   await page.route('**/api/migarden/start/preview', route => {
-    expect(route.request().postDataJSON()).toEqual({ duration_seconds: 15 })
+    expect(route.request().postDataJSON()).toEqual({ duration_seconds: 15, purpose: 'free' })
     return route.fulfill({ json: {
-      preview_id: 'synthetic-15-seconds', duration_seconds: 15, expires_at: at(45_000), context: {
+      preview_id: 'synthetic-15-seconds', duration_seconds: 15, purpose: 'free', expires_at: at(45_000), context: {
         zone_id: cell.state.zone_id, binding_ref: cell.state.binding_ref, config_ref: cell.state.config.applied!.config_ref,
         boot_id: 'synthetic-boot', control_epoch: 0,
       },
@@ -345,6 +346,7 @@ test('D190 distinguishes pending clicks, HTTP acceptance and the last authentica
   const dialog = page.getByRole('dialog')
   const amount = dialog.getByLabel('Thời lượng tưới', { exact: true })
   const unit = dialog.getByRole('combobox', { name: 'Đơn vị thời lượng tưới', exact: true })
+  await expect(dialog.getByRole('button', { name: 'Tưới tự do', exact: true })).toHaveAttribute('aria-pressed', 'true')
   await expect(unit).toHaveText('Phút')
   await amount.fill('0.25')
   await unit.click()
@@ -353,12 +355,13 @@ test('D190 distinguishes pending clicks, HTTP acceptance and the last authentica
   await dialog.getByRole('button', { name: 'Xem trước', exact: true }).click()
   await tick(page, 0)
   await expect(dialog).toContainText('15 giây')
+  await expect(dialog).toContainText('Tưới tự do')
   await dialog.getByRole('button', { name: 'Xác nhận tưới', exact: true }).click()
   await tick(page, 0)
   await expect(dialog.getByRole('status')).toHaveText('Đang gửi yêu cầu…')
   await expect(dialog.getByRole('button', { name: 'Dừng tưới', exact: true })).toBeEnabled()
   await expect.poll(() => confirmRoute !== undefined).toBe(true)
-  expect(confirmRoute!.request().postDataJSON()).toEqual({ preview_id: 'synthetic-15-seconds' })
+  expect(confirmRoute!.request().postDataJSON()).toEqual({ preview_id: 'synthetic-15-seconds', expected_purpose: 'free' })
   const command = { request_id: 'synthetic-15-seconds', kind: 'start' as const, status: 'pending',
     confirmed_at: at(1), expires_at: at(45_001), reason: null, duration_seconds: 15, config_ref: cell.state.config.applied!.config_ref }
   cell.state = { ...cell.state, start_request: command, start_block_reason: 'start_pending' }
@@ -464,6 +467,44 @@ test('A228 history keeps matching accepted rows through a slow/error poll and cl
   await expect(history).not.toContainText('Hoàn tất')
   await expect(history).toContainText('Chưa nhận được sự kiện phù hợp')
   expect(cell.calls.some(call => call.includes('from_day=2026-11-01'))).toBe(true)
+})
+
+test('A08 plant purpose survives an ambiguous confirm and retry', async ({ page }, info) => {
+  await fixture(page)
+  const attempts: unknown[] = []
+  await page.route('**/api/migarden/start/confirm', async route => {
+    attempts.push(route.request().postDataJSON())
+    if (attempts.length === 1) return route.abort('failed')
+    return route.fulfill({ json: {
+      request_id: 'synthetic-preview', kind: 'start', status: 'pending', reason: null,
+      confirmed_at: at(), expires_at: at(45_000), duration_seconds: 30, config_ref: 'synthetic-config',
+      purpose: 'plant',
+    } })
+  })
+  await open(page)
+  await start(page).click()
+  const dialog = page.getByRole('dialog')
+  await dialog.getByRole('button', { name: 'Tưới cây', exact: true }).click()
+  await expect(dialog.getByRole('button', { name: 'Tưới cây', exact: true })).toHaveAttribute('aria-pressed', 'true')
+  await dialog.getByLabel('Thời lượng tưới', { exact: true }).fill('0.5')
+  await dialog.getByRole('button', { name: 'Xem trước', exact: true }).click()
+  await tick(page, 0)
+  await expect(dialog.getByRole('definition').filter({ hasText: 'Tưới cây' })).toBeVisible()
+  await expect(dialog).toContainText('30 giây')
+  await expect(dialog.getByRole('button', { name: 'Tưới tự do', exact: true })).toHaveCount(0)
+  const width = await page.evaluate(() => ({ viewport: innerWidth, document: document.documentElement.scrollWidth }))
+  expect(width.document).toBeLessThanOrEqual(width.viewport)
+  expect(width.viewport).toBe(info.project.name === 'mobile' ? 390 : 1280)
+  await page.screenshot({ path: info.outputPath('purpose-confirm.png') })
+  const confirm = dialog.getByRole('button', { name: 'Xác nhận tưới', exact: true })
+  await confirm.click()
+  await tick(page, 0)
+  await expect(dialog.getByRole('alert')).toContainText('Chưa xác nhận kết quả gửi')
+  await expect(dialog.getByRole('button', { name: 'Dừng tưới', exact: true })).toBeEnabled()
+  await confirm.click()
+  await tick(page, 0)
+  await expect(dialog).toHaveCount(0)
+  expect(attempts).toEqual(Array(2).fill({ preview_id: 'synthetic-preview', expected_purpose: 'plant' }))
 })
 
 test('A228 Preview retains its actual 45s expiry after fresh reports renew only output age', async ({ page }) => {
