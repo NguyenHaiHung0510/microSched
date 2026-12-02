@@ -80,7 +80,8 @@ async function openConfiguration(page: Page, pattern: Pattern = 'daily', enabled
 }
 
 async function clickByPointer(page: Page, target: Locator, mobile: boolean) {
-  await target.scrollIntoViewIfNeeded()
+  // Keep raw pointer coordinates clear of the sticky navigation bars.
+  await target.evaluate(node => node.scrollIntoView({ block: 'center', inline: 'nearest', behavior: 'instant' }))
   const box = await target.boundingBox()
   expect(box).not.toBeNull()
   const x = box!.x + box!.width / 2

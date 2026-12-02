@@ -83,7 +83,8 @@ async def state(
     db: AsyncSession, zone: ZoneState | None, now: datetime, rollout: ScheduleRollout
 ) -> StateView:
     config = await read_config(db, zone, now)
-    reason = await start_block_reason(db, zone, now)
+    active_block = await confirmed_block(db, zone, now, applied=config.applied)
+    reason = await start_block_reason(db, zone, now, window=active_block)
     last_start = await latest(db, "start") if zone else None
     last_stop = await latest(db, "stop") if zone else None
     snapshot = Snapshot.model_validate(zone.snapshot) if zone and zone.snapshot else None
@@ -150,7 +151,7 @@ async def state(
         next_schedule=forecast(config.applied, now),
         health=await latest_health(db),
         schedule_authoring=rollout.authoring(zone, now),
-        active_block=await confirmed_block(db, zone, now) if connection == "fresh" else None,
+        active_block=active_block if connection == "fresh" else None,
     )
 
 

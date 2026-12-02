@@ -53,6 +53,8 @@ async def hint_idle(
         or not packet.snapshot.ready
     ):
         return result
-    if await start_block_reason(db, zone, result.server_time) is None:
+    # A polling hint carries no permission to start. The ordinary command path
+    # still evaluates the saved window and the Controller has final admission.
+    if await start_block_reason(db, zone, result.server_time, window=None) is None:
         return result.model_copy(update={"retry_after_seconds": 2})
     return result

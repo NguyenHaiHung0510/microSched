@@ -2,6 +2,7 @@
 
 from collections.abc import Callable
 from datetime import datetime
+from types import EllipsisType
 from uuid import uuid4
 
 from pydantic import Field
@@ -144,7 +145,12 @@ def context_matches(row: CommandRecord, zone: ZoneState) -> bool:
 
 
 async def start_block_reason(
-    db: AsyncSession, zone: ZoneState | None, now: datetime, *, ignore_waiting: bool = False
+    db: AsyncSession,
+    zone: ZoneState | None,
+    now: datetime,
+    *,
+    ignore_waiting: bool = False,
+    window: BlockLabel | None | EllipsisType = ...,
 ) -> str | None:
     if zone is None or zone.device_id is None:
         return "controller_not_provisioned"
@@ -190,7 +196,9 @@ async def start_block_reason(
         return BLOCK_WINDOW_ACTIVE
     if not snapshot.ready:
         return "controller_not_ready"
-    if await confirmed_block(db, zone, now):
+    if window is ...:
+        window = await confirmed_block(db, zone, now)
+    if window is not None:
         return BLOCK_WINDOW_ACTIVE
     if not ignore_waiting:
         pending = await waiting_start(db)

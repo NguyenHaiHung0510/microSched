@@ -215,7 +215,7 @@ def block_at(bundle: StoredConfig, at: datetime) -> BlockLabel | None:
 
 
 async def confirmed_block(
-    db: AsyncSession, zone: ZoneState | None, now: datetime
+    db: AsyncSession, zone: ZoneState | None, now: datetime, *, applied: StoredConfig | None = None
 ) -> BlockLabel | None:
     if zone is None or zone.snapshot is None or zone.applied_ref is None:
         return None
@@ -227,7 +227,7 @@ async def confirmed_block(
         or not now - HOLDOFF <= snapshot.observed_at <= now + CLOCK_LEAD
     ):
         return None
-    bundle = await get_config(db, zone.applied_ref)
+    bundle = applied if applied is not None else await get_config(db, zone.applied_ref)
     if bundle is None or bundle.schedule_controls is None:
         return None
     # A Controller block report refers to the exact observed instant. A newer
