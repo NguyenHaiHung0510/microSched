@@ -375,7 +375,7 @@ export function MiGardenScreen({ location, leave, configVersion }: {
     {!history && !data && <p>Chưa có xác nhận đầu ra</p>}
     {data && <div hidden={!configuration}>
       {configuration && data.config.desired && <div className="mb-3 space-y-2"><ScheduleTrace config={data.config} /><Button variant="outline" onClick={() => openVersion(data.config.desired!.config_ref)}>Xem bản đã lưu</Button>{data.config.applied && <Button variant="ghost" onClick={() => openVersion(data.config.applied!.config_ref)}>Xem bản ESP xác nhận gần nhất</Button>}</div>}
-      <div className={extended ? 'grid min-w-0 items-start gap-4 lg:grid-cols-2' : undefined}>
+      <div className={extended ? 'grid min-w-0 items-start gap-4 lg:grid-cols-2' : 'contents'}>
         <Configuration key={configVersion} config={data.config} connected={connected} compact={extended} onSaved={config => patchGardenState(cache, stateKey, { config })} />
         {extended && configuration && <ScheduleControlsPanel config={data.config} authoring={authoring}
           available={canAuthorSchedule(authoring, planNow, active && connected)} now={planNow} serverNow={serverNow}
