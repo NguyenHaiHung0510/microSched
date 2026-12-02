@@ -7,7 +7,7 @@ from uuid import uuid4
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
-from app.domain.migarden.models import CommandRecord, SessionRecord, ZoneState
+from app.domain.migarden.models import CommandRecord, SessionRecord, WateringPurpose, ZoneState
 from app.domain.migarden.recovery import settlement_exists
 from app.domain.migarden.storage import Rejected, get_config, lock_zone
 from app.domain.migarden.wire import (
@@ -31,17 +31,18 @@ STOP_TERMINAL = ("stop_confirmed", "stop_stale")
 
 class PreviewInput(WireModel):
     duration_seconds: Seconds
+    purpose: WateringPurpose | None = None
 
 
 class ConfirmInput(WireModel):
     preview_id: Identity
+    expected_purpose: WateringPurpose | None = None
 
 
-class Preview(WireModel):
+class Preview(PreviewInput):
     preview_id: Identity
     expires_at: datetime
     context: StartContext
-    duration_seconds: Seconds
 
 
 class CommandView(WireModel):
@@ -53,6 +54,7 @@ class CommandView(WireModel):
     expires_at: datetime | None
     duration_seconds: int | None
     config_ref: str | None
+    purpose: WateringPurpose | None = None
 
 
 def command_view(row: CommandRecord, now: datetime) -> CommandView:
@@ -73,6 +75,7 @@ def command_view(row: CommandRecord, now: datetime) -> CommandView:
         expires_at=row.expires_at,
         duration_seconds=row.duration_seconds,
         config_ref=row.config_ref,
+        purpose=row.purpose,
     )
 
 
@@ -200,8 +203,16 @@ async def prepare(
         expires_at=now + HOLDOFF,
         context=context,
         duration_seconds=form.duration_seconds,
+        purpose=form.purpose,
     )
-    zone.preview = {"session_owner_id": owner, "value": preview.model_dump(mode="json")}
+    # Keep the inner value readable by the old app's strict preview schema.
+    stored = {
+        "session_owner_id": owner,
+        "value": preview.model_dump(mode="json", exclude={"purpose"}),
+    }
+    if preview.purpose is not None:
+        stored["purpose"] = preview.purpose
+    zone.preview = stored
     return preview
 
 
@@ -212,14 +223,20 @@ async def confirm(
     now = clock()
     prior = await command_record(db, data.preview_id)
     if prior is not None and prior.kind == "start" and prior.session_owner_id == owner:
+        if data.expected_purpose is not None and data.expected_purpose != prior.purpose:
+            raise Rejected("preview_purpose_mismatch")
         return command_view(prior, now)
     if not zone.preview or zone.preview["session_owner_id"] != owner:
         raise Rejected("preview_missing")
-    preview = Preview.model_validate(zone.preview["value"])
+    preview = Preview.model_validate(
+        {**zone.preview["value"], "purpose": zone.preview.get("purpose")}
+    )
     if preview.preview_id != data.preview_id or now >= preview.expires_at:
         raise Rejected("preview_expired")
     if preview.context != context_of(zone):
         raise Rejected("preview_context_changed")
+    if data.expected_purpose is not None and data.expected_purpose != preview.purpose:
+        raise Rejected("preview_purpose_mismatch")
     reason = await start_block_reason(db, zone, now)
     if reason:
         raise Rejected(reason)
@@ -234,6 +251,7 @@ async def confirm(
         confirmed_at=now,
         expires_at=now + HOLDOFF,
         duration_seconds=preview.duration_seconds,
+        purpose=preview.purpose,
         config_ref=preview.context.config_ref,
         boot_id=preview.context.boot_id,
         control_epoch=preview.context.control_epoch,

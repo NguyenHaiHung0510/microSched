@@ -74,6 +74,7 @@ test('D190 overview keeps the agenda, device details and 7/30-day output evidenc
       day: new Date(Date.UTC(2026, 11, index - count + 2)).toISOString().slice(0, 10),
       coverage: index % 4 === 0 ? 'unknown' : 'partial',
       schedule_seconds: index % 4 === 0 ? null : 30 * (index % 10 + 1), remote_seconds: index % 4 === 0 ? null : 30, local_button_seconds: null,
+      plant_seconds: index === 1 ? 60 : null,
     }))
     return route.fulfill({
       json: { days, forecast: { status: 'scheduled', config_ref: 'synthetic-new-off', next_at: '2026-12-02T00:40:00Z', day: '2026-12-02', duration_seconds: 30, day_total_seconds: 30 } },
@@ -100,6 +101,7 @@ test('D190 overview keeps the agenda, device details and 7/30-day output evidenc
     .toEqual(['garden-next-schedule', 'garden-recent', 'migarden-chart', 'garden-health'])
   await expect(chart.getByRole('button', { name: '7 ngày', exact: true })).toHaveAttribute('aria-pressed', 'true')
   await expect(chart.getByRole('button', { name: /Thiếu dữ liệu/ })).toHaveCount(2)
+  await expect(chart.getByRole('definition')).toHaveText(['13 phút 30 giây', '1 phút'])
   const widths = await page.evaluate(() => ({ viewport: innerWidth, document: document.documentElement.scrollWidth }))
   expect(widths.document).toBeLessThanOrEqual(widths.viewport)
   await info.attach('overview-widths', { body: JSON.stringify(widths), contentType: 'application/json' })
@@ -109,6 +111,7 @@ test('D190 overview keeps the agenda, device details and 7/30-day output evidenc
   const details = page.getByRole('dialog', { name: 'Bật đầu ra · Tự do' })
   await expect(details).toContainText('Kết quả lượt tưới')
   await expect(details).toContainText('Từ web')
+  await expect(details.getByRole('definition').filter({ hasText: 'Chưa ghi nhận' })).toBeVisible()
   await expect(details.getByRole('button', { name: 'Xem phiên bản' })).toBeVisible()
   await page.keyboard.press('Escape')
   await expect(activity).toBeFocused()
@@ -124,6 +127,8 @@ test('D190 overview keeps the agenda, device details and 7/30-day output evidenc
   await expect(table.getByRole('row')).toHaveCount(32)
   await expect(table.getByText('Thiếu dữ liệu', { exact: true })).toHaveCount(8)
   await expect(table.getByText('Dự kiến · 30 giây')).toBeVisible()
+  await expect(table.getByRole('columnheader', { name: 'Tưới cây', exact: true })).toBeVisible()
+  await expect(table.locator('td:last-child').getByText('1 phút', { exact: true })).toHaveCount(1)
   expect(await page.evaluate(() => document.documentElement.scrollWidth)).toBeLessThanOrEqual(widths.viewport)
   await next.getByRole('button', { name: 'Mở lịch' }).click()
   await expect(page.getByRole('heading', { name: 'Lịch tưới', exact: true })).toBeVisible()

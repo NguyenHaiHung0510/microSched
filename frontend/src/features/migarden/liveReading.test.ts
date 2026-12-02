@@ -29,12 +29,19 @@ describe('A228 accepted reports and control freshness', () => {
     }
   })
   it('rejects an older response and an older snapshot with a later GET server time', () => {
-    const current = acceptGardenReading(undefined, raw({ server_time: stamp(5000), snapshot_received_at: stamp(5000), snapshot: { ...raw().snapshot!, output: 'on' } }), 6000)
+    const current = acceptGardenReading(undefined, raw({
+      server_time: stamp(5000), snapshot_received_at: stamp(5000), active_session_purpose: 'plant',
+      snapshot: { ...raw().snapshot!, output: 'on', active_session: {
+        session_id: 'current', request_id: 'current-request', trigger_source: 'remote',
+        started_at: stamp(5000), duration_seconds: 45, elapsed_seconds: 0, config_ref: 'synthetic-config',
+      } },
+    }), 6000)
     expect(acceptGardenReading(current, raw(), 7000)).toBe(current)
-    const delayed = acceptGardenReading(current, raw({ server_time: stamp(6000) }), 7000)
+    const delayed = acceptGardenReading(current, raw({ server_time: stamp(6000), active_session_purpose: null }), 7000)
     expect(delayed.snapshot).toEqual(current.snapshot)
     expect(delayed.snapshot_received_at).toBe(current.snapshot_received_at)
     expect(delayed.confirmedOutput).toEqual(current.confirmedOutput)
+    expect(delayed.active_session_purpose).toBe('plant')
   })
   it('preserves newer config and commands even when an older projection has a later GET server time', () => {
     const state = raw({ config: { desired_saved_at: stamp(3000), applied_confirmed_at: stamp(2000) } as GardenState['config'], stop_request: { confirmed_at: stamp(3000), request_id: 'new' } as GardenState['stop_request'] })

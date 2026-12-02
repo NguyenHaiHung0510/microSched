@@ -10,7 +10,7 @@ import { Select, SelectContent, SelectItem, SelectTrigger, SelectValue } from '@
 import { cn } from '@/lib/utils'
 import { garden, gardenOptions, gardenKey, type Command, type HistoryItem, type TimelineItem } from './api'
 import { historyPoll, type GardenTimelineModel } from './historyQuery'
-import { activityLabel, dateLabel, duration, explainReason, historyLabel, instantLabel, isManualSource, reconcileRecent, sources, statusLabels, timeLabel } from './presentation'
+import { activityLabel, dateLabel, duration, explainReason, historyLabel, instantLabel, isManualSource, reconcileRecent, sources, statusLabels, timeLabel, wateringPurposeLabels } from './presentation'
 
 const results: Record<string, string> = {
   completed: 'Hoàn tất', stopped: 'Đã dừng', stop_processed: 'Xử lý Dừng',
@@ -76,7 +76,11 @@ function TimelineMoment({ item }: { item: TimelineItem }) {
 function TimelineDetails({ item }: { item: HistoryItem | TimelineItem }) {
   const session = 'evidence' in item && item.kind === 'session' ? item : null
   const events = session?.evidence ?? [item, ...('evidence' in item ? item.evidence : [])]
+  const showPurpose = ['session', 'session_started', 'session_ended', 'remote_start'].includes(item.kind)
   return <div className="space-y-3 text-sm">
+    {showPurpose && <dl className="grid grid-cols-2 gap-2">
+      <dt>Mục đích</dt><dd className="font-semibold">{item.purpose ? wateringPurposeLabels[item.purpose] : 'Chưa ghi nhận'}</dd>
+    </dl>}
     {session && <dl className="grid grid-cols-2 gap-2">
       <dt>Bắt đầu</dt><dd><Moment at={session.started_at} /></dd>
       <dt>Kết thúc</dt><dd><Moment at={session.ended_at} /></dd>
@@ -236,7 +240,7 @@ export function GardenHistory({ timeline, onVersion }: { timeline: GardenTimelin
                 <td className="px-3 py-2"><Moment at={item.ended_at} /></td>
               </> : <td colSpan={2} className="px-3 py-2"><span className="mr-2 font-semibold">{activityLabel(item)}</span><TimelineMoment item={item} /></td>}
               <td className="px-3 py-2">
-                {item.kind === 'session' && isManualSource(item.source) && <p className="font-semibold">{activityLabel(item)}</p>}
+                {item.kind === 'session' && (isManualSource(item.source) || item.purpose) && <p className="font-semibold">{activityLabel(item)}</p>}
                 <SourceLabel source={item.source} kind={item.kind} />
               </td>
               <td className="px-3 py-2">{item.duration_seconds === null ? '—' : duration(item.duration_seconds)}</td>
@@ -251,7 +255,7 @@ export function GardenHistory({ timeline, onVersion }: { timeline: GardenTimelin
             <span className="min-w-0 space-y-1">
               <span className="block font-bold">
                 {item.kind === 'session' ? <>
-                  {isManualSource(item.source) && <span className="block">{activityLabel(item)}</span>}
+                  {(isManualSource(item.source) || item.purpose) && <span className="block">{activityLabel(item)}</span>}
                   <Moment at={item.started_at} /> – <Moment at={item.ended_at} />
                 </> : <>{activityLabel(item)} · <TimelineMoment item={item} /></>}
               </span>
