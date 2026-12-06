@@ -534,6 +534,17 @@ def test_recurring_fanout_reclassifies_before_each_device(pg_dsn, monkeypatch, k
                     assert outcome.value == "sent"
                     batch = await db.get(TrackerReminderBatch, batch_id, populate_existing=True)
                     assert batch.attempt_count == 1 and batch.status == "sent"
+                    if kind == "mixed_batch":
+                        private_url = f"/trackers?reminders=history&batch={batch_id}"
+                    else:
+                        dispatch_id = (
+                            await db.execute(
+                                select(TrackerReminderBatchItem.dispatch_id).where(
+                                    TrackerReminderBatchItem.batch_id == batch_id
+                                )
+                            )
+                        ).scalar_one()
+                        private_url = f"/trackers?reminders=history&dispatch={dispatch_id}"
                 else:
                     timer = CronTimer(maker)
                     timer._guard_provider_attempt = guard
@@ -560,20 +571,23 @@ def test_recurring_fanout_reclassifies_before_each_device(pg_dsn, monkeypatch, k
                         )
                     )
                     assert dispatch.status == "sent" and dispatch.attempt_count == 1
+                    private_url = (
+                        f"/subscription?highlight={subscription_id}"
+                        if kind == "subscription"
+                        else f"/trackers?reminders=history&dispatch={dispatch.id}"
+                    )
                 assert len(payloads) == 2
                 assert "SENSITIVE_" in str(payloads[0])
                 assert "SENSITIVE_" not in str(payloads[1])
                 assert "enc:v1:" not in str(payloads)
                 assert 0 in guards and 1 in guards
-                if kind == "mixed_batch":
-                    assert payloads[1]["url"].startswith("/trackers?reminders=history&batch=")
-                elif kind == "batch":
-                    assert (
-                        payloads[1]["url"] == f"/trackers?reminders=history&dispatch={dispatch.id}"
-                    )
-                else:
-                    assert payloads[0]["url"] == payloads[1]["url"]
-                if kind in ("mixed_batch", "batch"):
+                public_url = (
+                    f"/subscription?highlight={subscription_id}"
+                    if kind == "subscription"
+                    else "/trackers"
+                )
+                assert [payload["url"] for payload in payloads] == [public_url, private_url]
+                if kind != "subscription":
                     assert payloads[1]["title"] == "Nhắc nhở microSched"
                     assert payloads[1]["body"] == (
                         "Có một lời nhắc bạn đã đặt. Mở microSched để xem."
@@ -1161,12 +1175,12 @@ def test_entry_mutation_commit_before_presend_controls_delivery(
                 ).scalar_one()
 
             store = TrackerStore()
-            auth = _auth()
+            unlocked_auth = _auth()
             async with session_factory() as writer_db:
                 if mutation_case == "create":
                     _created_id, created = await store.create_entry(
                         writer_db,
-                        auth,
+                        unlocked_auth,
                         EntryCreate(tracker_id=tracker_id, occurred_at=fresh_at),
                     )
                     assert created is True
@@ -1174,32 +1188,40 @@ def test_entry_mutation_commit_before_presend_controls_delivery(
                 elif mutation_case == "update_occurred_at":
                     updated = await store.update_entry(
                         writer_db,
-                        auth,
+                        unlocked_auth,
                         entry_id,
                         EntryUpdate(occurred_at=fresh_at),
                     )
                     assert updated is not None
                     await writer_db.commit()
                 elif mutation_case == "soft_delete":
-                    assert await store.soft_delete_entry(writer_db, auth, entry_id) is True
+                    assert await store.soft_delete_entry(writer_db, unlocked_auth, entry_id) is True
                     await writer_db.commit()
                 elif mutation_case == "restore":
-                    restored = await store.restore_entry(writer_db, auth, entry_id)
+                    restored = await store.restore_entry(writer_db, unlocked_auth, entry_id)
                     assert restored is not None
                     await writer_db.commit()
                 else:
-                    _entry, created = await confirm_reminder_dispatch(
+                    confirmed_entry, created = await confirm_reminder_dispatch(
                         writer_db,
                         dispatch_id,
                         uuid7(),
                         fresh_at,
-                        auth,
+                        unlocked_auth,
+                        explicit_confirmation=True,
                     )
                     assert created is True
 
             # A new session and dispatcher make the writer commit the exact
             # authority boundary before pre-send revalidation begins.
             async with session_factory() as send_db:
+                if mutation_case == "confirmation":
+                    persisted_entry = await send_db.get(Entry, confirmed_entry.id)
+                    assert persisted_entry is not None and persisted_entry.occurred_at == fresh_at
+                    assert persisted_entry.tracker_id == tracker_id
+                    persisted_dispatch = await send_db.get(ReminderDispatch, dispatch_id)
+                    assert persisted_dispatch is not None
+                    assert persisted_dispatch.confirmed_entry_id == persisted_entry.id
                 outcome = await TrackerBatchDispatcher().dispatch_batch(send_db, batch_id)
                 terminal = (
                     await send_db.execute(

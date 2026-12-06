@@ -8,9 +8,11 @@ const dispatchTarget = '/trackers?reminders=history&dispatch=opaque_dispatch'
 const batchTarget = '/trackers?reminders=history&batch=opaque_batch'
 
 function windowClient(path: string, visibilityState = 'hidden', focused = false) {
+  const url = origin + path
   return {
-    url: origin + path, visibilityState, focused,
-    focus: vi.fn().mockResolvedValue({}),
+    url, visibilityState, focused,
+    // focus() returns a fresh WindowClient with the browser's post-focus state.
+    focus: vi.fn().mockResolvedValue({ url, visibilityState: 'visible', focused: true }),
     navigate: vi.fn().mockResolvedValue({}),
     postMessage: vi.fn((_data: object, [reply]: MessagePort[]) => {
       reply.postMessage('accepted')
@@ -91,7 +93,7 @@ describe('notification click read-only route boundary', () => {
     const hidden = windowClient('/trackers')
     const visible = windowClient('/tasks', 'visible')
     const clients = { matchAll: vi.fn().mockResolvedValue([auth, hidden, visible]), openWindow: vi.fn() }
-    await openNotificationTarget(clients, batchTarget, origin)
+    expect(await openNotificationTarget(clients, batchTarget, origin)).toBe('opened')
     expect(visible.focus).toHaveBeenCalledBefore(visible.postMessage)
     expect(visible.postMessage).toHaveBeenCalledWith({
       type: notificationTargetMessage, target: batchTarget, expiresAt: expect.any(Number),
@@ -102,15 +104,54 @@ describe('notification click read-only route boundary', () => {
     expect(clients.openWindow).not.toHaveBeenCalled()
   })
 
-  it('uses an acknowledged app signal even when focus fails', async () => {
-    const visible = windowClient('/', 'visible')
-    visible.focus.mockRejectedValue(new Error('closed'))
-    const hidden = windowClient('/trackers')
-    const clients = { matchAll: vi.fn().mockResolvedValue([hidden, visible]), openWindow: vi.fn() }
-    expect(await openNotificationTarget(clients, dispatchTarget, origin)).toBe('opened')
-    expect(visible.focus).toHaveBeenCalledBefore(visible.postMessage)
-    expect(hidden.focus).not.toHaveBeenCalled()
+  it.each(['rejected', 'unfocused'] as const)('returns retry after a background handoff when focus is %s', async result => {
+    const tab = windowClient('/trackers', 'visible')
+    if (result === 'rejected') tab.focus.mockRejectedValue(new Error('focus denied'))
+    else tab.focus.mockResolvedValue({ url: tab.url, visibilityState: 'visible', focused: false })
+    const clients = { matchAll: vi.fn().mockResolvedValue([tab]), openWindow: vi.fn() }
+    expect(await openNotificationTarget(clients, dispatchTarget, origin)).toBe('retry')
+    expect(tab.focus).toHaveBeenCalledBefore(tab.postMessage)
+    expect(tab.postMessage).toHaveBeenCalledWith({
+      type: notificationTargetMessage, target: dispatchTarget, expiresAt: expect.any(Number),
+    }, [expect.any(MessagePort)])
+    expect(tab.navigate).not.toHaveBeenCalled()
     expect(clients.openWindow).not.toHaveBeenCalled()
+  })
+
+  it('reissues a generic retry after a background ACK and consumes it once the tab gains focus', async () => {
+    const tab = windowClient('/trackers')
+    tab.focus.mockRejectedValueOnce(new Error('focus denied'))
+    const clients = { matchAll: vi.fn().mockResolvedValue([tab]), openWindow: vi.fn() }
+    const original = { data: { url: batchTarget, copy: 'synthetic private copy' }, tag: 'opaque-tag', close: vi.fn() }
+    const showNotification = vi.fn().mockResolvedValue(undefined)
+    await handleNotificationClick(clients, { showNotification }, original, origin)
+    expect(showNotification).toHaveBeenCalledExactlyOnceWith(privateTrackerNotificationTitle, {
+      body: 'Chưa mở được lời nhắc. Bấm để thử lại.',
+      icon: '/microsched.svg',
+      tag: original.tag,
+      data: { url: batchTarget },
+    })
+    expect(original.close).not.toHaveBeenCalled()
+
+    const retry = { data: { url: batchTarget }, tag: original.tag, close: vi.fn() }
+    await handleNotificationClick(clients, { showNotification }, retry, origin)
+    expect(tab.postMessage.mock.calls.map(([message]) => message)).toEqual([
+      expect.objectContaining({ type: notificationTargetMessage, target: batchTarget }),
+      expect.objectContaining({ type: notificationTargetMessage, target: batchTarget }),
+    ])
+    expect(retry.close).toHaveBeenCalledOnce()
+    expect(showNotification).toHaveBeenCalledOnce()
+    expect(tab.navigate).not.toHaveBeenCalled()
+    expect(clients.openWindow).not.toHaveBeenCalled()
+  })
+
+  it('keeps a new window click retryable when the browser opens it in the background', async () => {
+    const clients = {
+      matchAll: vi.fn().mockResolvedValue([]),
+      openWindow: vi.fn().mockResolvedValue({ url: origin + batchTarget, focused: false }),
+    }
+    expect(await openNotificationTarget(clients, batchTarget, origin)).toBe('retry')
+    expect(clients.openWindow).toHaveBeenCalledWith(batchTarget)
   })
 
   it('tries the next app tab if the first one cannot receive the signal', async () => {
@@ -126,7 +167,10 @@ describe('notification click read-only route boundary', () => {
 
   it('opens a validated target when there are no app tabs and closes the clicked notification', async () => {
     const foreign = { ...windowClient('/'), url: 'https://other.example/' }
-    const clients = { matchAll: vi.fn().mockResolvedValue([foreign]), openWindow: vi.fn().mockResolvedValue({}) }
+    const clients = {
+      matchAll: vi.fn().mockResolvedValue([foreign]),
+      openWindow: vi.fn().mockResolvedValue({ url: origin + batchTarget, focused: true }),
+    }
     const notification = { data: { url: batchTarget }, tag: '', close: vi.fn() }
     const showNotification = vi.fn()
     await handleNotificationClick(clients, { showNotification }, notification, origin)

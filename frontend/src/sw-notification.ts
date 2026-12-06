@@ -89,21 +89,19 @@ export async function openNotificationTarget(
   const eligible = ownWindows.filter(({ path }) => appPaths.has(path)).map(({ client }) => client)
     .sort((a, b) => priority(b) - priority(a))
   for (const client of eligible) {
-    try {
-      // Ask for focus before messaging, navigating or waiting for a reply.
-      await client.focus()
-    } catch {
-      // A background tab can receive the message even if OS focus is refused.
-    }
+    // The returned WindowClient reports focus after the browser handles the request.
+    const focusedWindow = await client.focus().catch(() => null)
     const delivered = await sendToApp(client, target)
-    if (delivered === 'accepted') return 'opened'
+    // Prepare a background tab too, but keep the notification available for a retry.
+    if (delivered === 'accepted') return focusedWindow?.focused === true ? 'opened' : 'retry'
     if (delivered === 'deferred') return 'retry'
   }
   // Some installed browsers reuse an existing app window for openWindow.
   // Unclaimed windows can still own live drafts.
   if (ownWindows.length) return 'retry'
   try {
-    if (await clients.openWindow(target)) return 'opened'
+    const opened = await clients.openWindow(target)
+    if (opened?.focused === true) return 'opened'
   } catch {
     // Some browser modes refuse a new window or return null.
   }
@@ -146,5 +144,5 @@ export async function handleNotificationClick(
 type NotificationWindow = Pick<WindowClient, 'url' | 'focus' | 'focused' | 'visibilityState' | 'postMessage'>
 type NotificationClients = {
   matchAll(options: { type: 'window'; includeUncontrolled: boolean }): Promise<ReadonlyArray<NotificationWindow>>
-  openWindow(url: string): Promise<unknown>
+  openWindow(url: string): Promise<Pick<WindowClient, 'focused'> | null>
 }
