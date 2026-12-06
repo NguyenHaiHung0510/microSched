@@ -1,4 +1,4 @@
-import { useEffect } from 'react'
+import { useEffect, type RefObject } from 'react'
 import { useQueryClient } from '@tanstack/react-query'
 import { registerSW } from 'virtual:pwa-register'
 import { getSnapshot, subscribe } from '@/outbox/core'
@@ -8,7 +8,9 @@ import { hasUnsentSupplement } from '@/mimi-positive-supplement'
 import { hasUnsentRetainedMimiFeedback } from '@/mimi-feedback-state'
 import { safeAutomaticUpdate } from '@/pwa-update'
 
-export function PwaUpdates() {
+export function PwaUpdates({ navigationCheckRef }: {
+  navigationCheckRef?: RefObject<(() => boolean) | null>
+}) {
   const client = useQueryClient()
   useEffect(() => {
     let waiting = false, activated = false, applying = false, failed = false, stopped = false, composing = false, scheduled = false
@@ -26,7 +28,7 @@ export function PwaUpdates() {
         return hasUnsentSupplement(query.state.data as Parameters<typeof hasUnsentSupplement>[0])
       })
       return safeAutomaticUpdate({
-        dirty: hasInSessionDrafts() || hasUnsavedFormChanges() || hasMimiComposerDrafts() || feedback,
+        dirty: hasInSessionDrafts() || hasUnsavedFormChanges() || hasMimiComposerDrafts() || feedback || !!document.querySelector('[data-update-dirty="true"]'),
         composing, mutating: client.isMutating() > 0 || !!document.querySelector('[data-update-busy="true"]'),
         admitting: state.admitting, storageReady: state.revision > 0 && !state.error,
         sending: state.rows.some(row => row.state === 'sending' || row.state === 'unknown'),
@@ -77,8 +79,10 @@ export function PwaUpdates() {
     const mutations = client.getMutationCache().subscribe(schedule)
     const queries = client.getQueryCache().subscribe(schedule)
     const update = registerSW({immediate: true, onNeedRefresh: () => { waiting = true; schedule() }, onNeedReload: () => { activated = true; waiting = true; schedule() }})
+    if (navigationCheckRef) navigationCheckRef.current = safe
     schedule()
     return () => {
+      if (navigationCheckRef) navigationCheckRef.current = null
       stopped = true; dom.disconnect(); unsubscribe(); mutations(); queries()
       document.removeEventListener('focusin', beforeEdit, true)
       document.removeEventListener('beforeinput', beforeEdit, true)
@@ -92,6 +96,6 @@ export function PwaUpdates() {
       window.removeEventListener('focus', changed)
       navigator.serviceWorker?.removeEventListener('controllerchange', controlled)
     }
-  }, [client])
+  }, [client, navigationCheckRef])
   return null
 }

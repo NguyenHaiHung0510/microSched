@@ -597,6 +597,105 @@ def test_mixed_batch_private_subscription_and_after_entry_are_independent(pg_dsn
     asyncio.run(scenario())
 
 
+def test_notification_history_resolves_exact_scoped_batch_and_legacy_dispatch(pg_dsn):
+    async def scenario():
+        async with database(pg_dsn) as (db, _):
+            event_tracker = await tracker(db, private=True)
+            quantity_tracker = await tracker(db)
+            cancelled_tracker = await tracker(db, private=True)
+            event_tracker.reminder_mode = "fixed"
+            event_tracker.reminder_interval_days = 1
+            event_tracker.reminder_time = time(8)
+            event_tracker.reminder_action = "confirm_event"
+            quantity_tracker.input_mode = "quantity"
+            quantity_tracker.unit = "phút"
+            await db.flush()
+            batch = TrackerReminderBatch(occurrence_on=NOW.date(), reminder_time=time(8))
+            db.add(batch)
+            await db.flush()
+
+            async def receipt(source, *, day=NOW.date(), state="sent", member=True):
+                dispatch = ReminderDispatch(
+                    subject_type="tracker",
+                    subject_id=source.id,
+                    dispatched_on=day,
+                    status=state,
+                )
+                db.add(dispatch)
+                await db.flush()
+                if member:
+                    action = "confirm_event" if source is event_tracker else "open_tracker"
+                    db.add(
+                        TrackerReminderBatchItem(
+                            batch_id=batch.id,
+                            dispatch_id=dispatch.id,
+                            state=state,
+                            reminder_mode="fixed",
+                            reminder_interval_days=1,
+                            reminder_action=action,
+                            input_mode=source.input_mode,
+                        )
+                    )
+                return dispatch.id
+
+            event_id = await receipt(event_tracker)
+            quantity_id = await receipt(quantity_tracker)
+            cancelled_id = await receipt(cancelled_tracker, state="cancelled")
+            unrelated_id = await receipt(
+                event_tracker,
+                day=NOW.date() + timedelta(days=1),
+                member=False,
+            )
+            await db.flush()
+
+            app = FastAPI()
+            app.include_router(router, prefix="/api")
+
+            async def dependency():
+                yield db
+
+            app.dependency_overrides[get_session] = dependency
+            root = "/api/reminder-history/tracker-notification/"
+            empty = {"legacy_confirm": False, "items": []}
+            async with httpx.AsyncClient(
+                transport=httpx.ASGITransport(app=app), base_url="http://test"
+            ) as client:
+                assert (await client.get(root + f"batch/{batch.id}")).status_code == 401
+                auth = actor()
+                app.dependency_overrides[require_session] = lambda: auth
+                locked = await client.get(root + f"batch/{batch.id}")
+                assert locked.json() == empty
+                assert locked.headers["cache-control"] == "no-store"
+                assert (await client.get(root + f"dispatch/{event_id}?legacy=true")).json() == empty
+
+                auth.private_until = datetime.now(UTC) + timedelta(minutes=15)
+                opened = await client.get(root + f"batch/{batch.id}")
+                items = {row["occurrence_ref"]["id"]: row for row in opened.json()["items"]}
+                assert set(items) == {str(event_id), str(quantity_id)}
+                assert str(cancelled_id) not in opened.text and str(unrelated_id) not in opened.text
+                assert items[str(event_id)]["tracker_entry_action"] == "confirm"
+                assert items[str(quantity_id)]["tracker_entry_action"] == "enter_amount"
+                old_link = (await client.get(root + f"dispatch/{event_id}?legacy=true")).json()
+                assert not old_link["legacy_confirm"]
+                assert old_link["items"] == [items[str(event_id)]]
+                assert (await client.get(root + f"dispatch/{uuid7()}")).json() == empty
+
+            entry_count = await db.scalar(
+                text("SELECT count(*) FROM microsched.entry WHERE tracker_id IN (:event, :amount)"),
+                {"event": event_tracker.id, "amount": quantity_tracker.id},
+            )
+            handled_count = await db.scalar(
+                text(
+                    "SELECT count(*) FROM microsched.reminder_occurrence_handled "
+                    "WHERE dispatch_id IN (:event, :amount)"
+                ),
+                {"event": event_id, "amount": quantity_id},
+            )
+            assert entry_count == handled_count == 0
+
+    asyncio.run(scenario())
+
+
 def test_legacy_day_never_uses_current_clock_and_future_batch_stays_upcoming(pg_dsn):
     async def scenario():
         async with database(pg_dsn) as (db, _):

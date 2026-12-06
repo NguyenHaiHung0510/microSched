@@ -2,14 +2,16 @@
 
 import inspect
 from datetime import UTC, date, datetime, timedelta
-from uuid import UUID
+from unittest.mock import AsyncMock
+from uuid import UUID, uuid7
 
 import pytest
 from fastapi import HTTPException
 
 import app.domain.reminder as reminder_module
-from app.domain.models import AuthSession, ReminderDispatch, Subscription, Tracker
+from app.domain.models import AuthSession, Entry, ReminderDispatch, Subscription, Tracker
 from app.domain.reminder import (
+    allows_legacy_confirmation,
     build_medication_payload,
     build_subscription_expiry_payload,
     build_tracker_reminder_payload,
@@ -19,12 +21,144 @@ from app.domain.reminder import (
 DISPATCH_ID = UUID("01912345-6789-7000-8000-000000000000")
 
 
+class ConfirmationDB:
+    def __init__(self, tracker, dispatch, entry):
+        self.entities = {Tracker: tracker, ReminderDispatch: dispatch, Entry: entry}
+        self.commits = 0
+
+    async def execute(self, statement):
+        class Result:
+            def __init__(self, value):
+                self.value = value
+
+            def scalar_one_or_none(self):
+                return self.value
+
+            def scalar_one(self):
+                return self.value
+
+        return Result(self.entities[statement.column_descriptions[0]["entity"]])
+
+    async def commit(self):
+        self.commits += 1
+
+
 def test_confirmation_requires_the_verified_auth_session() -> None:
     """Confirmation must not recreate a session from a boolean unlock hint."""
     parameters = inspect.signature(confirm_reminder_dispatch).parameters
 
     assert "is_private_unlocked" not in parameters
     assert parameters["auth"].default is inspect.Parameter.empty
+
+
+@pytest.mark.anyio
+@pytest.mark.parametrize("unlocked", [False, True])
+@pytest.mark.parametrize("confirmed", [False, True])
+async def test_automatic_private_confirmation_never_writes_or_reveals_an_ack(
+    unlocked,
+    confirmed,
+    monkeypatch,
+):
+    tracker = Tracker(
+        id=UUID(int=23),
+        is_private=True,
+        input_mode="event",
+        reminder_action="confirm_event",
+    )
+    entry = Entry(id=uuid7(), tracker_id=tracker.id)
+    dispatch = ReminderDispatch(
+        id=DISPATCH_ID,
+        subject_type="tracker",
+        subject_id=tracker.id,
+        status="sent",
+        confirmed_entry_id=entry.id if confirmed else None,
+    )
+    auth = AuthSession(private_until=datetime.now(UTC) + timedelta(minutes=5) if unlocked else None)
+
+    async def forbidden_create(*args, **kwargs):
+        pytest.fail("Automatic private confirmation reached Entry creation")
+
+    monkeypatch.setattr(reminder_module.TrackerStore, "create_entry", forbidden_create)
+
+    db = ConfirmationDB(tracker, dispatch, entry)
+    with pytest.raises(HTTPException) as error:
+        await confirm_reminder_dispatch(db, dispatch.id, entry.id, datetime.now(UTC), auth)
+    assert error.value.status_code == 404
+    assert error.value.detail == "Reminder dispatch not found"
+    assert db.commits == 0
+
+
+@pytest.mark.anyio
+async def test_private_explicit_confirmation_replays_once_and_requires_a_current_gate(monkeypatch):
+    now = datetime.now(UTC)
+    tracker = Tracker(
+        id=uuid7(),
+        is_private=True,
+        input_mode="event",
+        reminder_action="confirm_event",
+    )
+    entry = Entry(id=uuid7(), tracker_id=tracker.id)
+    dispatch = ReminderDispatch(
+        id=DISPATCH_ID,
+        subject_type="tracker",
+        subject_id=tracker.id,
+        status="sent",
+    )
+    auth = AuthSession(private_until=now - timedelta(seconds=1))
+    create = AsyncMock(return_value=(entry.id, True))
+    monkeypatch.setattr(reminder_module.TrackerStore, "create_entry", create)
+    db = ConfirmationDB(tracker, dispatch, entry)
+
+    with pytest.raises(HTTPException) as error:
+        await confirm_reminder_dispatch(
+            db,
+            dispatch.id,
+            entry.id,
+            now,
+            auth,
+            explicit_confirmation=True,
+        )
+    assert error.value.status_code == 404
+    create.assert_not_awaited()
+    assert db.commits == 0
+
+    auth.private_until = now + timedelta(minutes=5)
+    assert await confirm_reminder_dispatch(
+        db,
+        dispatch.id,
+        entry.id,
+        now,
+        auth,
+        explicit_confirmation=True,
+    ) == (entry, True)
+    assert await confirm_reminder_dispatch(
+        db,
+        dispatch.id,
+        uuid7(),
+        now,
+        auth,
+        explicit_confirmation=True,
+    ) == (entry, False)
+    create.assert_awaited_once()
+    assert dispatch.confirmed_entry_id == entry.id
+    assert db.commits == 1
+
+
+def test_legacy_automatic_confirmation_requires_current_and_dispatch_time_eligibility():
+    now = datetime.now(UTC)
+    dispatch = ReminderDispatch(status="sent", created_at=now)
+    tracker = Tracker(
+        input_mode="event",
+        reminder_action="confirm_event",
+        is_private=False,
+        updated_at=now - timedelta(seconds=1),
+    )
+    assert allows_legacy_confirmation(dispatch, tracker)
+    tracker.updated_at = now + timedelta(seconds=1)
+    assert not allows_legacy_confirmation(dispatch, tracker)
+    tracker.updated_at = now
+    tracker.reminder_action = "open_tracker"
+    assert not allows_legacy_confirmation(dispatch, tracker)
 
 
 @pytest.mark.anyio
@@ -106,7 +240,7 @@ def test_medication_payload_private_tracker_without_text():
     assert payload["body"] == "Có một lời nhắc bạn đã đặt. Mở microSched để xem."
     assert "secretname" not in payload["body"]
     assert "enc:v1:" not in payload["body"]
-    assert payload["url"] == f"/reminder-confirm?dispatch={DISPATCH_ID}"
+    assert payload["url"] == f"/trackers?reminders=history&dispatch={DISPATCH_ID}"
 
 
 def test_medication_payload_private_tracker_with_text():

@@ -35,6 +35,8 @@ type Props = {
   compact?: boolean
   manageOpen?: boolean
   onManageOpenChange?: (open:boolean)=>void
+  unlockOpen?: boolean
+  onUnlockOpenChange?: (open: boolean) => void
 }
 
 function messageFor(error: unknown): {
@@ -61,12 +63,17 @@ function isSixAsciiDigits(value: string): boolean {
   return /^[0-9]{6}$/.test(value)
 }
 
-export function PrivateGate({ session, onVisibilityChange, compact=false, manageOpen, onManageOpenChange }: Props) {
+export function PrivateGate({
+  session, onVisibilityChange, compact = false, manageOpen, onManageOpenChange,
+  unlockOpen: controlledUnlockOpen, onUnlockOpenChange,
+}: Props) {
   const queryClient = useQueryClient()
   const [privateOverride, setPrivateOverride] = useState<string | null>()
   const [lockedOverride, setLockedOverride] = useState<string | null>()
   const [clock, setClock] = useState(0)
-  const [unlockOpen, setUnlockOpen] = useState(false)
+  const [localUnlockOpen, setLocalUnlockOpen] = useState(false)
+  const unlockOpen = controlledUnlockOpen ?? localUnlockOpen
+  const setUnlockOpen = onUnlockOpenChange ?? setLocalUnlockOpen
   const [localChangeOpen,setLocalChangeOpen]=useState(false)
   const changeOpen=manageOpen??localChangeOpen
   const setChangeOpen=onManageOpenChange??setLocalChangeOpen
@@ -89,7 +96,7 @@ export function PrivateGate({ session, onVisibilityChange, compact=false, manage
     }
     window.addEventListener('microsched:visibility', mask)
     return () => window.removeEventListener('microsched:visibility', mask)
-  }, [setChangeOpen])
+  }, [setChangeOpen, setUnlockOpen])
 
   const invalidateStatus = useCallback(() => {
     void queryClient.invalidateQueries({ queryKey: ['session'] })

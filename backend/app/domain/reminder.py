@@ -27,6 +27,7 @@ from app.domain.models import (
 )
 from app.domain.notification_content import PRIVATE_BODY, PRIVATE_TITLE, public_text
 from app.domain.push import ProviderWorkTracker, PushResult, send_push
+from app.domain.reading import can_see_private
 from app.domain.tracker import EntryCreate, TrackerStore
 
 logger = logging.getLogger(__name__)
@@ -97,20 +98,19 @@ def build_tracker_reminder_payload(
     ``last_entry_date`` is scheduling metadata only. It is never included for a
     private tracker and is deliberately not inferred from dispatch history.
     """
-    title = PRIVATE_TITLE
     if tracker.is_private:
-        body = PRIVATE_BODY
-    else:
-        name = _public_name(tracker.name)
-        title = f"Nhắc: {name}" if name else PRIVATE_TITLE
-        details = []
-        custom = public_text(tracker.reminder_text)
-        if custom:
-            details.append(custom)
-        if reminder_mode == "after_entry" and last_entry_date is not None and name:
-            days_overdue = max(reminder_interval_days, (today_vn - last_entry_date).days)
-            details.append(f"Đã {days_overdue} ngày chưa ghi nhận: {name}")
-        body = "\n".join(details) or (f"Đã tới hạn: {name}" if name else "Đã tới hạn ghi nhận.")
+        return _private_tracker_notification("dispatch", dispatch_id)
+
+    name = _public_name(tracker.name)
+    title = f"Nhắc: {name}" if name else PRIVATE_TITLE
+    details = []
+    custom = public_text(tracker.reminder_text)
+    if custom:
+        details.append(custom)
+    if reminder_mode == "after_entry" and last_entry_date is not None and name:
+        days_overdue = max(reminder_interval_days, (today_vn - last_entry_date).days)
+        details.append(f"Đã {days_overdue} ngày chưa ghi nhận: {name}")
+    body = "\n".join(details) or (f"Đã tới hạn: {name}" if name else "Đã tới hạn ghi nhận.")
 
     url = (
         f"/reminder-confirm?dispatch={dispatch_id}"
@@ -118,6 +118,15 @@ def build_tracker_reminder_payload(
         else "/trackers"
     )
     return {"title": title, "body": body, "url": url}
+
+
+def _private_tracker_notification(kind: str, locator: UUID) -> dict:
+    # Old app shells still land on the tracker surface without a confirm route.
+    return {
+        "title": PRIVATE_TITLE,
+        "body": PRIVATE_BODY,
+        "url": f"/trackers?reminders=history&{kind}={locator}",
+    }
 
 
 def build_medication_payload(tracker: Tracker, dispatch_id: UUID) -> dict:
@@ -649,13 +658,18 @@ class TrackerBatchDispatcher:
         batch: TrackerReminderBatch,
         active: list[_ActiveBatchMember],
     ) -> dict:
+        tag = self._notification_tag(batch.id)
+        if any(member.tracker.is_private for member in active):
+            payload = (
+                _private_tracker_notification("dispatch", active[0].dispatch.id)
+                if len(active) == 1
+                else _private_tracker_notification("batch", batch.id)
+            )
+            return {**payload, "tag": tag}
+
         title = "Hi, it's microSched 🌸"
         details = []
-        private_present = False
         for member in active:
-            if member.tracker.is_private:
-                private_present = True
-                continue
             payload = build_tracker_reminder_payload(
                 member.tracker,
                 member.dispatch.id,
@@ -676,13 +690,7 @@ class TrackerBatchDispatcher:
                 details.append(payload["body"])
             else:
                 details.append(payload["title"] + "\n" + payload["body"])
-        if private_present:
-            details.append(
-                "Có lời nhắc riêng tư. Mở microSched để xem."
-                if details
-                else "Có lời nhắc bạn đã đặt. Mở microSched để xem."
-            )
-        body = "\n\n".join(details) or "Có lời nhắc bạn đã đặt. Mở microSched để xem."
+        body = "\n\n".join(details) or PRIVATE_BODY
         url = "/trackers"
         if len(active) == 1:
             member = active[0]
@@ -695,15 +703,14 @@ class TrackerBatchDispatcher:
             "title": title,
             "body": body,
             "url": url,
-            "tag": self._notification_tag(batch.id),
+            "tag": tag,
         }
 
     async def _current_payload(
         self, db: AsyncSession, batch: TrackerReminderBatch, active: list[_ActiveBatchMember]
     ) -> dict:
         # Filter privacy in SQL before fetching text. Missing/newly private
-        # sources contribute only the existing generic line; immutable batch
-        # membership, routing, attempts and one-call-per-device stay unchanged.
+        # sources make this a generic notification for the same occurrence(s).
         rows = await db.execute(
             select(Tracker)
             .where(
@@ -1049,12 +1056,45 @@ class TrackerBatchDispatcher:
             return outcome
 
 
+def tracker_confirmation_enabled(tracker: Tracker) -> bool:
+    if tracker.input_mode != "event":
+        return False
+    if tracker.reminder_action == "confirm_event":
+        return True
+    return (
+        tracker.reminder_action is None
+        and tracker.kind == "health"
+        and tracker.reminder_time is not None
+        and tracker.reminder_mode is None
+        and tracker.reminder_interval_days is None
+    )
+
+
+def allows_legacy_confirmation(dispatch: ReminderDispatch, tracker: Tracker) -> bool:
+    if tracker.is_private:
+        return False
+    if dispatch.confirmed_entry_id is not None:
+        return True
+    # Old links carry no privacy snapshot. If the tracker changed after the
+    # dispatch, require a deliberate action even if the tracker is public now.
+    return (
+        tracker.deleted_at is None
+        and dispatch.status in {"pending", "sent"}
+        and tracker_confirmation_enabled(tracker)
+        and tracker.updated_at is not None
+        and dispatch.created_at is not None
+        and tracker.updated_at <= dispatch.created_at
+    )
+
+
 async def confirm_reminder_dispatch(
     db: AsyncSession,
     dispatch_id: UUID,
     entry_id: UUID,
     occurred_at: datetime,
     auth: AuthSession,
+    *,
+    explicit_confirmation: bool = False,
 ) -> tuple[object, bool]:
     """Confirm an eligible tracker reminder and idempotently record an Entry.
 
@@ -1062,9 +1102,6 @@ async def confirm_reminder_dispatch(
     unlock fact is derived here, at the domain boundary, so no caller can
     fabricate a gate-only session or proxy device state through a boolean.
     """
-    now_utc = datetime.now(UTC)
-    is_private_unlocked = bool(auth.private_until and auth.private_until > now_utc)
-
     # Probe identity without a row lock.  The 035A global lock order is
     # tracker → dispatch → entry, so taking this dispatch lock first would
     # deadlock against pre-send code that already owns the tracker row.
@@ -1084,24 +1121,14 @@ async def confirm_reminder_dispatch(
             detail="Only tracker reminders can be confirmed",
         )
 
-    # A confirmation is an occurrence-level idempotency key.  This fast path
-    # deliberately happens before reading the tracker: the entry remains the
-    # original (possibly soft-deleted) record even if the tracker was later
-    # changed or soft-deleted.  Do not use the normal readable() helper here.
-    if dispatch.confirmed_entry_id is not None:
-        entry_stmt = select(Entry).where(Entry.id == dispatch.confirmed_entry_id)
-        entry_res = await db.execute(entry_stmt)
-        existing_entry = entry_res.scalar_one_or_none()
-        if existing_entry is not None:
-            return existing_entry, False
-
     # Lock the parent before the dispatch and then re-read the dispatch under
     # that order.  No writer may commit a freshness/configuration mutation
     # between this boundary and the entry creation below.
     tracker_stmt = (
         select(Tracker)
-        .where(Tracker.id == dispatch.subject_id, Tracker.deleted_at.is_(None))
+        .where(Tracker.id == dispatch.subject_id)
         .with_for_update()
+        .execution_options(populate_existing=True)
     )
     tracker_res = await db.execute(tracker_stmt)
     tracker = tracker_res.scalar_one_or_none()
@@ -1111,6 +1138,10 @@ async def confirm_reminder_dispatch(
             status_code=status.HTTP_409_CONFLICT,
             detail="Tracker has been deleted or is unavailable",
         )
+
+    if tracker.is_private and (not explicit_confirmation or not can_see_private(auth)):
+        # Same response as an unknown locator, including for previously recorded entries.
+        raise HTTPException(status.HTTP_404_NOT_FOUND, "Reminder dispatch not found")
 
     dispatch_stmt = (
         select(ReminderDispatch)
@@ -1130,14 +1161,17 @@ async def confirm_reminder_dispatch(
             detail="Reminder dispatch changed or is unavailable",
         )
 
-    # Re-check the fast path after the ordered lock.  Another confirmation may
-    # have committed between the unlocked probe and the tracker lock.
+    # Replay the same Entry even after a source or Entry soft-delete. The
+    # current privacy/intent gate above applies to this acknowledgement too.
     if dispatch.confirmed_entry_id is not None:
         entry_stmt = select(Entry).where(Entry.id == dispatch.confirmed_entry_id)
         entry_res = await db.execute(entry_stmt)
         existing_entry = entry_res.scalar_one_or_none()
         if existing_entry is not None:
             return existing_entry, False
+
+    if tracker.deleted_at is not None:
+        raise HTTPException(status.HTTP_409_CONFLICT, "Tracker has been deleted or is unavailable")
 
     # Only a not-yet-terminal occurrence can create an entry.  Unknown future
     # statuses intentionally fail closed so rollback to this binary cannot
@@ -1148,32 +1182,13 @@ async def confirm_reminder_dispatch(
             detail="Reminder dispatch is no longer eligible for confirmation",
         )
 
-    # Write gate check
-    if tracker.is_private and not is_private_unlocked:
-        raise HTTPException(
-            status_code=status.HTTP_403_FORBIDDEN,
-            detail={
-                "code": "PRIVATE_UNLOCK_REQUIRED",
-                "message": "Unlock private mode to confirm this tracker reminder",
-            },
-        )
-
-    action = tracker.reminder_action
-    if (
-        action is None
-        and tracker.kind == "health"
-        and tracker.input_mode == "event"
-        and tracker.reminder_time is not None
-        and tracker.reminder_mode is None
-        and tracker.reminder_interval_days is None
-    ):
-        # Old notifications remain confirmable through the rolling deploy window.
-        action = "confirm_event"
-    if action != "confirm_event" or tracker.input_mode != "event":
+    if not tracker_confirmation_enabled(tracker):
         raise HTTPException(
             status_code=status.HTTP_409_CONFLICT,
             detail="Tracker configuration is no longer eligible for one-tap reminder confirmation",
         )
+    if not explicit_confirmation and not allows_legacy_confirmation(dispatch, tracker):
+        raise HTTPException(status.HTTP_409_CONFLICT, "Open Reminder History to confirm")
 
     # Create the entry through the 011a helper with its real contract:
     # ``create_entry(db, auth, payload: EntryCreate, *, subscription_id=None)``
@@ -1188,9 +1203,7 @@ async def confirm_reminder_dispatch(
 
     dispatch.confirmed_entry_id = confirmed_entry_id
     dispatch.confirmed_at = datetime.now(UTC)
-    await db.commit()
 
-    entry_stmt = select(Entry).where(Entry.id == confirmed_entry_id)
-    entry_res = await db.execute(entry_stmt)
-    entry = entry_res.scalar_one()
+    entry = (await db.execute(select(Entry).where(Entry.id == confirmed_entry_id))).scalar_one()
+    await db.commit()
     return entry, created

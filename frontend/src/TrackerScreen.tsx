@@ -43,6 +43,7 @@ import { initialRecordsSelection } from '@/tracker-records'
 import { EntryEditDialog, type EntryEditPayload } from '@/EntryEditDialog'
 import { GroupForm } from '@/GroupForm'
 import { TrackerForm, type TrackerWritePayload } from '@/TrackerForm'
+import { TrackerCard } from '@/TrackerCard'
 import { PrivateMarker } from '@/PrivateMarker'
 import { PRIVATE_SURFACE_CLASS } from '@/private-presentation'
 import {
@@ -106,7 +107,13 @@ function reportMonthLabel(month: string, months: 1 | 3 | 6 | 12): string {
 
 import { useDerivedPending } from '@/outbox/view'
 
-export function TrackerScreen({ privateUnlocked }: { privateUnlocked: boolean }) {
+type Props = {
+  privateUnlocked: boolean
+  captureTarget?: string | null
+  onCaptureTargetClose?: () => void
+}
+
+export function TrackerScreen({ privateUnlocked, captureTarget, onCaptureTargetClose }: Props) {
   const derivedPending = useDerivedPending()
   const queryClient = useQueryClient()
   const [records, setRecords] = useState(initialRecordsSelection)
@@ -172,6 +179,7 @@ export function TrackerScreen({ privateUnlocked }: { privateUnlocked: boolean })
   // entry_count_30d are live — a capture then shows "Vừa xong" immediately
   // instead of waiting for the refetch to land a fresh row.
   const trackerMap = useMemo(() => new Map(trackers.map((tracker) => [tracker.id, tracker])), [trackers])
+  const captureTracker = captureTarget ? trackerMap.get(captureTarget) : undefined
   const frozenOrder = frozenIds
     .map((id) => trackerMap.get(id))
     .filter((tracker): tracker is Tracker => Boolean(tracker))
@@ -1206,6 +1214,26 @@ export function TrackerScreen({ privateUnlocked }: { privateUnlocked: boolean })
           </div>
         </DialogContent>
       </Dialog>
+
+      {captureTarget && <Dialog open onOpenChange={open => { if (!open) onCaptureTargetClose?.() }}>
+        <DialogContent data-testid="tracker-notification-capture" className="max-h-[90dvh] overflow-y-auto">
+          <DialogHeader>
+            <DialogTitle>{captureTracker ? `Ghi nhận · ${captureTracker.name}` : 'Ghi nhận tracker'}</DialogTitle>
+            <DialogDescription>Nhập giá trị để tạo bản ghi.</DialogDescription>
+          </DialogHeader>
+          {captureTracker && captureTracker.input_mode !== 'event' ? <TrackerCard key={captureTracker.id}
+            tracker={captureTracker} startWithAmount onCancelCapture={onCaptureTargetClose}
+            locked={lockedIds.has(captureTracker.id)} pending={capturingIds.has(captureTracker.id)}
+            onBackdate={() => onCaptureTargetClose?.()}
+            onCapture={async (input, funding) => {
+              const saved = await capture(captureTracker, input, undefined, funding)
+              if (saved) onCaptureTargetClose?.()
+              return saved
+            }} />
+            : trackersQuery.isPending ? <p role="status">Đang tải tracker…</p>
+              : <p role="status">Tracker không còn hiển thị hoặc đã đổi kiểu ghi nhận.</p>}
+        </DialogContent>
+      </Dialog>}
 
       {editingEntry ? (
         <EntryEditDialog
