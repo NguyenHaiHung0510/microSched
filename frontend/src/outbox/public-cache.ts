@@ -16,7 +16,7 @@ const cache = new PublicCache()
 export const MAX_AGE = 7 * 86400_000
 let principal = '', expires = 0, epoch = 0, subscribed = false
 export let snapshotAt = 0
-const buster = 'public-v1'
+const buster = 'public-v2-task'
 export async function purgePublicCache(keepBootstrap = false): Promise<void> {
   epoch++
   await cache.transaction('rw',cache.meta,cache.snapshots,async () => { if (!keepBootstrap) await cache.meta.clear(); await cache.snapshots.clear() })
@@ -92,16 +92,20 @@ function persister(): Persister {
       if (startEpoch !== epoch || owner !== principal) return
       await cache.transaction('rw',cache.snapshots,async () => {
         if (startEpoch !== epoch || owner !== principal) return
-        await cache.snapshots.put({id:owner,value:safe})
+        await cache.snapshots.put({id:`${owner}:task-v2`,value:safe})
       }).catch(() => {})
       snapshotAt = value.timestamp
     },
     async restoreClient() {
       if (!principal || expires <= Date.now()) return undefined
-      const stored = await cache.snapshots.get(principal)
-      return stored?.value
+      const stored = await cache.snapshots.get(`${principal}:task-v2`)
+      if (stored) return stored.value
+      // Seed the new public cache from an existing V1 snapshot. An older open
+      // bundle still reads its own slot and cannot render R3 outcomes as Open.
+      const legacy = await cache.snapshots.get(principal)
+      return legacy?.value.buster === 'public-v1' ? {...legacy.value,buster} : undefined
     },
-    async removeClient() { if (principal) await cache.snapshots.delete(principal) },
+    async removeClient() { if (principal) await cache.snapshots.delete(`${principal}:task-v2`) },
   }
 }
 export async function restorePublicQueries(client: QueryClient): Promise<void> {

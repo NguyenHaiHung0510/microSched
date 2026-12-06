@@ -126,7 +126,11 @@ export async function apiRequest<T>(path: string, init?: ApiRequestInit): Promis
   if ((init?.method ?? 'GET') === 'GET' && visibility !== privateVisibilityEpoch &&
       /^\/api\/(tasks|tracker|calendar|notes|reminders|reminder-history)/.test(path))
     throw new ApiError(409,'Phạm vi hiển thị đã đổi; tải lại dữ liệu.')
-  if (typeof window !== 'undefined')
+  // The Task outbox adopts write responses only after checking its session and
+  // visibility generation and validating the acknowledgement.
+  const isTaskOutboxWrite = path.startsWith('/api/tasks') &&
+    new Headers(requestInit.headers).has('X-MicroSched-Outbox-Protocol')
+  if (typeof window !== 'undefined' && !isTaskOutboxWrite)
     window.dispatchEvent(new CustomEvent('microsched:api',{detail:{path,body}}))
   if (response.status === 204) return undefined as T
   return body as T

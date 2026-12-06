@@ -124,7 +124,7 @@ async def require_session(
 async def require_outbox_session(
     request: Request, session: AuthSession = Depends(require_session)
 ) -> AuthSession:
-    """Optional V1 routing fence; authentication still comes only from the cookie."""
+    """Fence typed outbox transport; authentication still comes only from the cookie."""
     principal = request.headers.get("X-MicroSched-Outbox-Principal")
     protocol = request.headers.get("X-MicroSched-Outbox-Protocol")
     if principal is None and protocol is None:
@@ -136,7 +136,8 @@ async def require_outbox_session(
             detail="Outbox principal mismatch",
             headers={"X-MicroSched-Error-Code": "OUTBOX_PRINCIPAL_MISMATCH"},
         )
-    if protocol != "1":
+    task_route = request.url.path == "/api/tasks" or request.url.path.startswith("/api/tasks/")
+    if protocol != "1" and not (protocol == "2" and task_route):
         raise HTTPException(
             status_code=409,
             detail="Outbox protocol unsupported",

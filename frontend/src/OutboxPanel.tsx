@@ -32,7 +32,7 @@ export function OutboxPanel({compact=false}:{compact?:boolean}) {
             const hidden=row.invalid || effectivePrivate(row)&&!unlocked(),p=hidden?{}:JSON.parse(row.payload) as Fields
             const task=row.kind.startsWith('task'),parent=known(task?'task':'tracker',row.parent)
             const label=row.invalid?'Lệnh cần kiểm tra định dạng':hidden?'Thay đổi riêng tư':String(p.title??parent?.[task?'title':'name']??(task?'Task':'Bản ghi'))
-            const status=row.state==='rejected'?'Chưa gửi được · Nội dung cần kiểm tra':
+            const status=row.state==='rejected'?row.reason || 'Chưa gửi được · Nội dung cần kiểm tra':
               row.reason||(!navigator.onLine?'Chờ kết nối':row.state==='sending'?'Đang gửi':'Đang chờ gửi')
             return <div key={row.id} data-testid="outbox-row" className="flex min-w-0 items-start gap-3 rounded-xl border border-border bg-card p-4 shadow-1">
               {task?<ListTodo className="mt-1 size-5 shrink-0 text-primary" />:<Activity className="mt-1 size-5 shrink-0 text-primary" />}

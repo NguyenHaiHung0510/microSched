@@ -1,8 +1,11 @@
 # Mimi Calendar reads (Task 101)
 
 Calendar reads return the same **saved STANDARD day membership** as Month/DayDetail under the same
-source visibility. Consider both open and completed dated Tasks. A Task's `due_on` is a civil
-deadline and `due_at` belongs to its Vietnam day. An annotation covers both endpoints. An event
+source visibility, including Tasks with alternate outcomes. A Task's `due_on` is a civil
+deadline and `due_at` belongs to its Vietnam day. If present, `starts_on` begins an inclusive
+range through that deadline day. The one Task row reports the intersection in `matched_dates`.
+`completed` means Done. `skipped`, `partial` and `unsatisfactory` each have distinct meanings.
+An annotation covers both endpoints. An event
 occupies each Vietnam day intersecting `[starts_at, ends_at)`, including intermediate days; an
 event ending exactly at 00:00 does not occupy the new day.
 

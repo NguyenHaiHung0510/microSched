@@ -1,5 +1,8 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { shiftedAnnotation, shiftedTaskSchedule, taskSchedule, validMoveDay } from './calendar-move'
+import { resizeTaskSchedule, shiftedAnnotation, shiftedTaskSchedule, taskSchedule, validMoveDay } from './calendar-move'
+import { calendarTaskRanges, tasksByOccupiedDay } from './calendar-task-ranges'
+import { layoutWeekRanges } from './calendar-ranges'
+import type { CalendarTask } from './calendar-scroll'
 
 vi.mock('@/outbox/core', () => ({ barrier: vi.fn(), getSnapshot: vi.fn(), subscribe: vi.fn(), unlocked: vi.fn() }))
 vi.mock('@/outbox/adapters', () => ({ taskRequest: vi.fn() }))
@@ -33,5 +36,34 @@ describe('calendar move temporal shape', () => {
     expect(validMoveDay('')).toBe(false)
     expect(() => shiftedTaskSchedule({ due_precision: 'none', due_on: null, due_at: null }, '')).toThrow()
     expect(() => shiftedAnnotation({ starts_on: '2026-10-26', ends_on: '2026-10-28' }, '2026-10-29', '2026-11-01')).toThrow()
+  })
+  it('shifts a Task grabbed in the middle and keeps its actual local end precision', () => {
+    const original = {
+      due_precision: 'datetime' as const, starts_on: '2026-10-28',
+      due_on: null, due_at: '2026-10-31T17:00:12.123456Z',
+    }
+    expect(shiftedTaskSchedule(original,'2026-11-03','2026-10-30')).toEqual({
+      ...original, starts_on: '2026-11-01', due_at: '2026-11-04T17:00:12.123456Z',
+    })
+    expect(resizeTaskSchedule(original,'start','2026-10-27')).toEqual({ ...original, starts_on: '2026-10-27' })
+    expect(() => resizeTaskSchedule(original,'start','2026-11-02')).toThrow('trước hoặc cùng ngày')
+    expect(resizeTaskSchedule(original,'end','2026-10-28').starts_on).toBeNull()
+  })
+  it('gives a one-day Task two independent resize directions', () => {
+    const oneDay = { due_precision: 'date' as const, due_on: '2026-11-01', due_at: null }
+    expect(resizeTaskSchedule(oneDay,'start','2026-10-30')).toEqual({ ...oneDay, starts_on: '2026-10-30' })
+    expect(resizeTaskSchedule(oneDay,'end','2026-11-03')).toEqual({ ...oneDay, starts_on: '2026-11-01', due_on: '2026-11-03' })
+  })
+  it('groups overlap once per requested day and clips week/month lanes', () => {
+    const task = { id: 'a', starts_on: '2026-10-31', due_precision: 'date', due_on: '2026-11-04' } as CalendarTask
+    const second = { ...task, id: 'b', starts_on: '2026-11-02' }
+    const grouped = tasksByOccupiedDay([task, task],{from:'2026-11-01',to:'2026-11-03'})
+    expect([...grouped]).toEqual([['2026-11-01',[task]],['2026-11-02',[task]],['2026-11-03',[task]]])
+    const boundary = ['2026-10-26','2026-10-27','2026-10-28','2026-10-29','2026-10-30','2026-10-31','2026-11-01']
+    expect(layoutWeekRanges(boundary,'2026-11',calendarTaskRanges([task]),2).segments[0]).toMatchObject({
+      firstColumn:6,lastColumn:6,continuesBefore:true,continuesAfter:true,
+    })
+    const next = ['2026-11-02','2026-11-03','2026-11-04','2026-11-05','2026-11-06','2026-11-07','2026-11-08']
+    expect(layoutWeekRanges(next,'2026-11',calendarTaskRanges([task,second]),2).segments.map(band => band.lane)).toEqual([0,1])
   })
 })

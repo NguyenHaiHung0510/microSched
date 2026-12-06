@@ -3,7 +3,8 @@ import { describe, expect, it } from 'vitest'
 
 import { CalendarWeek } from './CalendarWeek'
 import { columnAtPointer, layoutWeekRanges } from './calendar-ranges'
-import { annotationsByDay, monthWeeks, type DayAnnotation } from './calendar-scroll'
+import { annotationsByDay, monthWeeks, type CalendarTask, type DayAnnotation } from './calendar-scroll'
+import { tasksByOccupiedDay } from './calendar-task-ranges'
 
 const week = monthWeeks(2026, 11).find(row => row.days.includes('2026-11-28'))!
 const monthBoundaryWeek = monthWeeks(2026, 12)[0]
@@ -49,11 +50,26 @@ describe('calendar week bands', () => {
     ]
     const html = renderToStaticMarkup(<CalendarWeek week={monthBoundaryWeek} month="2026-12" today="2026-12-01"
       isDesktop={false} eventsByDay={new Map()} tasksByDay={new Map()} annotationsByDay={annotationsByDay(items)}
-      previewDisabled sourceColorOf={() => null} onSelect={() => {}} onToggleTask={() => {}} onDrop={() => {}} />)
+      previewDisabled sourceColorOf={() => null} onSelect={() => {}} onDrop={() => {}} />)
     expect(html.match(/data-testid="calendar-day-annotation"/g)).toHaveLength(2)
     expect(html).toMatch(/data-first-day="2026-12-01" data-last-day="2026-12-02"/)
     expect(html).toMatch(/data-testid="calendar-annotation-overflow" aria-label="Xem thêm 1 dấu ngày/)
     expect(html).not.toContain('Nằm trong chi tiết')
     expect(columnAtPointer(175, { left: 100, width: 150 }, 3)).toBe(1)
+  })
+  it('renders Task ranges in the shared week with separate resize controls and an outcome', () => {
+    const task = { id:'task',title:'Việc hai ngày',status:'partial',due_precision:'date',
+      starts_on:'2026-12-01',due_on:'2026-12-02',due_at:null,is_private:false,
+      pinned:false,body_md:null,priority:null,items:[],created_at:null,updated_at:null } satisfies CalendarTask
+    const html = renderToStaticMarkup(<CalendarWeek week={monthBoundaryWeek} month="2026-12" today="2026-12-01"
+      isDesktop eventsByDay={new Map()} tasksByDay={tasksByOccupiedDay([task],{from:'2026-12-01',to:'2026-12-06'})}
+      annotationsByDay={annotationsByDay([annotation('Dấu ngày','2026-12-01','2026-12-02')])}
+      previewDisabled sourceColorOf={() => null} onSelect={() => {}} onDrop={() => {}}
+      onOpenTask={() => {}} onRequestMove={() => {}} />)
+    expect(html.match(/data-testid="calendar-task-range"/g)).toHaveLength(1)
+    expect(html).toContain('data-testid="calendar-task-range-start"')
+    expect(html).toContain('data-testid="calendar-task-range-end"')
+    expect(html).toContain('Hoàn thành một phần')
+    expect(html).not.toContain('data-testid="calendar-day-chip-task"')
   })
 })

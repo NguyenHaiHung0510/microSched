@@ -595,6 +595,9 @@ test.describe('desktop (1280x800)', () => {
     page,
     taskApi,
   }) => {
+    const moved = taskApi.tasks.find((entry) => entry.id === '019a0e2e-0000-7000-8001-000000000004')!
+    const oldClock = '07:18:45.123456'
+    Object.assign(moved, { due_precision:'datetime', due_on:null, due_at:`${vnDay(-1)}T${oldClock}+07:00` })
     await calendarRoutes(page, { events: [], annotations: [] })
     await page.goto('/')
     await page.getByRole('tab', { name: 'Task' }).click()
@@ -605,19 +608,12 @@ test.describe('desktop (1280x800)', () => {
     await expect(card.getByTestId('task-reschedule-tomorrow')).toBeVisible()
     await expect(card.getByTestId('task-reschedule-day-after')).toBeVisible()
 
-    const moved = taskApi.tasks.find((entry) => entry.id === '019a0e2e-0000-7000-8001-000000000004')!
-    const oldClock = new Intl.DateTimeFormat('en-GB', {
-      timeZone: 'Asia/Ho_Chi_Minh',
-      hour: '2-digit',
-      minute: '2-digit',
-      hourCycle: 'h23',
-    }).format(new Date(moved.due_at!))
     await card.getByTestId('task-reschedule-today').click()
     await expect(page.getByRole('button', { name: 'Hoàn tác' })).toBeVisible()
     await expect.poll(() => moved).toMatchObject({
       due_precision: 'datetime',
       due_on: null,
-      due_at: `${vnDay(0)}T${oldClock}:00+07:00`,
+      due_at: `${vnDay(0)}T${oldClock}+07:00`,
     })
   })
 

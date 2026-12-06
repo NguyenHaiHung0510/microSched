@@ -18,6 +18,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.agent.display_time import vietnam_display_time
 from app.core.settings import Settings, get_settings
 from app.domain.models import Task
+from app.domain.tasks import TaskReadStatus, task_closed_at, task_read_status, task_read_status_sql
 
 MAX_PAGE = 50
 MAX_BATCH = 50
@@ -27,10 +28,12 @@ _FIELDS = (
     "status",
     "priority",
     "due_precision",
+    "starts_on",
     "due_on",
     "due_at",
     "pinned",
     "completed_at",
+    "closed_at",
     "deleted_at",
 )
 _OWNER_TIMEZONE = ZoneInfo("Asia/Ho_Chi_Minh")
@@ -40,7 +43,7 @@ class TaskFilter(BaseModel):
     model_config = ConfigDict(extra="forbid")
 
     lifecycle: Literal["active", "deleted", "all"] = "active"
-    status: Literal["open", "completed"] | None = None
+    status: TaskReadStatus | None = None
     priority: Literal["p1", "p2", "p3"] | None = None
     due_from: date | None = None
     due_through: date | None = None
@@ -100,7 +103,7 @@ def _filter_query(query: Any, filters: TaskFilter) -> Any:
             else Task.deleted_at.is_not(None)
         )
     if filters.status is not None:
-        query = query.where(Task.status == filters.status)
+        query = query.where(task_read_status_sql() == filters.status)
     if filters.priority is not None:
         query = query.where(Task.priority == filters.priority)
     if filters.due_from is not None:
@@ -188,8 +191,13 @@ def _project(row: Task, projection: tuple[str, ...]) -> dict[str, Any]:
         "deleted_at": row.deleted_at.isoformat() if row.deleted_at is not None else None,
     }
     for field in projection:
-        value = getattr(row, field)
-        if field in {"due_at", "completed_at"} and value is not None:
+        if field == "status":
+            value = task_read_status(row)
+        elif field == "closed_at":
+            value = task_closed_at(row)
+        else:
+            value = getattr(row, field)
+        if field in {"due_at", "completed_at", "closed_at"} and value is not None:
             value = vietnam_display_time(value)
         data[field] = (
             value.isoformat()
@@ -236,7 +244,9 @@ async def query_tasks(db: AsyncSession, request: TaskQuery) -> dict[str, Any]:
 
 
 async def aggregate_tasks(db: AsyncSession, request: TaskAggregate) -> dict[str, Any]:
-    column = getattr(Task, request.group_by)
+    column = (
+        task_read_status_sql() if request.group_by == "status" else getattr(Task, request.group_by)
+    )
     rows = (
         await db.execute(
             _filter_query(select(column, func.count(Task.id)).group_by(column), request.filter)

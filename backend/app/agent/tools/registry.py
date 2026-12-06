@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import hashlib
 import json
-from typing import Any, Literal
+from typing import Any, Literal, get_args
 from uuid import UUID
 
 from pydantic import BaseModel, ConfigDict, ValidationError, model_validator
@@ -30,6 +30,7 @@ from app.agent.tools.task_reads import (
     query_tasks,
 )
 from app.core.settings import Settings, get_settings
+from app.domain.tasks import TaskOtherOutcome
 
 READ_TOOLS = frozenset(
     {
@@ -64,7 +65,10 @@ _FILTER = {
     "required": ["status", "priority", "due_from", "due_through", "title_contains", "lifecycle"],
     "properties": {
         "lifecycle": {"enum": ["active", "deleted", "all"]},
-        "status": {"type": ["string", "null"], "enum": ["open", "completed", None]},
+        "status": {
+            "type": ["string", "null"],
+            "enum": ["open", "completed", *get_args(TaskOtherOutcome), None],
+        },
         "priority": {"type": ["string", "null"], "enum": ["p1", "p2", "p3", None]},
         "due_from": {"type": ["string", "null"], "format": "date"},
         "due_through": {"type": ["string", "null"], "format": "date"},
@@ -144,6 +148,9 @@ TOOLS: tuple[dict[str, Any], ...] = (
         "projection, sort and limit until coverage is complete for this query. "
         "Start a changed query with cursor:null. "
         "Aliases/content may still be unread. "
+        "The due filters match deadlines; use Calendar reads for occupied days. "
+        "starts_on is the optional inclusive beginning of a scheduled range. "
+        "completed is Done. skipped, partial and unsatisfactory are distinct closed outcomes. "
         "Task rows are not occurrence/event history; due dates are not completed_at.",
         {
             "type": "object",

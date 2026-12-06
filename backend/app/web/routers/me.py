@@ -26,6 +26,8 @@ class SessionInfo(BaseModel):
     pin_is_bootstrap: bool
     mimi_available: bool
     migarden_available: bool
+    task_contract_version: int = 2
+    task_outcomes_enabled: bool
 
 
 @router.get("/me")
@@ -45,6 +47,7 @@ async def read_me(
         pin_is_set=private.pin_is_set,
         pin_is_bootstrap=private.pin_is_bootstrap,
         migarden_available=settings.migarden_enabled,
+        task_outcomes_enabled=settings.task_outcomes_enabled,
         mimi_available=(
             not settings.is_production
             or (settings.mimi_real_chat_enabled and settings.mimi_live_provider_enabled)

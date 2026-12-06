@@ -18,7 +18,7 @@ from app.domain.calendar_membership import (
 )
 from app.domain.models import CalendarEvent, CalendarSource, DayAnnotation, Task
 from app.domain.reading import standard_readable
-from app.domain.tasks import VIETNAM_TZ, dated_task_overlap
+from app.domain.tasks import VIETNAM_TZ, TaskReadStatus, dated_task_overlap, task_read_status_sql
 
 CalendarKind = Literal["task", "event", "annotation"]
 CalendarDetailKind = Literal["event", "annotation"]
@@ -99,8 +99,9 @@ class _CalendarRow(BaseModel):
 class CalendarTaskRow(_CalendarRow):
     kind: Literal["task"] = "task"
     title: str
-    status: Literal["open", "completed"]
+    status: TaskReadStatus
     due_precision: Literal["date", "datetime"]
+    starts_on: date | None = None
     due_on: date | None
     due_at: datetime | None
 
@@ -236,7 +237,8 @@ def _projection(kind: CalendarKind, *, detail: bool = False):
                 Task.id,
                 Task.updated_at,
                 _bounded(Task.title, "title"),
-                Task.status,
+                task_read_status_sql().label("status"),
+                Task.starts_on,
                 Task.due_on,
                 Task.due_at,
             ),
@@ -296,10 +298,11 @@ def _row(kind: CalendarKind, record, days: tuple[date, ...], *, detail: bool = F
 
     if kind == "task":
         due_day = fields["due_on"] or fields["due_at"].astimezone(VIETNAM_TZ).date()
+        start_day = fields["starts_on"] or due_day
         return CalendarTaskRow(
             **fields,
             due_precision="date" if fields["due_on"] else "datetime",
-            matched_dates=(due_day,),
+            matched_dates=tuple(day for day in days if start_day <= day <= due_day),
         )
     if kind == "event":
         source = CalendarEventSource(

@@ -1,20 +1,29 @@
 import { ApiError, UnauthenticatedError, apiRequest } from '@/api'
 import { addVietnamDays } from '@/calendar-ui'
-import { vnDayKey, type CalendarTask, type DayAnnotation } from '@/calendar-scroll'
+import type { CalendarTask, DayAnnotation } from '@/calendar-scroll'
 import { admitCalendarTaskSchedule, barrier, getSnapshot, subscribe, unlocked } from '@/outbox/core'
-import type { TaskSchedule } from '@/task-ui'
+import { taskRequest } from '@/outbox/adapters'
+import { duplicateSource } from '@/outbox/task-contract'
+import {
+  dayOffset, rescheduleTaskSchedule, sameTaskInstant, sameTaskSchedule, subMilliseconds,
+  taskDateRange, taskReadPath, type TaskSchedule,
+} from '@/task-ui'
+import type { TaskCalendarIntent } from '@/calendar-drag'
+import { uuidv7 } from '@/lib/uuidv7'
 
 export type CalendarMoveTarget =
-  | { kind: 'task'; item: CalendarTask; grabbedDay: string }
+  | { kind: 'task'; item: CalendarTask; grabbedDay: string; intent?: TaskCalendarIntent }
   | { kind: 'annotation'; item: DayAnnotation; grabbedDay: string }
 
 type AnnotationDates = Pick<DayAnnotation, 'starts_on' | 'ends_on'>
 type MoveIdentity = { id: string; isPrivate: boolean; expectedUpdatedAt: string | null; label?: string }
 export type CalendarMoveOperation = MoveIdentity & (
-  | { kind: 'task'; before: TaskSchedule; after: TaskSchedule; allowPublicOffline?: boolean }
+  | { kind: 'task'; before: TaskSchedule; after: TaskSchedule; allowPublicOffline?: boolean;
+      expectedVersion?: number; copyId?: string }
   | { kind: 'annotation'; before: AnnotationDates; after: AnnotationDates }
 )
-export type CalendarMoveConfirmation = { updatedAt: string | null; undoEligible: boolean }
+export type CalendarMoveRevision = { updatedAt: string | null; version?: number }
+export type CalendarMoveConfirmation = CalendarMoveRevision & { undoEligible: boolean }
 
 export class CalendarMoveUnconfirmed extends Error {
   readonly waitForOutbox: boolean
@@ -24,23 +33,46 @@ export class CalendarMoveUnconfirmed extends Error {
   }
 }
 
+class CalendarMoveRejected extends Error {}
+
 export function validMoveDay(day: string): boolean {
   return /^\d{4}-\d{2}-\d{2}$/.test(day) && day.slice(0, 4) !== '0000' &&
     Number.isFinite(Date.parse(day + 'T00:00:00Z')) && new Date(day + 'T00:00:00Z').toISOString().slice(0, 10) === day
 }
 
 export function taskSchedule(task: TaskSchedule): TaskSchedule {
-  return { due_precision: task.due_precision, due_on: task.due_on, due_at: task.due_at }
+  return { due_precision: task.due_precision, due_on: task.due_on, due_at: task.due_at,
+    ...(task.starts_on !== undefined && { starts_on: task.starts_on }) }
 }
 
-export function shiftedTaskSchedule(task: TaskSchedule, day: string): TaskSchedule {
+function shiftedTaskEnd(task: TaskSchedule, day: string): TaskSchedule {
+  const schedule = rescheduleTaskSchedule(task,day)
+  if (!schedule.due_at) return schedule
+  const timestamp = new Date(schedule.due_at).toISOString()
+  return { ...schedule, due_at: timestamp.slice(0,-1) + subMilliseconds(schedule.due_at) + 'Z' }
+}
+
+export function shiftedTaskSchedule(task: TaskSchedule, day: string, grabbedDay?: string): TaskSchedule {
   if (!validMoveDay(day)) throw Error('Chọn ngày hợp lệ.')
-  if (task.due_precision === 'datetime' && task.due_at) {
-    const delta = Date.parse(day + 'T00:00:00Z') - Date.parse(vnDayKey(task.due_at) + 'T00:00:00Z')
-    const shifted = new Date(Date.parse(task.due_at) + delta).toISOString()
-    return { due_precision: 'datetime', due_on: null, due_at: shifted.slice(0, -1) + subMilliseconds(task.due_at) + 'Z' }
-  }
-  return { due_precision: 'date', due_on: day, due_at: null }
+  const range = taskDateRange(task)
+  if (!range || grabbedDay === undefined) return shiftedTaskEnd(task, day)
+  if (!validMoveDay(grabbedDay) || grabbedDay < range.starts_on || grabbedDay > range.ends_on)
+    throw Error('Chọn ngày nằm trong lịch của task.')
+  const delta = dayOffset(grabbedDay, day)
+  const first = addVietnamDays(range.starts_on, delta)
+  const end = addVietnamDays(range.ends_on, delta)
+  if (![first,end].every(validMoveDay)) throw Error('Khoảng ngày sau khi chuyển nằm ngoài phạm vi hợp lệ.')
+  return shiftedTaskEnd(task, end)
+}
+
+export function resizeTaskSchedule(task: TaskSchedule, endpoint: 'start' | 'end', day: string): TaskSchedule {
+  const range = taskDateRange(task)
+  if (!range || !validMoveDay(day)) throw Error('Chọn ngày hợp lệ.')
+  const start = endpoint === 'start' ? day : range.starts_on
+  const end = endpoint === 'end' ? day : range.ends_on
+  if (start > end) throw Error('Ngày bắt đầu phải trước hoặc cùng ngày kết thúc.')
+  const schedule = end === range.ends_on ? taskSchedule(task) : shiftedTaskEnd(task, end)
+  return { ...schedule, starts_on: start === end ? null : start }
 }
 
 export function shiftedAnnotation(annotation: AnnotationDates, grabbedDay: string, day: string) {
@@ -51,27 +83,23 @@ export function shiftedAnnotation(annotation: AnnotationDates, grabbedDay: strin
   return result
 }
 
-function subMilliseconds(instant: string): string {
-  return instant.match(/\.\d{3}(\d+)(?=Z|[+-])/i)?.[1].replace(/0+$/, '') ?? ''
-}
-
-function sameSchedule(a: TaskSchedule, b: TaskSchedule): boolean {
-  return a.due_precision === b.due_precision && a.due_on === b.due_on &&
-    (a.due_at === b.due_at || Boolean(a.due_at && b.due_at &&
-      Date.parse(a.due_at) === Date.parse(b.due_at) && subMilliseconds(a.due_at) === subMilliseconds(b.due_at)))
-}
-
 function sameDates(a: AnnotationDates, b: AnnotationDates): boolean {
   return a.starts_on === b.starts_on && a.ends_on === b.ends_on
 }
 
-export function planCalendarMove(target: CalendarMoveTarget, day: string): CalendarMoveOperation {
+export function planCalendarMove(target: CalendarMoveTarget, day: string, copyId?: string): CalendarMoveOperation {
   const identity = {
-    id: target.item.id, isPrivate: target.item.is_private, expectedUpdatedAt: target.item.updated_at,
+    id: target.item.id, isPrivate: target.item.is_private, expectedUpdatedAt: target.item.updated_at ?? null,
     label: target.kind === 'task' ? target.item.title : target.item.label,
   }
   if (target.kind === 'task') {
-    return { ...identity, kind: 'task', before: taskSchedule(target.item), after: shiftedTaskSchedule(target.item, day) }
+    const { item, intent, grabbedDay } = target
+    const after = intent === 'start' || intent === 'end'
+      ? resizeTaskSchedule(item, intent, day)
+      : shiftedTaskSchedule(item, day, grabbedDay || undefined)
+    return { ...identity, kind: 'task', before: taskSchedule(item), after,
+      ...(item.version !== undefined && { expectedVersion: item.version }),
+      ...(copyId && { copyId }) }
   }
   return { ...identity, kind: 'annotation', before: { starts_on: target.item.starts_on, ends_on: target.item.ends_on },
     after: shiftedAnnotation(target.item, target.grabbedDay, day) }
@@ -79,22 +107,24 @@ export function planCalendarMove(target: CalendarMoveTarget, day: string): Calen
 
 export function isSameCalendarPosition(operation: CalendarMoveOperation): boolean {
   return operation.kind === 'task'
-    ? sameSchedule(operation.before, operation.after)
+    ? sameTaskSchedule(operation.before, operation.after)
     : sameDates(operation.before, operation.after)
 }
 
-export function reverseCalendarMove(operation: CalendarMoveOperation, updatedAt: string | null): CalendarMoveOperation {
+export function reverseCalendarMove(operation: CalendarMoveOperation, revision: CalendarMoveRevision): CalendarMoveOperation {
   return operation.kind === 'task'
-    ? { ...operation, before: operation.after, after: operation.before, expectedUpdatedAt: updatedAt, allowPublicOffline: false }
-    : { ...operation, before: operation.after, after: operation.before, expectedUpdatedAt: updatedAt }
+    ? { ...operation, before: operation.after, after: operation.before, expectedUpdatedAt: revision.updatedAt,
+      expectedVersion: revision.version, allowPublicOffline: false }
+    : { ...operation, before: operation.after, after: operation.before, expectedUpdatedAt: revision.updatedAt }
 }
 
 export function afterCalendarMove(previous: CalendarMoveOperation, next: CalendarMoveOperation): CalendarMoveOperation {
   if (previous.id === next.id && previous.isPrivate === next.isPrivate) {
     // Calendar can still display the old day or already show the outbox/canonical projection.
     if (next.kind === 'task' && previous.kind === 'task' &&
-      (sameSchedule(next.before, previous.before) || sameSchedule(next.before, previous.after)))
-      return { ...next, before: previous.after }
+      !next.copyId && !previous.copyId &&
+      (sameTaskSchedule(next.before, previous.before) || sameTaskSchedule(next.before, previous.after)))
+      return { ...next, before: previous.after, expectedVersion: undefined }
     if (next.kind === 'annotation' && previous.kind === 'annotation' &&
       (sameDates(next.before, previous.before) || sameDates(next.before, previous.after)))
       return { ...next, before: previous.after }
@@ -124,7 +154,12 @@ function calendarTaskOutbox(id: string) {
 
 export function taskMoveHasOutboxWork(id: string): boolean {
   const { rows, reconciling } = calendarTaskOutbox(id)
-  return Boolean(rows.length || reconciling)
+  return rows.some(row => row.state !== 'rejected') || reconciling
+}
+
+export function taskDuplicateHasOutboxWork(id: string): boolean {
+  const { rows, context } = getSnapshot()
+  return rows.some(row => row.principal===context.principal && duplicateSource(row)===id)
 }
 
 /** Observe the current outbox aggregate through ACK and canonical reconciliation. */
@@ -140,7 +175,10 @@ export function waitForCalendarTaskAck(id: string, isPrivate: boolean, principal
       try {
         assertCalendarMoveAccess(isPrivate, principal)
         const { rows, reconciling } = calendarTaskOutbox(id)
-        if (rows.some(r => ['held', 'rejected', 'unknown'].includes(r.state))) {
+        const rejected = rows.find(row => row.state === 'rejected')
+        if (rejected) {
+          finish(new CalendarMoveRejected(rejected.reason || 'Kiểm tra lại lịch hiện tại của task.'))
+        } else if (rows.some(r => r.state === 'held' || r.state === 'unknown')) {
           finish(Error('Chuyển ngày chưa được xác minh. Kiểm tra thay đổi đang chờ trước khi thử lại.'))
         } else if (!rows.length && !reconciling) finish()
       } catch (error) { finish(error as Error) }
@@ -154,9 +192,9 @@ export function waitForCalendarTaskAck(id: string, isPrivate: boolean, principal
   })
 }
 
-async function readTask(operation: Extract<CalendarMoveOperation, { kind: 'task' }>, principal: string) {
+async function readTask(operation: Extract<CalendarMoveOperation, { kind: 'task' }>, principal: string, id = operation.id) {
   assertCalendarMoveAccess(operation.isPrivate, principal)
-  const row = await apiRequest<CalendarTask>(`/api/tasks/${operation.id}`, { cache: 'no-store' })
+  const row = await apiRequest<CalendarTask>(taskReadPath(`/api/tasks/${id}`), { cache: 'no-store' })
   assertCalendarMoveAccess(operation.isPrivate, principal)
   return row
 }
@@ -170,21 +208,24 @@ async function readAnnotation(operation: Extract<CalendarMoveOperation, { kind: 
 }
 
 /** Read back the intended position. Only the original confirmed write can offer Undo. */
-export async function reconcileCalendarMove(operation: CalendarMoveOperation, principal: string): Promise<string | null> {
+export async function reconcileCalendarMove(operation: CalendarMoveOperation, principal: string): Promise<CalendarMoveRevision> {
   if (operation.kind === 'task') {
-    if (taskMoveHasOutboxWork(operation.id)) throw new CalendarMoveUnconfirmed(true)
+    const id = operation.copyId ?? operation.id
+    const rejected = calendarTaskOutbox(id).rows.find(row => row.state === 'rejected')
+    if (rejected) throw new CalendarMoveRejected(rejected.reason || 'Kiểm tra lại lịch hiện tại của task.')
+    if (taskMoveHasOutboxWork(id)) throw new CalendarMoveUnconfirmed(true)
     let row: CalendarTask
     try {
-      row = await readTask(operation, principal)
+      row = await readTask(operation, principal, id)
     } catch (error) {
       if (error instanceof ApiError && error.status === 404) throw Error('Việc không còn có thể chuyển ngày.', { cause: error })
       throw new CalendarMoveUnconfirmed()
     }
-    if (taskMoveHasOutboxWork(operation.id)) throw new CalendarMoveUnconfirmed(true)
+    if (taskMoveHasOutboxWork(id)) throw new CalendarMoveUnconfirmed(true)
     if (!row) throw new CalendarMoveUnconfirmed()
-    if (row.id !== operation.id || row.is_private !== operation.isPrivate || !sameSchedule(row, operation.after))
-      throw Error('Lịch đã thay đổi. Mở lại việc trước khi chuyển tiếp.')
-    return row.updated_at ?? null
+    if (row.id !== id || row.is_private !== operation.isPrivate || !sameTaskSchedule(row, operation.after) ||
+      operation.copyId && row.status !== 'open') throw Error('Lịch đã thay đổi. Mở lại việc trước khi chuyển tiếp.')
+    return { updatedAt: row.updated_at ?? null, version: row.version }
   } else {
     let row: DayAnnotation | undefined
     try {
@@ -195,34 +236,52 @@ export async function reconcileCalendarMove(operation: CalendarMoveOperation, pr
     // A range read showing the old dates or no row can race a late PATCH commit.
     if (!row || row.is_private !== operation.isPrivate || !sameDates(row, operation.after))
       throw new CalendarMoveUnconfirmed()
-    return row.updated_at ?? null
+    return { updatedAt: row.updated_at ?? null }
   }
 }
 
 export async function executeCalendarMove(
   operation: CalendarMoveOperation, principal: string, retryUnknownAnnotation = false,
 ): Promise<CalendarMoveConfirmation> {
-  const allowPublicOffline = operation.kind === 'task' && operation.allowPublicOffline
+  const allowPublicOffline = operation.kind === 'task' && !operation.copyId && operation.allowPublicOffline
   assertCalendarMoveAccess(operation.isPrivate, principal, allowPublicOffline)
-  const payload = {
-    ...operation.after,
-    expected_schedule: {
-      ...operation.before, is_private: operation.isPrivate, updated_at: operation.expectedUpdatedAt,
-    },
-  }
   if (operation.kind === 'task') {
+    if (taskDuplicateHasOutboxWork(operation.id))
+      throw Error('Bản sao của task này còn chờ đồng bộ. Kiểm tra hàng đợi trước khi tiếp tục.')
     await barrier('task:' + operation.id)
+    if (operation.copyId) {
+      const canonical = await readTask(operation, principal)
+      if (canonical?.id !== operation.id || canonical.is_private !== operation.isPrivate ||
+        !sameTaskSchedule(canonical, operation.before) ||
+        !sameTaskInstant(operation.expectedUpdatedAt, canonical.updated_at ?? null) ||
+        operation.expectedVersion !== canonical.version)
+        throw Error('Lịch đã thay đổi. Mở lại việc trước khi chuyển ngày.')
+      await barrier('task:' + operation.id)
+      assertCalendarMoveAccess(operation.isPrivate, principal)
+      const items = [...canonical.items].sort((a,b) => a.position - b.position)
+      await taskRequest('/api/tasks', { method: 'POST', body: JSON.stringify({
+        ...operation.after, id: operation.copyId, copy_from: canonical.id,
+        title: canonical.title, body_md: canonical.body_md, priority: canonical.priority,
+        pinned: canonical.pinned, is_private: canonical.is_private, status: 'open',
+        items: items.map(item => item.content), item_ids: items.map(() => uuidv7()),
+      }) })
+      return { ...await confirmTaskMove(operation, principal), undoEligible: false }
+    }
+    if (!operation.expectedVersion) throw Error('Tải lại task để xác minh phiên bản trước khi chuyển ngày.')
     assertCalendarMoveAccess(operation.isPrivate, principal, allowPublicOffline)
-    let acknowledgedAt: string | undefined
-    const release = await admitCalendarTaskSchedule(operation.id, payload, updatedAt => { acknowledgedAt = updatedAt })
+    let ack: CalendarMoveRevision | undefined
+    const release = await admitCalendarTaskSchedule(operation.id, {
+      ...operation.after, starts_on: operation.after.starts_on ?? null, expected_version: operation.expectedVersion,
+      expected_schedule: {
+        ...operation.before, starts_on: operation.before.starts_on ?? null,
+        is_private: operation.isPrivate, updated_at: operation.expectedUpdatedAt,
+      },
+    }, (updatedAt, version) => { ack = { updatedAt, version } })
     try {
-      try {
-        await waitForCalendarTaskAck(operation.id, operation.isPrivate, principal)
-      } catch {
-        throw new CalendarMoveUnconfirmed(taskMoveHasOutboxWork(operation.id))
-      }
-      const updatedAt = await reconcileCalendarMove(operation, principal)
-      return { updatedAt, undoEligible: updatedAt !== null && acknowledgedAt === updatedAt }
+      if (navigator.onLine === false) throw new CalendarMoveUnconfirmed(true)
+      const revision = await confirmTaskMove(operation, principal)
+      return { ...revision, undoEligible: Boolean(ack && revision.updatedAt && revision.version === ack.version &&
+        sameTaskInstant(revision.updatedAt, ack.updatedAt)) }
     } finally {
       release()
     }
@@ -230,14 +289,19 @@ export async function executeCalendarMove(
 
   if (retryUnknownAnnotation) {
     try {
-      return { updatedAt: await reconcileCalendarMove(operation, principal), undoEligible: false }
+      return { ...await reconcileCalendarMove(operation, principal), undoEligible: false }
     } catch (error) {
       if (!(error instanceof CalendarMoveUnconfirmed)) throw error
     }
   }
   try {
     const row = await apiRequest<DayAnnotation>(`/api/calendar/annotations/${operation.id}/schedule`, {
-      method: 'PATCH', body: JSON.stringify(payload),
+      method: 'PATCH', body: JSON.stringify({
+        ...operation.after,
+        expected_schedule: {
+          ...operation.before, is_private: operation.isPrivate, updated_at: operation.expectedUpdatedAt,
+        },
+      }),
     })
     assertCalendarMoveAccess(operation.isPrivate, principal)
     if (row?.id === operation.id && row.is_private === operation.isPrivate && sameDates(row, operation.after)) {
@@ -247,8 +311,20 @@ export async function executeCalendarMove(
   } catch (error) {
     if (error instanceof UnauthenticatedError || error instanceof ApiError && error.status === 401)
       throw new CalendarMoveUnconfirmed()
-    if (error instanceof ApiError && [400, 403, 404, 409, 422].includes(error.status) &&
-      !(retryUnknownAnnotation && error.status === 409)) throw error
+    if (error instanceof ApiError && [400, 403, 404, 422].includes(error.status)) throw error
+    if (error instanceof ApiError && error.status === 409 && !retryUnknownAnnotation &&
+      error.headers.get('X-MicroSched-Error-Code') !== 'CALENDAR_SCHEDULE_ALREADY_CURRENT') throw error
   }
-  return { updatedAt: await reconcileCalendarMove(operation, principal), undoEligible: false }
+  return { ...await reconcileCalendarMove(operation, principal), undoEligible: false }
+}
+
+async function confirmTaskMove(operation: Extract<CalendarMoveOperation, {kind: 'task'}>, principal: string) {
+  const id = operation.copyId ?? operation.id
+  try {
+    await waitForCalendarTaskAck(id, operation.isPrivate, principal)
+  } catch (error) {
+    if (error instanceof CalendarMoveRejected) throw error
+    throw new CalendarMoveUnconfirmed(taskMoveHasOutboxWork(id))
+  }
+  return reconcileCalendarMove(operation, principal)
 }

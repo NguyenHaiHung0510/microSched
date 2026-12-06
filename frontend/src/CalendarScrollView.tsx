@@ -1,6 +1,5 @@
-import { unlocked } from '@/outbox/core'
 import { taskRequest } from '@/outbox/adapters'
-import { sessionRequest } from '@/outbox/core'
+import { maskedTaskIds, sessionRequest, unlocked } from '@/outbox/core'
 import { useTaskProjection } from '@/outbox/view'
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { useMutation, useQuery, useQueries, useQueryClient } from '@tanstack/react-query'
@@ -31,7 +30,6 @@ import {
   monthLabel,
   monthWeeks,
   monthsWindow,
-  tasksByDueDay,
   visibleDayKeys,
   type CalendarTask,
   type DayAnnotation,
@@ -46,6 +44,8 @@ import {
   sourcesQuerySpec,
 } from '@/calendar-queries'
 import { CalendarWeek } from '@/CalendarWeek'
+import { CalendarTaskDateControls } from '@/CalendarTaskBand'
+import { tasksByOccupiedDay } from '@/calendar-task-ranges'
 import { CalendarQuickTaskBar, type CalendarQuickTaskDraft } from '@/CalendarQuickTaskBar'
 import { type CalendarDropPayload } from '@/calendar-drag'
 import { DayDetailDialog } from '@/DayDetailDialog'
@@ -54,11 +54,11 @@ import type { CalendarMoveTarget } from '@/calendar-move'
 import { useCalendarMove } from '@/use-calendar-move'
 import { MiniNav } from '@/MiniNav'
 import { TaskForm } from '@/TaskForm'
+import { TaskOutcomeBadge, TaskStatusActions, TaskStatusToggle } from '@/TaskStatusActions'
 import { importErrorMessage } from '@/calendar-ui'
-import { scheduleDay, type TaskWritePayload } from '@/task-ui'
+import { isTaskOutcome, scheduleDay, taskReadPath, type TaskWritePayload } from '@/task-ui'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
-import { Checkbox } from '@/components/ui/checkbox'
 import {
   Dialog,
   DialogContent,
@@ -73,6 +73,7 @@ import { PrivateMarker } from '@/PrivateMarker'
 import { PRIVATE_SURFACE_CLASS } from '@/private-presentation'
 
 type Envelope<T> = { items: T[] }
+const EMPTY_TASKS: CalendarTask[] = []
 type SessionLite = { private_until: string | null }
 
 const HEADER_HEIGHT = 56
@@ -172,7 +173,7 @@ async function fetchTaskPages(
     }
     if (cursor) params.set('cursor', cursor)
     const page = await apiRequest<Envelope<CalendarTask> & { next_cursor?: string | null }>(
-      `/api/tasks?${params.toString()}`,
+      taskReadPath(`/api/tasks?${params.toString()}`),
     )
     items.push(...page.items)
     cursor = page.next_cursor ?? null
@@ -185,7 +186,7 @@ type OpenTaskPage = { items: CalendarTask[]; next_cursor?: string | null }
 async function fetchOpenTaskPage(cursor: string | null = null): Promise<OpenTaskPage> {
   const params = new URLSearchParams({ status: 'open', bucket: 'open_picker', limit: '50' })
   if (cursor) params.set('cursor', cursor)
-  return taskRequest<OpenTaskPage>(`/api/tasks?${params.toString()}`)
+  return taskRequest<OpenTaskPage>(taskReadPath(`/api/tasks?${params.toString()}`))
 }
 
 function useIsDesktop(): boolean {
@@ -212,6 +213,14 @@ export function CalendarScrollView({ viewSwitch }: { viewSwitch?: ReactNode }) {
   const [headerHeight, setHeaderHeight] = useState(HEADER_HEIGHT)
   const quickDraft = useRef<CalendarQuickTaskDraft>(null)
   const [calendarMode, setCalendarMode] = useState<'grid' | 'agenda'>(getSavedCalendarMode)
+  const [showTaskOutcomes, setShowTaskOutcomes] = useState(true)
+  useEffect(() => {
+    const acknowledge = () => toast.success('Đã lưu kết quả', {
+      action: { label: 'Xem kết quả', onClick: () => setShowTaskOutcomes(true) },
+    })
+    window.addEventListener('microsched:task-outcome-ack', acknowledge)
+    return () => window.removeEventListener('microsched:task-outcome-ack', acknowledge)
+  }, [])
   const [showMiniNav, setShowMiniNav] = useState(false)
   const [agendaDay, setAgendaDay] = useState(today)
   const [agendaMonth, setAgendaMonth] = useState<YearMonth>(() => ({
@@ -229,13 +238,15 @@ export function CalendarScrollView({ viewSwitch }: { viewSwitch?: ReactNode }) {
   const [centerWeekKey, setCenterWeekKey] = useState<string | null>(null)
   const [dayOpener, setDayOpener] = useState<{ day: string; element: HTMLElement } | null>(null)
   const [selectedDay, setSelectedDay] = useState<string | null>(null)
-  const [agendaTaskEdit, setAgendaTaskEdit] = useState<CalendarTask | null>(null)
-  const [moveTarget, setMoveTarget] = useState<CalendarMoveTarget | null>(null)
+  const [openedTask, setOpenedTask] = useState<CalendarTask | null>(null)
+  const taskOpener = useRef<HTMLElement | null>(null)
+  const [movePicker, setMovePicker] = useState<{ target: CalendarMoveTarget; opener: HTMLElement | null } | null>(null)
+  const moveTarget = movePicker?.target
   const movement = useCalendarMove()
   useEffect(() => {
     const mask = () => {
-      setAgendaTaskEdit(task => task?.is_private ? null : task)
-      setMoveTarget(target => target?.item.is_private ? null : target)
+      setOpenedTask(null)
+      setMovePicker(picker => picker?.target.item.is_private ? null : picker)
     }
     window.addEventListener('microsched:visibility', mask)
     return () => window.removeEventListener('microsched:visibility', mask)
@@ -325,27 +336,15 @@ export function CalendarScrollView({ viewSwitch }: { viewSwitch?: ReactNode }) {
     },
   })
 
-  const toggleTaskStatus = useMutation({
-    networkMode: 'always',
-    mutationFn: (variables: { taskId: string; status: 'open' | 'completed' }) =>
-      taskRequest<CalendarTask>(`/api/tasks/${variables.taskId}`, {
-        method: 'PATCH',
-        body: JSON.stringify({ status: variables.status }),
-      }),
-    onSuccess: () => {
-      refreshAll()
-    },
-  })
-
   const editAgendaTask = useMutation({
     networkMode: 'always',
-    mutationFn: ({ taskId, payload }: { taskId: string; payload: TaskWritePayload }) =>
+    mutationFn: ({ taskId, payload }: { taskId: string; payload: Partial<TaskWritePayload> }) =>
       taskRequest<CalendarTask>(`/api/tasks/${taskId}`, {
         method: 'PATCH',
         body: JSON.stringify(payload),
       }),
     onSuccess: () => {
-      setAgendaTaskEdit(null)
+      setOpenedTask(null)
       refreshAll()
     },
   })
@@ -355,7 +354,7 @@ export function CalendarScrollView({ viewSwitch }: { viewSwitch?: ReactNode }) {
       createQuickTask.mutate({ title: payload.title, due_on: day, draftRevision: payload.draftRevision })
     } else if (payload.kind === 'reschedule-task') {
       const item = projectedCalendarTasks.find(task => task.id === payload.taskId && (!task.is_private || !privateLocked))
-      if (item) void movement.move({ kind: 'task', item, grabbedDay: payload.fromDay }, day)
+      if (item) void movement.move({ kind: 'task', item, grabbedDay: payload.fromDay, intent: payload.intent }, day)
         .catch(error => toast.error(importErrorMessage(error)))
       else toast.error('Không tìm thấy việc trong phạm vi hiện tại. Tải lại rồi thử lại.')
     } else if (payload.kind === 'move-annotation') {
@@ -364,6 +363,14 @@ export function CalendarScrollView({ viewSwitch }: { viewSwitch?: ReactNode }) {
         .catch(error => toast.error(importErrorMessage(error)))
       else toast.error('Không tìm thấy dấu ngày trong phạm vi hiện tại. Tải lại rồi thử lại.')
     }
+  }
+
+  function requestCalendarMove(target: CalendarMoveTarget, opener?: HTMLElement, retainEditor = false) {
+    if (!retainEditor) {
+      setSelectedDay(null)
+      setOpenedTask(null)
+    }
+    setMovePicker({ target, opener: opener ?? null })
   }
 
   const createAgendaTask = useMutation({
@@ -446,8 +453,15 @@ export function CalendarScrollView({ viewSwitch }: { viewSwitch?: ReactNode }) {
     (annotationsQuery.data?.items ?? []).filter(annotation => !annotation.is_private || !privateLocked),
     annotationRange,
   )
-  const projectedCalendarTasks = useTaskProjection(allTasksQuery.data ?? [])
-  const tasksByDayMap = tasksByDueDay(projectedCalendarTasks.filter(task => !task.is_private || !privateLocked))
+  const projectedCalendarTasks = useTaskProjection(allTasksQuery.data ?? EMPTY_TASKS)
+  const authorizedTasks = projectedCalendarTasks.filter(task => !task.is_private || !privateLocked)
+  const agendaTaskEdit = openedTask
+    ? authorizedTasks.find(task => task.id === openedTask.id) ??
+      (privateLocked && (openedTask.is_private || maskedTaskIds().has(openedTask.id)) ? null : openedTask)
+    : null
+  const tasksByDayMap = tasksByOccupiedDay(
+    authorizedTasks.filter(task => showTaskOutcomes || !isTaskOutcome(task.status)), annotationRange,
+  )
   const sourceById = useMemo(
     () => new Map((sourcesQuery.data?.items ?? []).map((source) => [source.id, source])),
     [sourcesQuery.data],
@@ -665,6 +679,11 @@ export function CalendarScrollView({ viewSwitch }: { viewSwitch?: ReactNode }) {
               {viewSwitch}
             </div>
             <div className="flex flex-wrap items-center gap-1.5">
+              <Button type="button" size="lg" variant={showTaskOutcomes ? 'selected' : 'outline'}
+                aria-pressed={showTaskOutcomes} data-testid="calendar-show-task-outcomes"
+                className="min-h-11" onClick={() => setShowTaskOutcomes(value => !value)}>
+                Hiện kết quả khác
+              </Button>
               <Button
                 data-testid="calendar-today-button"
                 size="default"
@@ -1070,14 +1089,9 @@ export function CalendarScrollView({ viewSwitch }: { viewSwitch?: ReactNode }) {
 
               {/* Tasks section */}
               <div data-testid="calendar-agenda-tasks" className="space-y-2">
-                {toggleTaskStatus.isError ? (
-                  <p role="alert" data-testid="calendar-agenda-task-status-error" className="text-sm text-destructive">
-                    Không đổi được trạng thái task. Bấm lại ô trạng thái để thử lại.
-                  </p>
-                ) : null}
                 <div className="flex items-center justify-between">
                   <h5 className="text-xs font-bold uppercase tracking-wider text-muted-foreground">
-                    Task đến hạn ({allTasksQuery.isLoading ? '…' : agendaDayTasks.length})
+                    Task trong ngày ({allTasksQuery.isLoading ? '…' : agendaDayTasks.length})
                   </h5>
                 </div>
                 {allTasksQuery.isLoading ? (
@@ -1105,7 +1119,7 @@ export function CalendarScrollView({ viewSwitch }: { viewSwitch?: ReactNode }) {
                     </Button>
                   </div>
                 ) : agendaDayTasks.length === 0 ? (
-                  <p data-testid="calendar-agenda-tasks-empty" className="text-sm text-muted-foreground">Không có task đến hạn trong ngày này.</p>
+                  <p data-testid="calendar-agenda-tasks-empty" className="text-sm text-muted-foreground">Không có task trong ngày này.</p>
                 ) : (
                   agendaDayTasks.map((task) => (
                     <div
@@ -1115,19 +1129,7 @@ export function CalendarScrollView({ viewSwitch }: { viewSwitch?: ReactNode }) {
                       data-task-id={task.id}
                       className={cn('flex items-center gap-3 rounded-lg border bg-background p-3 shadow-sm transition-colors', task.is_private && PRIVATE_SURFACE_CLASS)}
                     >
-                      <Checkbox
-                        data-testid="calendar-agenda-task-toggle"
-                        checked={task.status === 'completed'}
-                        disabled={toggleTaskStatus.isPending}
-                        onCheckedChange={(checked) =>
-                          toggleTaskStatus.mutate({
-                            taskId: task.id,
-                            status: checked === true ? 'completed' : 'open',
-                          })
-                        }
-                        className="size-6 shrink-0 rounded-sm"
-                        aria-label={`Đổi trạng thái ${task.title}`}
-                      />
+                      <TaskStatusToggle task={task} testId="calendar-agenda-task-toggle" className="size-6 shrink-0 rounded-sm" />
                     <Button
                       variant="ghost"
                       data-testid="calendar-agenda-task-edit-trigger"
@@ -1135,12 +1137,13 @@ export function CalendarScrollView({ viewSwitch }: { viewSwitch?: ReactNode }) {
                         'h-auto min-w-0 flex-1 flex-col items-start justify-start whitespace-normal break-words p-1 text-left text-sm font-semibold hover:bg-transparent hover:underline',
                           task.status === 'completed' && 'line-through text-muted-foreground',
                         )}
-                      onClick={() => setAgendaTaskEdit(task)}
+                      onClick={event => {
+                        taskOpener.current = event.currentTarget
+                        setOpenedTask(task)
+                      }}
                       >
                       <span data-testid="calendar-agenda-task-title">{task.title}</span>
-                        {toggleTaskStatus.isPending && toggleTaskStatus.variables?.taskId === task.id ? (
-                          <span role="status" data-testid="calendar-agenda-task-pending" className="mt-1 block text-xs text-muted-foreground">Đang lưu…</span>
-                        ) : null}
+                        <TaskOutcomeBadge status={task.status} />
                         {movement.status('task', task.id) ? (
                           <span role="status" className="mt-1 block text-xs text-muted-foreground">{movement.status('task', task.id)?.message}</span>
                         ) : null}
@@ -1185,8 +1188,12 @@ export function CalendarScrollView({ viewSwitch }: { viewSwitch?: ReactNode }) {
                   annotationsByDay={annotationsByDayMap}
                   sourceColorOf={id => sourceById.get(id)?.color ?? null}
                   onSelect={openDay}
-                  previewDisabled={selectedDay !== null || agendaTaskEdit !== null}
-                  onToggleTask={(taskId, status) => toggleTaskStatus.mutate({ taskId, status })}
+                  previewDisabled={selectedDay !== null || openedTask !== null}
+                  onOpenTask={(task, opener) => {
+                    taskOpener.current = opener
+                    setOpenedTask(task)
+                  }}
+                  onRequestMove={requestCalendarMove}
                   onDrop={handleDropTask}
                   moveMessage={(kind, id) => movement.status(kind, id)?.message}
                 />
@@ -1231,34 +1238,35 @@ export function CalendarScrollView({ viewSwitch }: { viewSwitch?: ReactNode }) {
         onMoveTask={(item, destination) => movement.move(
           { kind: 'task', item, grabbedDay: scheduleDay(item) ?? '' }, destination, { allowPublicOffline: true },
         )}
-        onRequestMove={target => {
-          setSelectedDay(null)
-          setMoveTarget(target)
-        }}
+        onRequestMove={requestCalendarMove}
       />
 
-      {moveTarget ? <CalendarMoveDialog key={`${moveTarget.kind}:${moveTarget.item.id}:${moveTarget.grabbedDay}`}
-        target={moveTarget}
-        onClose={() => setMoveTarget(current => current === moveTarget ? null : current)}
-        onMove={day => movement.move(moveTarget, day)} /> : null}
-
-      <Dialog open={agendaTaskEdit !== null} onOpenChange={(next) => !next && setAgendaTaskEdit(null)}>
-        <DialogContent className="max-h-[85vh] overflow-y-auto sm:max-w-lg">
+      <Dialog open={Boolean(agendaTaskEdit)} onOpenChange={(next) => !next && setOpenedTask(null)}>
+        <DialogContent className="max-h-[85vh] overflow-y-auto sm:max-w-lg" onCloseAutoFocus={event => {
+          if (!taskOpener.current?.isConnected) return
+          event.preventDefault()
+          taskOpener.current.focus({preventScroll:true})
+        }}>
           <DialogHeader>
             <DialogTitle>Sửa · {agendaTaskEdit?.title}</DialogTitle>
             <DialogDescription>Cập nhật nội dung, ưu tiên, hạn hoặc chế độ riêng tư.</DialogDescription>
           </DialogHeader>
-          {agendaTaskEdit ? (
+          {agendaTaskEdit ? <>
+            <TaskStatusActions task={agendaTaskEdit} />
+            <CalendarTaskDateControls task={agendaTaskEdit}
+              anchorDay={calendarMode === 'agenda' ? agendaDay : undefined}
+              onRequestMove={(target, opener) => requestCalendarMove(target, opener, true)} />
             <TaskForm
+              key={agendaTaskEdit.id}
               initial={agendaTaskEdit}
               submitLabel="Lưu thay đổi"
               pending={editAgendaTask.isPending}
-              onSubmit={(payload) =>
-                editAgendaTask.mutate({ taskId: agendaTaskEdit.id, payload })
+              onSubmit={(_, calendarPatch) =>
+                editAgendaTask.mutate({ taskId: agendaTaskEdit.id, payload: calendarPatch })
               }
-              onCancel={() => setAgendaTaskEdit(null)}
+              onCancel={() => setOpenedTask(null)}
             />
-          ) : null}
+          </> : null}
           {editAgendaTask.isError ? (
             <p className="text-sm text-bad" role="alert">
               {importErrorMessage(editAgendaTask.error)}
@@ -1266,6 +1274,11 @@ export function CalendarScrollView({ viewSwitch }: { viewSwitch?: ReactNode }) {
           ) : null}
         </DialogContent>
       </Dialog>
+      {movePicker && moveTarget ? <CalendarMoveDialog key={`${moveTarget.kind}:${moveTarget.item.id}:${moveTarget.grabbedDay}:${moveTarget.kind==='task' ? moveTarget.intent : ''}`}
+        target={moveTarget}
+        opener={movePicker.opener}
+        onClose={() => setMovePicker(current => current === movePicker ? null : current)}
+        onMove={day => movement.move(moveTarget, day)} /> : null}
     </div>
   )
 }

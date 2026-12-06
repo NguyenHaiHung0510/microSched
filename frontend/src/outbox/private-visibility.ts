@@ -7,7 +7,8 @@ export const isPrivateCapableFamily = (key: QueryKey) => families.has(String(key
 const object = (value: unknown): value is Fields => !!value && typeof value === 'object' && !Array.isArray(value)
 
 /** RAM-only masking. This never widens the separate public disk-cache allowlist. */
-export function maskPrivateQueries(client: Pick<QueryClient, 'cancelQueries' | 'getQueryCache' | 'setQueryData' | 'removeQueries'>) {
+export function maskPrivateQueries(client: Pick<QueryClient, 'cancelQueries' | 'getQueryCache' | 'setQueryData' | 'removeQueries'>,
+  maskedTasks: ReadonlySet<string> = new Set()) {
   // The session request may itself be reporting 401; cancelling it here would
   // suppress the authoritative error and leave App waiting forever. Its private
   // response is already fenced by the sessionRequest visibility epoch.
@@ -29,8 +30,12 @@ export function maskPrivateQueries(client: Pick<QueryClient, 'cancelQueries' | '
     if (!isPrivateCapableFamily(key)) continue
     const data = query.state.data
     const isEntry = key[0] === 'tracker' && key[1] === 'entries'
+    const isTask = key[0] === 'tasks' || key[0] === 'calendar' && key[1] === 'tasks' ||
+      key[0] === 'reminders' && key[2] === 'task' && (key[1] === 'detail' || key[1] === 'source')
     const publicRow = (row: unknown) => object(row) && (isEntry
-      ? publicTrackers.has(String(row.tracker_id)) : row.is_private === false)
+      ? publicTrackers.has(String(row.tracker_id)) : row.is_private === false &&
+        (!isTask || !maskedTasks.has(String(key[0]==='reminders' ? key[3] : row.id))) &&
+        (row.source_kind!=='task' || !maskedTasks.has(String(row.source_id))))
     let safe: unknown
     if (Array.isArray(data)) safe = data.filter(publicRow).map(row => isEntry && object(row) ? withoutFunding(row) : row)
     else if (object(data) && Array.isArray(data.items)) {

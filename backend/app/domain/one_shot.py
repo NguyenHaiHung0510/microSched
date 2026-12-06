@@ -181,6 +181,8 @@ async def list_reminders(
         stmt = readable(stmt, model, auth)
         if source_kind == "event":
             stmt = stmt.where(CalendarEvent.is_hidden.is_(False))
+        if source_kind == "task" and section in {"active", "upcoming", "attention"}:
+            stmt = stmt.where(Task.terminal_outcome.is_(None))
         if source_id:
             stmt = stmt.where(model.id == source_id)
         if section == "active":

@@ -18,12 +18,16 @@ import {
 import { Textarea } from '@/components/ui/textarea'
 import { TaskTitleInput } from '@/TaskTitleInput'
 import { TaskTitleCombobox } from '@/TaskTitleCombobox'
+import { TaskChecklistList } from '@/TaskPreview'
 import {
   canSubmitTask,
+  isTaskOutcome,
+  sameTaskSchedule,
   type TaskDuePrecision,
   type TaskFormState,
   type TaskWritePayload,
   type TaskPriority,
+  type TaskStatus,
   taskInvalidationKey,
   taskPayload,
   transitionTaskDuePrecision,
@@ -46,6 +50,9 @@ type InitialTask = {
   due_precision: TaskDuePrecision
   due_on: string | null
   due_at: string | null
+  starts_on?: string | null
+  status?: TaskStatus
+  version?: number
   is_private: boolean
   items?: TaskItem[]
 }
@@ -371,7 +378,7 @@ export function TaskForm({
   initial?: InitialTask
   submitLabel: string
   pending: boolean
-  onSubmit: (payload: TaskWritePayload) => void
+  onSubmit: (payload: TaskWritePayload, calendarPatch: Partial<TaskWritePayload>) => void
   onCancel?: () => void
 }) {
   const taskId = initial?.id
@@ -380,10 +387,19 @@ export function TaskForm({
   const [title, setTitle] = useState(initial?.title ?? '')
   const [body, setBody] = useState(initial?.body_md ?? '')
   const [priority, setPriority] = useState<TaskPriority | ''>(initial?.priority ?? '')
-  const dueInitial = initialDue(initial)
+  const [dueInitial] = useState(() => initialDue(initial))
+  const [openedSchedule] = useState(() => ({
+    starts_on: initial?.starts_on ?? null,
+    due_precision: initial?.due_precision,
+    due_on: initial?.due_on,
+    due_at: initial?.due_at,
+    version: initial?.version,
+  }))
   const [duePrecision, setDuePrecision] = useState<TaskDuePrecision>(dueInitial.precision)
   const [dueOn, setDueOn] = useState(dueInitial.day)
   const [dueTime, setDueTime] = useState(dueInitial.time)
+  const [rangeMode, setRangeMode] = useState(Boolean(initial?.starts_on))
+  const [startsOn, setStartsOn] = useState(initial?.starts_on ?? '')
   const [isPrivate, setIsPrivate] = useState(initial?.is_private ?? false)
   useEffect(() => {
     const mask = () => { if (isPrivate) onCancel?.() }
@@ -434,7 +450,8 @@ export function TaskForm({
 
   function submit(event: FormEvent) {
     event.preventDefault()
-    if (pending || childPending) return
+    if (pending || childPending || (duePrecision !== 'none' && rangeMode && !startsOn)
+      || !canSubmitTask(title, pending, { duePrecision, dueOn, dueTime, startsOn: rangeMode ? startsOn : '' })) return
     const state: TaskFormState = {
       title,
       body,
@@ -442,14 +459,32 @@ export function TaskForm({
       duePrecision,
       dueOn,
       dueTime,
+      startsOn: duePrecision !== 'none' && rangeMode ? startsOn : initial?.starts_on ? '' : undefined,
       isPrivate,
     }
     const payload = taskPayload(state)
+    // The date and time inputs display minutes. Preserve a stored exact instant
+    // when only the beginning of a range or another field is edited.
+    if (duePrecision === 'datetime' && initial?.due_precision === 'datetime'
+      && dueOn === dueInitial.day && dueTime === dueInitial.time) payload.due_at = openedSchedule.due_at ?? null
+    if (initial && (isTaskOutcome(initial.status) || (payload.starts_on ?? null) !== openedSchedule.starts_on ||
+      openedSchedule.starts_on !== null && (payload.due_precision !== openedSchedule.due_precision ||
+        payload.due_on !== openedSchedule.due_on || payload.due_at !== openedSchedule.due_at))) {
+      payload.expected_version = openedSchedule.version
+    }
     if (!taskId) {
       const validDraftItems = draftItems.map((item) => item.trim()).filter(Boolean)
-      onSubmit({ ...payload, items: validDraftItems })
+      const create = { ...payload, items: validDraftItems }
+      onSubmit(create, create)
     } else {
-      onSubmit(payload)
+      const changedSchedule = !sameTaskSchedule(payload, openedSchedule)
+      // A picker can save a separate schedule while this text draft is open.
+      // Only send the form's dates when the user edited them in this form.
+      const calendarPatch = changedSchedule ? { ...payload, expected_version: openedSchedule.version } : {
+        title: payload.title, body_md: payload.body_md, priority: payload.priority, is_private: payload.is_private,
+        expected_version: payload.expected_version,
+      }
+      onSubmit(payload, calendarPatch)
     }
   }
 
@@ -463,7 +498,11 @@ export function TaskForm({
     setDuePrecision(schedule.duePrecision)
     setDueOn(schedule.dueOn)
     setDueTime(schedule.dueTime)
+    if (next === 'none') setRangeMode(false)
   }
+
+  const invalidRange = duePrecision !== 'none' && rangeMode && Boolean(startsOn && dueOn && startsOn > dueOn)
+  const rangeErrorId = useId()
 
   return (
     <form className="space-y-4" onSubmit={submit}>
@@ -535,18 +574,38 @@ export function TaskForm({
       </div>
 
       {duePrecision !== 'none' ? (
+        <>
+        <div className="flex flex-wrap gap-2" role="group" aria-label="Số ngày của task">
+          <Button type="button" variant={rangeMode ? 'outline' : 'selected'} aria-pressed={!rangeMode}
+            disabled={pending || childPending} onClick={() => setRangeMode(false)}>Một ngày</Button>
+          <Button type="button" variant={rangeMode ? 'selected' : 'outline'} aria-pressed={rangeMode}
+            disabled={pending || childPending} onClick={() => {
+              if (!startsOn) setStartsOn(dueOn)
+              setRangeMode(true)
+            }}>Khoảng ngày</Button>
+        </div>
         <div className="grid gap-4 sm:grid-cols-2">
+          {rangeMode ? <label className="block min-w-0 space-y-1.5 text-sm font-semibold">
+            <span>Từ ngày</span>
+            <Input type="date" required max={dueOn || undefined} value={startsOn}
+              className="h-11 min-w-0 bg-card" disabled={pending || childPending}
+              aria-invalid={invalidRange || undefined} aria-describedby={invalidRange ? rangeErrorId : undefined}
+              onChange={event => setStartsOn(event.target.value)} />
+          </label> : null}
           <label className="block space-y-1.5 text-sm font-semibold">
-            <span>Ngày</span>
-            <Input className="h-11 bg-card" type="date" value={dueOn} disabled={pending || childPending} onChange={(event) => setDueOn(event.target.value)} />
+            <span>{rangeMode ? 'Đến ngày' : 'Ngày'}</span>
+            <Input className="h-11 min-w-0 bg-card" type="date" required min={rangeMode ? startsOn || undefined : undefined}
+              value={dueOn} disabled={pending || childPending} onChange={(event) => setDueOn(event.target.value)} />
           </label>
           {duePrecision === 'datetime' ? (
             <label className="block space-y-1.5 text-sm font-semibold">
-              <span>Giờ</span>
+              <span>{rangeMode ? 'Giờ đến hạn' : 'Giờ'}</span>
               <Input className="h-11 bg-card" type="time" value={dueTime} disabled={pending || childPending} onChange={(event) => setDueTime(event.target.value)} />
             </label>
           ) : null}
         </div>
+        {invalidRange ? <p role="alert" id={rangeErrorId} className="text-sm text-bad">Ngày bắt đầu phải trước hoặc cùng ngày kết thúc.</p> : null}
+        </>
       ) : null}
       {duePrecision === 'datetime' && !dueTime ? (
         <p className="text-sm text-muted-foreground" role="status">Chọn giờ để lưu task có giờ.</p>
@@ -676,6 +735,14 @@ export function TaskForm({
             </div>
           </div>
         </div>
+      ) : isTaskOutcome(initial?.status) ? (
+        <section className="space-y-2">
+          <p className="text-sm font-semibold">Checklist</p>
+          {initial?.items?.length
+            ? <TaskChecklistList items={initial.items} />
+            : <p className="text-sm text-muted-foreground">Chưa có mục nhỏ.</p>}
+          <p className="text-sm text-muted-foreground">Mở lại task để sửa checklist hoặc xoá task.</p>
+        </section>
       ) : (
         <PersistedChecklistSection
           taskId={taskId}
@@ -696,11 +763,12 @@ export function TaskForm({
       </label>
 
      <div className="flex flex-wrap gap-2 pt-1">
-       {taskId && <ReminderButton kind="task" sourceId={taskId} />}
+       {taskId && (!initial?.status || initial.status === 'open') && <ReminderButton kind="task" sourceId={taskId} />}
        <Button
          size="lg"
          type="submit"
-         disabled={pending || childPending || !canSubmitTask(title, pending, { duePrecision, dueOn, dueTime })}
+         disabled={pending || childPending || (duePrecision !== 'none' && rangeMode && !startsOn) ||
+           !canSubmitTask(title, pending, { duePrecision, dueOn, dueTime, startsOn: rangeMode ? startsOn : '' })}
        >
          {pending ? 'Đang lưu…' : submitLabel}
        </Button>

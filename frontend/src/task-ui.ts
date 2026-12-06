@@ -1,9 +1,12 @@
 /** Pure task-form state rules kept testable without a browser runtime. */
 
-import { toVietnamDateTimeInput, vietnamInputToIso } from '@/calendar-ui'
+import { addVietnamDays, toVietnamDateTimeInput, vietnamInputToIso } from '@/calendar-ui'
 
-export type TaskStatus = 'open' | 'completed'
-export type TaskFilter = TaskStatus | 'all'
+export const taskOutcomes = ['skipped', 'partial', 'unsatisfactory'] as const
+export type TaskOutcome = typeof taskOutcomes[number]
+export type LegacyTaskStatus = 'open' | 'completed'
+export type TaskStatus = LegacyTaskStatus | TaskOutcome
+export type TaskFilter = LegacyTaskStatus | 'all' | 'closed'
 export type TaskPriority = 'p1' | 'p2' | 'p3'
 export type TaskDuePrecision = 'none' | 'date' | 'datetime'
 
@@ -11,6 +14,51 @@ export type TaskSchedule = {
   due_precision: TaskDuePrecision
   due_on: string | null
   due_at: string | null
+  starts_on?: string | null
+}
+
+export function subMilliseconds(instant: string): string {
+  return instant.match(/\.\d{3}(\d+)(?=Z|[+-])/i)?.[1].replace(/0+$/, '') ?? ''
+}
+
+export function sameTaskInstant(a: unknown, b: unknown): boolean {
+  return a === b || typeof a === 'string' && typeof b === 'string' &&
+    Date.parse(a) === Date.parse(b) && subMilliseconds(a) === subMilliseconds(b)
+}
+
+type ScheduleShape = Partial<Record<keyof TaskSchedule, unknown>>
+
+export function sameTaskSchedule(a: ScheduleShape, b: ScheduleShape): boolean {
+  return a.due_precision === b.due_precision && a.due_on === b.due_on &&
+    (a.starts_on ?? null) === (b.starts_on ?? null) && sameTaskInstant(a.due_at, b.due_at)
+}
+
+export type TaskLifecycle = {
+  id: string
+  title: string
+  status: TaskStatus
+  version?: number
+  status_transition_required?: boolean
+  closed_at?: string | null
+  is_private: boolean
+}
+
+export const taskOutcomeLabels: Record<TaskOutcome, string> = {
+  skipped: 'Không thực hiện',
+  partial: 'Hoàn thành một phần',
+  unsatisfactory: 'Kết quả chưa đạt',
+}
+
+export function isTaskOutcome(status: unknown): status is TaskOutcome {
+  return taskOutcomes.some(outcome => status === outcome)
+}
+
+export function matchesTaskStatus(status: unknown, filter: string): boolean {
+  return filter === 'all' || (filter === 'closed' ? isTaskOutcome(status) : status === filter)
+}
+
+export function taskReadPath(path: string): string {
+  return path + (path.includes('?') ? '&' : '?') + 'task_contract=2'
 }
 
 export type TaskFormState = {
@@ -20,6 +68,7 @@ export type TaskFormState = {
   duePrecision: TaskDuePrecision
   dueOn: string
   dueTime: string
+  startsOn?: string
   isPrivate: boolean
 }
 
@@ -29,6 +78,7 @@ export type TaskWritePayload = {
   priority: TaskPriority | null
   is_private: boolean
   items?: string[]
+  expected_version?: number
 } & TaskSchedule
 
 export type TaskPayload = TaskWritePayload & {
@@ -79,16 +129,20 @@ export function taskPayload(state: TaskFormState): TaskWritePayload {
     priority: state.priority || null,
     is_private: state.isPrivate,
     ...schedule,
+    ...(state.startsOn !== undefined && {
+      starts_on: state.duePrecision === 'none' ? null : state.startsOn || null,
+    }),
   }
 }
 
 export function canSubmitTask(
   title: string,
   pending: boolean,
-  schedule?: Pick<TaskFormState, 'duePrecision' | 'dueOn' | 'dueTime'>,
+  schedule?: Pick<TaskFormState, 'duePrecision' | 'dueOn' | 'dueTime' | 'startsOn'>,
 ): boolean {
   if (title.trim().length === 0 || pending) return false
   if (!schedule) return true
+  if (schedule.duePrecision !== 'none' && schedule.startsOn && schedule.startsOn > schedule.dueOn) return false
   if (schedule.duePrecision === 'date') return schedule.dueOn.length > 0
   if (schedule.duePrecision === 'datetime') {
     return schedule.dueOn.length > 0 && schedule.dueTime.length > 0
@@ -117,6 +171,16 @@ export function scheduleDay(schedule: TaskSchedule): string | null {
   return null
 }
 
+export function taskDateRange(schedule: TaskSchedule): { starts_on: string; ends_on: string } | null {
+  const end = scheduleDay(schedule)
+  return end ? { starts_on: schedule.starts_on ?? end, ends_on: end } : null
+}
+
+export function taskTouchesDays(schedule: TaskSchedule, first: string, last: string): boolean {
+  const range = taskDateRange(schedule)
+  return range !== null && range.starts_on <= last && range.ends_on >= first
+}
+
 export function isTaskScheduleOverdue(
   schedule: TaskSchedule,
   now: Date = new Date(),
@@ -133,16 +197,27 @@ export function rescheduleTaskSchedule(
   schedule: TaskSchedule,
   targetDay: string,
 ): TaskSchedule {
+  const oldDay = scheduleDay(schedule)
+  const starts_on = schedule.starts_on && oldDay
+    ? addVietnamDays(schedule.starts_on, dayOffset(oldDay, targetDay)) : schedule.starts_on
   if (schedule.due_precision === 'datetime' && schedule.due_at) {
     const local = toVietnamDateTimeInput(schedule.due_at)
-    const time = local.split('T')[1]
+    const instant = new Date(schedule.due_at)
+    const seconds = String(instant.getUTCSeconds()).padStart(2, '0')
+    const fraction = schedule.due_at.match(/T\d{2}:\d{2}:\d{2}(\.\d+)/)?.[1] ?? ''
+    const time = `${local.split('T')[1]}:${seconds}${fraction}`
     return {
       due_precision: 'datetime',
       due_on: null,
       due_at: vietnamInputToIso(`${targetDay}T${time}`),
+      ...(starts_on !== undefined && { starts_on }),
     }
   }
-  return { due_precision: 'date', due_on: targetDay, due_at: null }
+  return { due_precision: 'date', due_on: targetDay, due_at: null, ...(starts_on !== undefined && { starts_on }) }
+}
+
+export function dayOffset(from: string, to: string): number {
+  return (Date.parse(`${to}T00:00:00Z`) - Date.parse(`${from}T00:00:00Z`)) / 86_400_000
 }
 
 export function compareTaskScheduleKey<T extends TaskSchedule & {
@@ -177,6 +252,6 @@ export function compareTaskScheduleKey<T extends TaskSchedule & {
   return createdOrder || left.id.localeCompare(right.id)
 }
 
-export function toggledStatus(completed: boolean): TaskStatus {
+export function toggledStatus(completed: boolean): LegacyTaskStatus {
   return completed ? 'completed' : 'open'
 }

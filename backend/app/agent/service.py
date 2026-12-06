@@ -148,7 +148,7 @@ from app.agent.working_context import (
 from app.core.db import get_engine, get_sessionmaker
 from app.core.settings import Settings, get_settings
 from app.domain.models import AuditLog, AuthSession, Task
-from app.domain.tasks import TaskCreate, TaskStore
+from app.domain.tasks import TaskCreate, TaskStore, task_read_status
 from app.web.deps import CRON_TIMER_RELOAD_INFO_KEY
 
 POLICY_VERSION = "mimi-standard-task-create.v1"
@@ -2007,9 +2007,10 @@ async def list_standard_tasks(
         {
             "id": row.id,
             "title": row.title,
-            "status": row.status,
+            "status": task_read_status(row),
             "priority": row.priority,
             "due_precision": row.due_precision or ("datetime" if row.due_at else "none"),
+            "starts_on": row.starts_on,
             "due_on": row.due_on,
             "due_at": row.due_at,
             "source_version": row.updated_at,
@@ -5760,6 +5761,7 @@ async def _confirm_collection(
         if error.status_code == 409 and error.detail in {
             "task_collection_source_stale",
             "task_collection_reserved_id_exists",
+            "task_collection_status_requires_task_screen",
             "task_reminder_preview_occurrence_expired",
         }:
             await invalidate(str(error.detail))

@@ -4,12 +4,13 @@ import { toast } from 'sonner'
 import { importErrorMessage } from '@/calendar-ui'
 import {
   assertCalendarMoveAccess, executeCalendarMove, planCalendarMove, reconcileCalendarMove,
-  taskMoveHasOutboxWork, type CalendarMoveTarget,
+  taskDuplicateHasOutboxWork, taskMoveHasOutboxWork, type CalendarMoveTarget,
 } from '@/calendar-move'
 import { createCalendarMoveQueue } from '@/calendar-move-queue'
 import { registerInSessionDraft } from '@/draft-baselines'
 import { getSnapshot, subscribe, unlocked } from '@/outbox/core'
 import { reminderKey } from '@/reminder-ui'
+import { uuidv7 } from '@/lib/uuidv7'
 
 const queues = new WeakMap<QueryClient, ReturnType<typeof createCalendarMoveQueue>>()
 
@@ -29,8 +30,8 @@ function queueFor(client: QueryClient) {
       }
       void client.invalidateQueries({ queryKey: reminderKey })
     },
-    saved: undo => {
-      if (!undo) { toast('Đã xác minh ngày đã lưu'); return }
+    saved: (undo, copied) => {
+      if (!undo) { toast(copied ? 'Đã nhân bản task' : 'Đã xác minh ngày đã lưu'); return }
       const toastId = toast('Đã chuyển ngày', {
         duration: 8000,
         action: { label: 'Hoàn tác', onClick: undo.run },
@@ -73,13 +74,17 @@ export function useCalendarMove() {
   const queue = queueFor(useQueryClient())
   useSyncExternalStore(queue.subscribe, queue.getRevision, () => 0)
   return {
-    status: queue.status,
+    status(kind: CalendarMoveTarget['kind'], id: string) {
+      return queue.status(kind,id) ?? (kind==='task' && taskDuplicateHasOutboxWork(id)
+        ? { message: 'Bản sao đang chờ đồng bộ', canCheck: false } : undefined)
+    },
     check: queue.check,
     dismiss: queue.dismiss,
     pending: queue.pending(),
     async move(target: CalendarMoveTarget, day: string, { allowPublicOffline = false } = {}) {
       const principal = assertCalendarMoveAccess(target.item.is_private, undefined, allowPublicOffline)
-      const operation = planCalendarMove(target, day)
+      const copyId = target.kind === 'task' && target.intent === 'copy' ? uuidv7() : undefined
+      const operation = planCalendarMove(target, day, copyId)
       await queue.submit(operation.kind === 'task' && allowPublicOffline
         ? { ...operation, allowPublicOffline: true }
         : operation, principal)

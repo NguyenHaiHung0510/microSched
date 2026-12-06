@@ -1,11 +1,12 @@
 """Authenticated task and nested checklist HTTP endpoints."""
 
 from datetime import UTC, datetime, time, timedelta, timezone
-from typing import Annotated
+from typing import Annotated, Literal
 from uuid import UUID
 from zoneinfo import ZoneInfo, ZoneInfoNotFoundError
 
-from fastapi import APIRouter, Depends, HTTPException, Query, Response, status
+from fastapi import APIRouter, Depends, Header, HTTPException, Query, Response, status
+from pydantic_core import PydanticCustomError
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -13,8 +14,8 @@ from app.domain.models import AuthSession
 from app.domain.tasks import (
     InvalidTaskCursor,
     PrivateWriteLocked,
+    ScheduledTaskCreate,
     TaskBucket,
-    TaskCreate,
     TaskIdConflict,
     TaskItemCreate,
     TaskItemRead,
@@ -26,7 +27,9 @@ from app.domain.tasks import (
     TaskStore,
     TaskTimeline,
     TaskTitleSuggestion,
+    TaskTransition,
     TaskUpdate,
+    TaskWriteConflict,
 )
 from app.web.deps import get_session, require_outbox_session
 
@@ -40,8 +43,11 @@ except ZoneInfoNotFoundError:
     # making every backend import fail in that environment.
     VIETNAM_TZ = timezone(timedelta(hours=7))
 
-Database = Annotated[AsyncSession, Depends(get_session)]
+# Finish the transaction before a Task mutation can ACK on the wire.
+Database = Annotated[AsyncSession, Depends(get_session, scope="function")]
 CurrentSession = Annotated[AuthSession, Depends(require_outbox_session)]
+TaskContract = Literal["1", "2"]
+TaskWriteVersion = Annotated[int | None, Header(alias="X-MicroSched-Task-Version", ge=1)]
 
 
 def _not_found() -> HTTPException:
@@ -56,6 +62,14 @@ def _private_locked() -> HTTPException:
     )
 
 
+def _write_conflict(error: TaskWriteConflict) -> HTTPException:
+    return HTTPException(
+        status_code=status.HTTP_409_CONFLICT,
+        detail=str(error),
+        headers={"X-MicroSched-Error-Code": error.code},
+    )
+
+
 @router.get("/tasks", response_model=dict[str, object])
 async def list_tasks(
     db: Database,
@@ -66,6 +80,7 @@ async def list_tasks(
     from_value: str | None = Query(default=None, alias="from"),
     to_value: str | None = Query(default=None, alias="to"),
     bucket: TaskBucket = Query(default="dated"),
+    task_contract: TaskContract = "1",
 ) -> dict[str, object]:
     """List tasks through the bounded cursor/range contract."""
     try:
@@ -80,6 +95,7 @@ async def list_tasks(
             bucket=bucket,
             limit=limit,
             cursor=cursor,
+            include_outcomes=task_contract == "2",
         )
     except (InvalidTaskCursor, ValueError) as error:
         raise HTTPException(status_code=422, detail="Invalid or expired task cursor") from error
@@ -116,6 +132,7 @@ async def timeline_tasks(
     from_value: str | None = Query(default=None, alias="from"),
     to_value: str | None = Query(default=None, alias="to"),
     limit: int = Query(default=50, ge=1, le=100),
+    task_contract: TaskContract = "1",
 ) -> TaskTimeline:
     """Return the seven-day/overdue/undated aggregate wave for TaskScreen."""
     try:
@@ -136,6 +153,7 @@ async def timeline_tasks(
             from_instant=from_instant,
             to_instant=to_instant,
             limit=limit,
+            include_outcomes=task_contract == "2",
         )
     except (InvalidTaskCursor, ValueError) as error:
         raise HTTPException(status_code=422, detail="Invalid timeline range") from error
@@ -143,11 +161,15 @@ async def timeline_tasks(
 
 @router.post("/tasks", response_model=TaskRead, status_code=status.HTTP_201_CREATED)
 async def create_task(
-    payload: TaskCreate, db: Database, session: CurrentSession, response: Response
+    payload: ScheduledTaskCreate,
+    db: Database,
+    session: CurrentSession,
+    response: Response,
+    task_contract: TaskContract = "1",
 ) -> TaskRead | Response:
     """Create a task and initial checklist in one request transaction."""
     try:
-        task = await store.create(db, session, payload)
+        task = await store.create(db, session, payload, include_outcomes=task_contract == "2")
     except TaskIdConflict, IntegrityError:
         await db.rollback()
         return Response(status_code=status.HTTP_409_CONFLICT)
@@ -167,9 +189,11 @@ async def task_title_suggestions(
 
 
 @router.get("/tasks/{task_id}", response_model=TaskRead)
-async def read_task(task_id: UUID, db: Database, session: CurrentSession) -> TaskRead:
+async def read_task(
+    task_id: UUID, db: Database, session: CurrentSession, task_contract: TaskContract = "1"
+) -> TaskRead:
     """Read one visible task."""
-    task = await store.get(db, session, task_id)
+    task = await store.get(db, session, task_id, include_outcomes=task_contract == "2")
     if task is None:
         raise _not_found()
     return task
@@ -184,6 +208,26 @@ async def update_task(
         task = await store.update(db, session, task_id, payload)
     except PrivateWriteLocked as error:
         raise _private_locked() from error
+    except TaskWriteConflict as error:
+        raise _write_conflict(error) from error
+    except PydanticCustomError as error:
+        raise HTTPException(
+            status_code=422,
+            detail=[{"type": error.type, "loc": ["body", "starts_on"], "msg": str(error)}],
+        ) from error
+    if task is None:
+        raise _not_found()
+    return task
+
+
+@router.post("/tasks/{task_id}/transition", response_model=TaskRead)
+async def transition_task(
+    task_id: UUID, payload: TaskTransition, db: Database, session: CurrentSession
+) -> TaskRead:
+    try:
+        task = await store.transition(db, session, task_id, payload)
+    except TaskWriteConflict as error:
+        raise _write_conflict(error) from error
     if task is None:
         raise _not_found()
     return task
@@ -199,7 +243,7 @@ async def update_task_schedule(
             db,
             session,
             task_id,
-            TaskUpdate(**payload.model_dump(exclude={"expected_schedule"})),
+            TaskUpdate(**payload.model_dump(exclude={"expected_schedule"}, exclude_unset=True)),
             expected_schedule=payload.expected_schedule,
         )
     except TaskScheduleConflict as error:
@@ -213,6 +257,8 @@ async def update_task_schedule(
             detail="Lịch đã thay đổi. Mở lại việc trước khi chuyển ngày.",
             headers={"X-MicroSched-Error-Code": code},
         ) from error
+    except TaskWriteConflict as error:
+        raise _write_conflict(error) from error
     except PrivateWriteLocked as error:
         raise _private_locked() from error
     if task is None:
@@ -221,9 +267,15 @@ async def update_task_schedule(
 
 
 @router.delete("/tasks/{task_id}", status_code=status.HTTP_204_NO_CONTENT)
-async def delete_task(task_id: UUID, db: Database, session: CurrentSession) -> Response:
+async def delete_task(
+    task_id: UUID, db: Database, session: CurrentSession, expected_version: TaskWriteVersion = None
+) -> Response:
     """Soft-delete one visible task."""
-    if not await store.soft_delete(db, session, task_id):
+    try:
+        deleted = await store.soft_delete(db, session, task_id, expected_version=expected_version)
+    except TaskWriteConflict as error:
+        raise _write_conflict(error) from error
+    if not deleted:
         error = _not_found()
         if await store.deleted_task_visible(db, session, task_id):
             error.headers = {"X-MicroSched-Error-Code": "TASK_ALREADY_DELETED"}
@@ -262,12 +314,17 @@ async def create_task_item(
     db: Database,
     session: CurrentSession,
     response: Response,
+    expected_version: TaskWriteVersion = None,
 ) -> TaskItemRead | Response:
     """Append a checklist item through its visible, locked parent."""
     try:
-        item = await store.add_item(db, session, task_id, payload)
+        item = await store.add_item(
+            db, session, task_id, payload, expected_version=expected_version
+        )
     except TaskIdConflict:
         return Response(status_code=status.HTTP_409_CONFLICT)
+    except TaskWriteConflict as error:
+        raise _write_conflict(error) from error
     if item is None:
         raise _not_found()
     response.status_code = status.HTTP_201_CREATED if item.created else status.HTTP_200_OK
@@ -281,10 +338,15 @@ async def update_task_item(
     payload: TaskItemUpdate,
     db: Database,
     session: CurrentSession,
+    expected_version: TaskWriteVersion = None,
 ) -> TaskItemRead:
     """Patch a checklist item without allowing reparenting."""
     try:
-        item = await store.update_item(db, session, task_id, item_id, payload)
+        item = await store.update_item(
+            db, session, task_id, item_id, payload, expected_version=expected_version
+        )
+    except TaskWriteConflict as error:
+        raise _write_conflict(error) from error
     except ValueError as error:
         raise HTTPException(
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY, detail=str(error)
@@ -296,10 +358,20 @@ async def update_task_item(
 
 @router.delete("/tasks/{task_id}/items/{item_id}", status_code=status.HTTP_204_NO_CONTENT)
 async def delete_task_item(
-    task_id: UUID, item_id: UUID, db: Database, session: CurrentSession
+    task_id: UUID,
+    item_id: UUID,
+    db: Database,
+    session: CurrentSession,
+    expected_version: TaskWriteVersion = None,
 ) -> Response:
     """Delete a checklist item through its visible, locked parent."""
-    if not await store.delete_item(db, session, task_id, item_id):
+    try:
+        deleted = await store.delete_item(
+            db, session, task_id, item_id, expected_version=expected_version
+        )
+    except TaskWriteConflict as error:
+        raise _write_conflict(error) from error
+    if not deleted:
         error = _not_found()
         if await store.deleted_item_visible(db, session, task_id, item_id):
             error.headers = {"X-MicroSched-Error-Code": "TASK_ITEM_ALREADY_DELETED"}

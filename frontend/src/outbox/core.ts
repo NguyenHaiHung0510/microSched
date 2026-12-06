@@ -9,8 +9,10 @@ import { maskPrivateQueries } from './private-visibility'
 import { purgeMimiSession } from '../mimi-session-boundary'
 import { fundingReference, needsFunding, withoutFunding } from './funding'
 import { isTaskTitleSuggestionsQuery, TITLE_SUGGESTIONS_KEY } from '@/task-title-suggestions'
+import { duplicateSource, needsTaskContract, taskConflictMessage, taskContractAck, taskScheduleReached, unsupportedCommandReason } from './task-contract'
+import { isTaskOutcome, taskReadPath } from '@/task-ui'
 
-type Context = {principal:string;verified:boolean;expires:number;privateUntil:number}
+type Context = {principal:string;verified:boolean;expires:number;privateUntil:number;taskContractVersion?:number;taskOutcomesEnabled?:boolean}
 export type Snapshot = {rows:Command[];context:Context;error:string;capability:string;reconciling:string[];revision:number;admitting:number;authRequired:boolean}
 let context:Context = {principal:'',verified:false,expires:0,privateUntil:0}
 let snapshot:Snapshot = {rows:[],context,error:'',capability:'Đang kiểm tra',reconciling:[],revision:0,admitting:0,authRequired:false}
@@ -23,10 +25,11 @@ let legacy = false, channel:BroadcastChannel | undefined
 let fundingCapable = false
 const listeners = new Set<() => void>()
 const confirmed = new Map<string,Fields>()
+const privateTaskVersions = new Map<string,number>()
 const cancelled = new Map<string,Command[]>()
 let admitting = 0
 const reconciling = new Map<string,Command[]>()
-const calendarScheduleAcks = new Map<string, (updatedAt: string) => void>()
+const calendarScheduleAcks = new Map<string, (updatedAt: string, version: number) => void>()
 export const getSnapshot = () => snapshot
 export const subscribe = (fn:() => void) => { listeners.add(fn); return () => listeners.delete(fn) }
 export const unlocked = () => context.privateUntil > Date.now()
@@ -59,7 +62,20 @@ function remember(value:unknown) {
     const entry = 'tracker_id' in row && 'occurred_at' in row
     if (task || tracker || entry) {
       const hidden = row.is_private === true || entry && confirmed.get('tracker:'+row.tracker_id)?.is_private !== false
-      if (!hidden || unlocked()) confirmed.set((task?'task:':tracker?'tracker:':'entry:')+row.id,row)
+      const key = (task?'task:':tracker?'tracker:':'entry:')+row.id
+      const previous = confirmed.get(key)
+      const lastPrivateVersion = privateTaskVersions.get(row.id)
+      if (task) {
+        if (typeof previous?.version === 'number' &&
+          (typeof row.version !== 'number' || row.version < previous.version)) return
+        if (lastPrivateVersion !== undefined &&
+          (typeof row.version !== 'number' || row.version < lastPrivateVersion ||
+            row.is_private === false && row.version === lastPrivateVersion)) return
+        if (row.is_private === true && typeof row.version === 'number') privateTaskVersions.set(row.id,row.version)
+        if (row.is_private === false && lastPrivateVersion !== undefined) privateTaskVersions.delete(row.id)
+      }
+      if (!hidden || unlocked()) confirmed.set(key,row)
+      else if (task) confirmed.delete(key)
       if (task && Array.isArray(row.items) && (!hidden || unlocked()))
         for (const child of row.items as Fields[]) confirmed.set('item:'+child.id,{...child,task_id:row.id})
     }
@@ -70,6 +86,14 @@ export function cancelledParent(id:string):string|undefined { return cancelled.g
 export function known(type:'task'|'tracker'|'entry'|'item',id:string):Fields | undefined {
   return confirmed.get(type+':'+id)
 }
+export function maskedTaskIds(): Set<string> {
+  const masked = new Set(privateTaskVersions.keys())
+  if (unlocked()) return masked
+  for (const row of snapshot.rows)
+    if (row.principal===context.principal && row.kind==='task.update' && row.state!=='rejected' && !row.invalid &&
+      (JSON.parse(row.payload) as Fields).is_private===true) masked.add(row.entity)
+  return masked
+}
 export function effectivePrivate(row:Pick<Command,'kind'|'parent'|'requires_private'> & Partial<Pick<Command,'payload'>>):boolean {
   const parent = known(row.kind.startsWith('entry.')?'tracker':'task',row.parent)
   const pendingParent = snapshot.rows.find(r => r.kind==='task.create' && r.entity===row.parent && r.principal===context.principal)
@@ -79,9 +103,9 @@ export function effectivePrivate(row:Pick<Command,'kind'|'parent'|'requires_priv
   const sourceParent = known('tracker',String(source?.tracker_id??sourceCreate?.parent??''))
   return row.requires_private || Boolean(ref && sourceParent?.is_private !== false) || (parent ? parent.is_private !== false : row.kind==='task.create' ? false : !pendingParent)
 }
-export function visibleCommands():Command[] {
-  return [...snapshot.rows,...[...reconciling.values()].flat()].filter(row =>
-    !row.invalid && row.state!=='held' && row.principal === context.principal && (!effectivePrivate(row) || unlocked()))
+export function visibleCommands(state = snapshot):Command[] {
+  return [...state.rows,...[...reconciling.values()].flat()].filter(row =>
+    !row.invalid && row.state!=='held' && row.principal === state.context.principal && (!effectivePrivate(row) || unlocked()))
 }
 export function lockLocal(broadcast = true) {
   privateEpoch++
@@ -91,7 +115,7 @@ export function lockLocal(broadcast = true) {
     (!key.startsWith('entry:') || confirmed.get('tracker:'+row.tracker_id)?.is_private !== false)) confirmed.delete(key)
   for (const [key,row] of confirmed) if (key.startsWith('entry:')) confirmed.set(key,withoutFunding(row))
   for (const [aggregate,rows] of reconciling) if (rows.some(effectivePrivate)) reconciling.delete(aggregate)
-  if (client) maskPrivateQueries(client)
+  if (client) maskPrivateQueries(client,maskedTaskIds())
   window.dispatchEvent(new Event('microsched:visibility'))
   void purgePublicCache(true).catch(() => {})
   if (broadcast) channel?.postMessage({type:'lock',pending:lockRequested})
@@ -109,11 +133,12 @@ export async function bindSession(session:BootstrapSession, expectedEpoch = auth
   if (!session.offline_bootstrap) await saveBootstrap(session,() => expectedEpoch===authEpoch).catch(() => {})
   if(expectedEpoch !== authEpoch) throw new UnauthenticatedError('Session generation changed')
   if (previous && previous !== principal) {
-    confirmed.clear(); cancelled.clear(); reconciling.clear()
+    confirmed.clear(); privateTaskVersions.clear(); cancelled.clear(); reconciling.clear()
     client?.removeQueries({predicate:q => q.queryKey[0]!=='session'})
   }
   context = {principal,verified:!session.offline_bootstrap,expires:Date.parse(session.expires_at),
-    privateUntil:session.offline_bootstrap || lockRequested || expectedPrivateEpoch!==privateEpoch?0:Date.parse(session.private_until??'')||0}
+    privateUntil:session.offline_bootstrap || lockRequested || expectedPrivateEpoch!==privateEpoch?0:Date.parse(session.private_until??'')||0,
+    taskContractVersion:session.task_contract_version,taskOutcomesEnabled:session.task_outcomes_enabled}
   if(context.verified)authHeld=false
   if(!unlocked())context.privateUntil=0
   clearTimeout(privateTimer)
@@ -143,7 +168,7 @@ export async function logoutBoundary() {
   if (client) purgeMimiSession(client)
   authEpoch++;authHeld=true
   context = {principal:'',verified:false,expires:0,privateUntil:0}
-  confirmed.clear();cancelled.clear();reconciling.clear();lockLocal();publish({authRequired:true});await purgePublicCache().catch(() => {})
+  confirmed.clear();privateTaskVersions.clear();cancelled.clear();reconciling.clear();lockLocal();publish({authRequired:true});await purgePublicCache().catch(() => {})
 }
 async function inspectLegacy():Promise<boolean> {
   const names = await indexedDB.databases()
@@ -168,7 +193,7 @@ export async function startOutbox(queryClient:QueryClient):Promise<void> {
         if (event.data?.type === 'principal' && event.data.principal!==context.principal) {
           if (client) purgeMimiSession(client)
           authEpoch++;generation++;capable=false;context.verified=false;authHeld=true
-          lockLocal(false);confirmed.clear();cancelled.clear()
+          lockLocal(false);confirmed.clear();privateTaskVersions.clear();cancelled.clear()
           client?.removeQueries({predicate:q => q.queryKey[0]!=='session'})
           void client?.invalidateQueries({queryKey:['session']})
           publish({capability:'Phiên đã đổi; cần xác minh',authRequired:true})
@@ -207,7 +232,7 @@ function createdEntities(row:Command):string[] {
   return [row.entity,...(row.kind==='task.create'?body.item_ids as string[]:[])]
 }
 export async function admitCalendarTaskSchedule(
-  taskId: string, body: Fields, acknowledged: (updatedAt: string) => void,
+  taskId: string, body: Fields, acknowledged: (updatedAt: string, version: number) => void,
 ): Promise<() => void> {
   const id = uuidv7()
   calendarScheduleAcks.set(id, acknowledged)
@@ -221,7 +246,10 @@ export async function admitCalendarTaskSchedule(
   }
 }
 
-export async function admit(kind:Kind,entity:string,parent:string,body:Fields,id = uuidv7()):Promise<Command> {
+export async function admit(
+  kind:Kind,entity:string,parent:string,body:Fields,
+  id = kind==='task.transition' ? String(body.operation_id) : uuidv7(),
+):Promise<Command> {
   admitting++;publish({admitting})
   try { return await admitIntent(kind,entity,parent,body,id) }
   catch(error) { throw error instanceof ApiError ? error : new ApiError(0,error instanceof Error&&error.name==='Error'?error.message:'Chưa lưu được vào bộ nhớ cục bộ. Nội dung vẫn được giữ; hãy thử lại.') }
@@ -240,6 +268,13 @@ async function admitIntent(kind:Kind,entity:string,parent:string,body:Fields,id:
     await db.transaction('rw',db.rows,async () => {
       if (context.principal!==owner) throw new Error('Phiên đã đổi')
       const all = (await db.rows.where('principal').equals(owner).toArray()).sort(byOrder)
+      const related = all.filter(row => row.aggregate===aggregate)
+      if (typeof body.copy_from==='string' && all.some(row => duplicateSource(row)===body.copy_from))
+        throw new Error('Bản sao của task này còn chờ đồng bộ. Kiểm tra hàng đợi trước khi nhân bản tiếp.')
+      if ((kind==='task.transition' && (related.length || reconciling.has(aggregate))) ||
+        related.some(row => row.kind==='task.transition' || kind==='task.update' && 'status' in body &&
+          row.kind==='task.update' && 'status' in JSON.parse(row.payload)))
+        throw new Error('Task còn thay đổi đang chờ. Kiểm tra trước khi thực hiện tiếp.')
       const root = all.find(r => r.kind.endsWith('.create') && createdEntities(r).includes(entity))
       const undoTarget = kind.endsWith('.delete') ? root : kind.endsWith('.restore')
         ? [...all].reverse().find(r => r.entity===entity && r.kind.endsWith('.delete')) : undefined
@@ -362,8 +397,14 @@ async function hold(row:Command,reason:string,state:Command['state']='held') {
 async function reconcile(row:Command,response:unknown,owner:string,privateAllowed:boolean) {
   if (context.principal!==owner || effectivePrivate(row) && (!privateAllowed || !unlocked())) return
   remember(response)
-  const prior = reconciling.get(row.aggregate)??[]
-  reconciling.set(row.aggregate,[...new Map([...prior,row].map(r => [r.id,r])).values()]); publish()
+  const hasCanonicalTask = row.kind.startsWith('task.') && Boolean(response && typeof response==='object' &&
+    'due_precision' in response && 'items' in response && 'version' in response)
+  if (hasCanonicalTask) reconciling.delete(row.aggregate)
+  else {
+    const prior = reconciling.get(row.aggregate)??[]
+    reconciling.set(row.aggregate,[...new Map([...prior,row].map(r => [r.id,r])).values()])
+  }
+  publish()
   // No speculative canonical cache merge: projection remains in RAM until a fresh response.
   const prefix = row.kind.startsWith('entry.')?'tracker':'tasks'
   // Suggestions must become stale immediately (a title may now be Private), but
@@ -374,13 +415,15 @@ async function reconcile(row:Command,response:unknown,owner:string,privateAllowe
     // Cancel synchronously so its pre-ACK result cannot make Private titles fresh.
     void client.cancelQueries(suggestions)
     void client.invalidateQueries(suggestions)
+    void client.invalidateQueries({queryKey:['reminders']})
   }
   const required = (q:{queryKey:readonly unknown[]}) =>
     (q.queryKey[0]===prefix || prefix==='tasks' && q.queryKey[0]==='calendar') &&
     !isTaskTitleSuggestionsQuery(q.queryKey)
   const active = client?.getQueryCache().findAll({predicate:q => required(q) && q.isActive()})
   await client?.invalidateQueries({predicate:required})
-  if (context.principal===owner && active?.length && active.every(q => q.state.status==='success' && !q.state.isInvalidated)) {
+  if (context.principal===owner && (prefix==='tasks' && Boolean(response) ||
+    !active?.length || active.every(q => q.state.status==='success' && !q.state.isInvalidated))) {
     reconciling.delete(row.aggregate);publish()
   }
 }
@@ -396,6 +439,14 @@ export async function flush():Promise<void> {
       const notBefore=Math.max(0,...current.map(r => r.transport_until??0))
       if(notBefore>Date.now()){schedule(notBefore);return}
       if(!await capability())return
+      // An older open bundle can hold a valid new envelope before this bundle
+      // takes the existing cross-tab flush lock. Only recover that exact case.
+      for (const row of current) {
+        if (row.state !== 'held' || row.reason !== unsupportedCommandReason ||
+          (row.kind !== 'task.schedule' && !needsTaskContract(row))) continue
+        try { await decode(row) } catch { continue }
+        await db.rows.update(row.operation_id!,{state:row.attempted?'unknown':'pending',reason:''})
+      }
       while (navigator.onLine && context.verified && capable) {
         const owner = context.principal
         const all = (await db.rows.toArray()).sort(byOrder)
@@ -404,16 +455,18 @@ export async function flush():Promise<void> {
         const ids = new Set(all.map(r => r.id))
         const row = all.find(r => r.principal===owner && r.state!=='rejected' && r.state!=='held' &&
           (!needsFunding(r) || fundingCapable) &&
+          (!needsTaskContract(r) || context.taskContractVersion===2) &&
           (!r.predecessor || !ids.has(r.predecessor)) && (!r.dependency || !ids.has(r.dependency)) &&
           r.next_due<=Date.now() && (!effectivePrivate(r) || unlocked()))
         if (!row) {
           if (!fundingCapable && all.some(needsFunding)) publish({capability:'Máy chủ chưa hỗ trợ nguồn thu; đang giữ khoản chi. Thử đồng bộ lại sau khi cập nhật.'})
+          if (context.taskContractVersion!==2 && all.some(r => r.principal===owner && needsTaskContract(r))) publish({capability:'Máy chủ chưa hỗ trợ khoảng ngày và kết quả Task. Thay đổi đang được giữ.'})
           const due = all.filter(r => r.principal===owner && r.next_due>Date.now() && r.state!=='held' && r.state!=='rejected').map(r => r.next_due)
           if (due.length) schedule(Math.min(...due))
           break
         }
         let body:Fields
-        try { body=await decode(row) } catch { await hold(row,'Định dạng/toàn vẹn chưa được hỗ trợ');await changed();continue }
+        try { body=await decode(row) } catch { await hold(row,unsupportedCommandReason);await changed();continue }
         if (row.expires_at<=Date.now()) { await hold(row,'Lệnh hết hạn; cần đối chiếu, không tự xoá');await changed();continue }
         const claim = await db.transaction('rw',db.rows,async () => {
           const current = await db.rows.get(row.operation_id!)
@@ -424,39 +477,81 @@ export async function flush():Promise<void> {
         if (!claim) continue
         await refresh()
         try {
+          const sentVisibility = privateEpoch
           const target = route(row)
-          const response = await apiRequest<unknown>(target.path,{method:target.method,
-            headers:{'X-MicroSched-Outbox-Principal':row.principal,'X-MicroSched-Outbox-Protocol':'1'},
-            ...(Object.keys(body).length?{body:row.payload}:{})})
-          const privateAllowed = unlocked()
+          const taskV2 = needsTaskContract(row)
+          const wire = { ...body }
+          delete wire.copy_from
+          const path = row.kind==='task.create' && taskV2 ? taskReadPath(target.path) : target.path
+          let response: unknown
+          let writeAck = true
+          try {
+            response = await apiRequest<unknown>(path,{method:target.method,
+              headers:{'X-MicroSched-Outbox-Principal':row.principal,'X-MicroSched-Outbox-Protocol':taskV2?'2':'1'},
+              ...(Object.keys(body).length?{body:'copy_from' in body ? canonical(wire) : row.payload}:{})})
+          } catch (error) {
+            if (row.kind!=='task.schedule' || !(error instanceof ApiError) || error.status!==409 ||
+              error.headers.get('X-MicroSched-Error-Code')==='OUTBOX_PROTOCOL_UNSUPPORTED') throw error
+            // The prior PATCH may have committed without an ACK. Compare the
+            // current schedule, and never attribute this read to our write.
+            const requireReadAccess = () => {
+              if (context.principal!==owner || !context.verified || sentVisibility!==privateEpoch ||
+                effectivePrivate(row) && !unlocked())
+                throw new ApiError(0,'Chưa xác minh được lịch hiện tại')
+            }
+            requireReadAccess()
+            let current: Fields
+            try {
+              current = await apiRequest<Fields>(taskReadPath('/api/tasks/' + row.entity), { cache:'no-store' })
+            } catch (readError) {
+              if (readError instanceof ApiError && readError.status===404)
+                throw new ApiError(0,'Chưa xác minh được lịch hiện tại')
+              throw readError
+            }
+            requireReadAccess()
+            if (!current || current.id!==row.entity || typeof current.is_private!=='boolean' ||
+              typeof current.due_precision!=='string') throw new ApiError(0,'Chưa xác minh được lịch hiện tại')
+            if (!taskScheduleReached(row,body,current)) {
+              await hold(row,'Lịch hiện tại khác ngày đã chọn. Kiểm tra Task trước khi chuyển lại.', 'rejected')
+              void client?.invalidateQueries({ predicate:q => ['tasks','calendar','reminders'].includes(String(q.queryKey[0])) })
+              await changed()
+              continue
+            }
+            response = current
+            writeAck = false
+          }
+          if (writeAck && !taskContractAck(row,body,response)) throw new Error('Máy chủ chưa xác nhận đủ thay đổi Task.')
+          const sameVisibility = sentVisibility===privateEpoch
+          const privateAllowed = sentVisibility===privateEpoch && unlocked()
+          const privateTask = effectivePrivate(row) || Boolean(response && typeof response==='object' &&
+            'is_private' in response && response.is_private===true)
+          if (context.principal===owner && privateTask && !privateAllowed && row.kind.startsWith('task.')
+            && response && typeof response==='object' && 'is_private' in response && response.is_private===true
+            && 'version' in response && typeof response.version==='number') {
+            const prior = privateTaskVersions.get(row.entity) ?? 0
+            privateTaskVersions.set(row.entity,Math.max(prior,response.version))
+            confirmed.delete('task:'+row.entity)
+            if (client && !unlocked()) maskPrivateQueries(client,maskedTaskIds())
+          }
           // Set reconciling before durable ACK removes the visible pending effect.
-          if (context.principal===owner && (!effectivePrivate(row) || privateAllowed)) {
-            reconciling.set(row.aggregate,[...(reconciling.get(row.aggregate)??[]),row]);publish()
+          if (context.principal===owner && sameVisibility && (!privateTask || privateAllowed)) {
+            remember(response)
+            if (row.kind!=='task.transition') reconciling.set(row.aggregate,[...(reconciling.get(row.aggregate)??[]),row])
+            publish()
           }
           await db.transaction('rw',db.rows,async () => { await removeAndSplice([row]) })
-          if (row.kind === 'task.schedule' && context.principal === owner && (!effectivePrivate(row) || unlocked())) {
-            const result = response as { id?: unknown; updated_at?: unknown } | null
-            if (result?.id === row.entity && typeof result.updated_at === 'string')
-              calendarScheduleAcks.get(row.id)?.(result.updated_at)
+          if (row.kind==='task.transition' && context.principal===owner &&
+            (!privateTask || privateAllowed && sentVisibility===privateEpoch && unlocked()) && isTaskOutcome(body.target))
+            window.dispatchEvent(new Event('microsched:task-outcome-ack'))
+          if (writeAck && row.kind==='task.schedule' && context.principal===owner &&
+            sentVisibility===privateEpoch && (!privateTask || privateAllowed && unlocked())) {
+            const result = response as { id?: unknown; updated_at?: unknown; version?:unknown } | null
+            if (result?.id===row.entity && typeof result.updated_at==='string' && typeof result.version==='number')
+              calendarScheduleAcks.get(row.id)?.(result.updated_at,result.version)
           }
           await changed()
-          void reconcile(row,response,owner,privateAllowed)
+          if (!privateTask || privateAllowed) void reconcile(row,sameVisibility ? response : undefined,owner,privateAllowed)
         } catch (error) {
-          if (row.kind === 'task.schedule' && error instanceof ApiError && error.status === 409 &&
-            error.headers.get('X-MicroSched-Error-Code') === 'CALENDAR_SCHEDULE_ALREADY_CURRENT') {
-            // A retry can find the intended schedule already in place. The
-            // Calendar reads canonical state without attributing an ACK.
-            await db.transaction('rw', db.rows, async () => { await removeAndSplice([row]) })
-            await changed()
-            void client?.invalidateQueries({ predicate: q => ['tasks', 'calendar'].includes(String(q.queryKey[0])) })
-            continue
-          }
-          if (row.kind === 'task.schedule' && error instanceof ApiError && error.status === 409 &&
-            error.headers.get('X-MicroSched-Error-Code') === 'CALENDAR_SCHEDULE_CONFLICT') {
-            await hold(row, 'Task đã thay đổi. Bỏ lệnh xung đột rồi mở lại Task để chọn ngày.', 'rejected')
-            await changed()
-            continue
-          }
           if (error instanceof ApiError && error.status===404 && TOMBSTONES[row.kind] &&
               error.headers.get('X-MicroSched-Error-Code')===TOMBSTONES[row.kind]) {
             await db.transaction('rw',db.rows,async () => { await removeAndSplice([row]) })
@@ -469,6 +564,19 @@ export async function flush():Promise<void> {
             lockLocal();await db.rows.update(row.operation_id!,{state:'unknown',requires_private:true,reason:'Cần mở khoá'});continue
           }
           if (error instanceof ApiError && [404,409].includes(error.status)) {
+            if (needsTaskContract(row) && error.headers.get('X-MicroSched-Error-Code')==='OUTBOX_PROTOCOL_UNSUPPORTED') {
+              context.taskContractVersion=undefined; checkedGeneration=-1
+              const until=Date.now()+retryDelay(row.attempt+1,null)
+              await db.rows.update(row.operation_id!,{state:'unknown',next_due:until,reason:'Đang chờ máy chủ hỗ trợ Task mới'})
+              await refresh();schedule(until);break
+            }
+            const reason = row.kind.startsWith('task.') ? taskConflictMessage(error.headers.get('X-MicroSched-Error-Code')) : undefined
+            if (reason) {
+              await hold(row,reason,'rejected')
+              void client?.invalidateQueries({predicate:q => ['tasks','calendar','reminders'].includes(String(q.queryKey[0]))})
+              await changed()
+              continue
+            }
             await hold(row,'Cần đối chiếu nguồn; chưa rõ kết quả');await db.rows.update(row.operation_id!,{requires_private:true});await changed();continue
           }
           if (error instanceof ApiError && [400,422].includes(error.status)) {

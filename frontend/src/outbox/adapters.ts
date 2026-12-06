@@ -33,7 +33,7 @@ export async function taskRequest<T>(path:string,init?:Init):Promise<T> {
   const projected=projectTasks(before?[before]:[],visibleCommands())
   const task=projected.find(t => t.id===parent)
   if(item)return ((task?.items as Fields[]??[]).find(i => i.id===entity)??{...known('item',entity),...p,id:entity}) as T
-  return ({...before,...task,...p,id:entity,local_acceptance:true}) as T
+  return ({...(task ?? before ?? p),id:entity,local_acceptance:true}) as T
 }
 export async function entryRequest<T>(path:string,init?:Init):Promise<T> {
   const method=(init?.method??'GET').toUpperCase()

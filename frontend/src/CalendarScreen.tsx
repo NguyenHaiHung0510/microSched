@@ -36,7 +36,8 @@ import { useCalendarMove } from '@/use-calendar-move'
 import { CALENDAR_QUERY_OPTIONS } from '@/calendar-queries'
 import { subscribeCalendarTaskCommits } from '@/calendar-task-events'
 import { SourceForm } from '@/SourceForm'
-import { formatShortVietnamDate, vnDayKey } from '@/calendar-scroll'
+import { formatShortVietnamDate } from '@/calendar-scroll'
+import { taskDateRange } from '@/task-ui'
 
 type SourceEnvelope = { items: CalendarSource[] }
 type EventEnvelope = { items: CalendarEvent[] }
@@ -57,10 +58,11 @@ function PendingCalendarMoves() {
       <p className="text-xs text-muted-foreground">Các đích chưa gửi chỉ được giữ trong tab này.</p>
       <ul className="space-y-2">
         {pending.map(({ kind, id, label, destination, status, dismissible, blocked, queued, retryAnnotation }) => {
-          const target = 'starts_on' in destination
-            ? `${formatShortVietnamDate(destination.starts_on)} – ${formatShortVietnamDate(destination.ends_on)}`
-            : destination.due_on ? formatShortVietnamDate(destination.due_on)
-              : destination.due_at ? formatShortVietnamDate(vnDayKey(destination.due_at)) : 'Không có hạn'
+          const range = 'ends_on' in destination ? destination : taskDateRange(destination)
+          const target = range
+            ? range.starts_on === range.ends_on ? formatShortVietnamDate(range.starts_on)
+              : `${formatShortVietnamDate(range.starts_on)} – ${formatShortVietnamDate(range.ends_on)}`
+            : 'Không có hạn'
           return (
             <li key={`${kind}:${id}`} className="flex flex-wrap items-center gap-2">
               <span role="status" className="min-w-0 flex-1 text-xs [overflow-wrap:anywhere]">

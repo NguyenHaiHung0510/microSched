@@ -2,6 +2,10 @@ import { useRef, useState, type DragEvent } from 'react'
 import { ArrowLeft, ArrowRight, CircleEllipsis, GripVertical, LockKeyhole } from 'lucide-react'
 
 import { DayCell } from '@/DayCell'
+import { CalendarTaskBand } from '@/CalendarTaskBand'
+import { calendarTaskRanges } from '@/calendar-task-ranges'
+import { taskDateRange } from '@/task-ui'
+import type { CalendarMoveTarget } from '@/calendar-move'
 import { isCalendarDrag, readCalendarDrop, startCalendarDrag, type CalendarDropPayload } from '@/calendar-drag'
 import { columnAtPointer, layoutWeekRanges, type WeekRangeSegment } from '@/calendar-ranges'
 import { CHIP_LIMIT_DESKTOP, CHIP_LIMIT_MOBILE, type CalendarTask, type DayAnnotation, type WeekRow } from '@/calendar-scroll'
@@ -89,7 +93,7 @@ function AnnotationBar({ segment, days, isDesktop, onSelect, moveMessage }: {
 
 export function CalendarWeek({
   week, month, today, isDesktop, eventsByDay, tasksByDay, annotationsByDay, previewDisabled,
-  sourceColorOf, onSelect, onToggleTask, onDrop, moveMessage,
+  sourceColorOf, onSelect, onDrop, moveMessage, onOpenTask, onRequestMove,
 }: {
   week: WeekRow
   month: string
@@ -101,19 +105,21 @@ export function CalendarWeek({
   previewDisabled: boolean
   sourceColorOf: (id: string) => string | null
   onSelect: (day: string, opener: HTMLElement) => void
-  onToggleTask: (taskId: string, status: 'open' | 'completed') => void
   onDrop: (day: string, payload: CalendarDropPayload) => void
   moveMessage?: (kind: 'task' | 'annotation', id: string) => string | undefined
+  onOpenTask?: (task: CalendarTask, opener: HTMLElement) => void
+  onRequestMove?: (target: CalendarMoveTarget, opener: HTMLElement) => void
 }) {
   const [dragDay, setDragDay] = useState<string | null>(null)
   const { days } = week
   const layout = layoutWeekRanges(days, month, days.flatMap(day => annotationsByDay.get(day) ?? []), ANNOTATION_LANE_LIMIT)
+  const tasks = layoutWeekRanges(days, month, calendarTaskRanges(days.flatMap(day => tasksByDay.get(day) ?? [])), 2)
 
   function getDropDay(event: DragEvent<HTMLDivElement>) {
     const cell = (event.target as HTMLElement).closest<HTMLElement>('[data-day]')
     const day = cell?.dataset.day ??
       days[columnAtPointer(event.clientX, event.currentTarget.getBoundingClientRect(), days.length)]
-    return day.startsWith(month) ? day : null
+    return day?.startsWith(month) ? day : null
   }
 
   return (
@@ -126,7 +132,8 @@ export function CalendarWeek({
         setDragDay(day)
         if (!day) return
         event.preventDefault()
-        event.dataTransfer.dropEffect = event.dataTransfer.effectAllowed === 'move' ? 'move' : 'copy'
+        const effect = event.dataTransfer.effectAllowed
+        event.dataTransfer.dropEffect = effect === 'copy' || effect === 'copyMove' && event.ctrlKey ? 'copy' : 'move'
       }}
       onDragLeave={event => {
         if (!(event.relatedTarget instanceof Node) || !event.currentTarget.contains(event.relatedTarget))
@@ -137,22 +144,32 @@ export function CalendarWeek({
         if (!isDesktop || !isCalendarDrag(event.dataTransfer)) return
         event.preventDefault()
         const day = getDropDay(event)
-        const payload = readCalendarDrop(event.dataTransfer)
+        const payload = readCalendarDrop(event.dataTransfer, event.ctrlKey)
         if (day && payload) onDrop(day, payload)
       }}
     >
       {days.map((day, column) => day.startsWith(month) ? (
         <DayCell key={day} day={day} column={column} isToday={day === today} isDesktop={isDesktop}
-          isDragOver={day === dragDay} events={eventsByDay.get(day) ?? []} tasks={tasksByDay.get(day) ?? []}
+          isDragOver={day === dragDay} events={eventsByDay.get(day) ?? []}
+          tasks={(tasksByDay.get(day) ?? []).filter(task => {
+            const range = taskDateRange(task)
+            return range?.starts_on === range?.ends_on
+          })}
           chipLimit={isDesktop ? CHIP_LIMIT_DESKTOP : CHIP_LIMIT_MOBILE}
-          rangeLanes={layout.lanes} rangeOverflow={layout.overflow.get(day) ?? 0}
-          sourceColorOf={sourceColorOf} onSelect={onSelect} onToggleTask={onToggleTask}
+          rangeLanes={layout.lanes + tasks.lanes} rangeOverflow={layout.overflow.get(day) ?? 0}
+          taskRangeOverflow={tasks.overflow.get(day) ?? 0}
+          sourceColorOf={sourceColorOf} onSelect={onSelect}
           previewDisabled={previewDisabled} moveMessage={id => moveMessage?.('task', id)} />
       ) : null)}
       {layout.segments.map(segment => (
         <AnnotationBar key={segment.item.id} segment={segment} days={days} isDesktop={isDesktop} onSelect={onSelect}
           moveMessage={moveMessage?.('annotation', segment.item.id)} />
       ))}
+      {onOpenTask && onRequestMove ? tasks.segments.map(segment => (
+        <CalendarTaskBand key={segment.item.id} segment={segment} week={days} lane={layout.lanes + segment.lane}
+          draggable={isDesktop} onOpen={onOpenTask} onRequestMove={onRequestMove}
+          moveMessage={moveMessage?.('task', segment.item.id)} />
+      )) : null}
     </div>
   )
 }

@@ -108,6 +108,32 @@ class Task(UUIDTimestampModel, table=True):
         CheckConstraint("status IN ('open', 'completed')", name="status_values"),
         CheckConstraint("collection_version >= 1", name="collection_version"),
         CheckConstraint(
+            "starts_on IS NULL OR COALESCE(("
+            "due_precision = 'date' AND due_at IS NULL AND due_on >= starts_on"
+            ") OR (COALESCE(due_precision, 'datetime') = 'datetime' AND due_on IS NULL "
+            "AND (due_at AT TIME ZONE 'Asia/Ho_Chi_Minh')::date >= starts_on), false)",
+            name="range_shape",
+        ),
+        CheckConstraint(
+            "(terminal_outcome IS NULL AND outcome_at IS NULL) OR ("
+            "terminal_outcome IS NOT NULL AND "
+            "terminal_outcome IN ('skipped', 'partial', 'unsatisfactory') AND "
+            "status = 'completed' AND completed_at IS NULL AND outcome_at IS NOT NULL "
+            "AND last_transition_id IS NOT NULL AND terminal_outcome = last_transition_target)",
+            name="terminal_outcome_shape",
+        ),
+        CheckConstraint(
+            "(last_transition_id IS NULL AND last_transition_from_version IS NULL "
+            "AND last_transition_target IS NULL) OR ("
+            "last_transition_id IS NOT NULL AND last_transition_from_version IS NOT NULL "
+            "AND last_transition_target IS NOT NULL "
+            "AND last_transition_target IN "
+            "('open', 'completed', 'skipped', 'partial', 'unsatisfactory') "
+            "AND last_transition_from_version >= 1 "
+            "AND last_transition_from_version < collection_version)",
+            name="transition_receipt_shape",
+        ),
+        CheckConstraint(
             "priority IS NULL OR priority IN ('p1', 'p2', 'p3')",
             name="priority_values",
         ),
@@ -133,6 +159,7 @@ class Task(UUIDTimestampModel, table=True):
     # 026A expand phase: nullable until the compatibility trigger has protected
     # the full rolling-deploy window and 026B can add NOT NULL + CHECK safely.
     due_precision: str | None = Field(default=None, sa_column=Column(Text, nullable=True))
+    starts_on: date | None = Field(default=None, sa_column=Column(Date, nullable=True))
     due_on: date | None = Field(default=None, sa_column=Column(Date, nullable=True))
     due_at: datetime | None = Field(
         default=None,
@@ -142,6 +169,17 @@ class Task(UUIDTimestampModel, table=True):
         default=None,
         sa_column=Column(DateTime(timezone=True), nullable=True),
     )
+    terminal_outcome: str | None = Field(default=None, sa_column=Column(Text, nullable=True))
+    outcome_at: datetime | None = Field(
+        default=None, sa_column=Column(DateTime(timezone=True), nullable=True)
+    )
+    last_transition_id: UUID | None = Field(
+        default=None, sa_column=Column(PGUUID(as_uuid=True), nullable=True)
+    )
+    last_transition_from_version: int | None = Field(
+        default=None, sa_column=Column(BigInteger, nullable=True)
+    )
+    last_transition_target: str | None = Field(default=None, sa_column=Column(Text, nullable=True))
     is_private: bool = Field(
         default=False,
         sa_column=Column(Boolean, nullable=False, server_default=text("false")),

@@ -15,7 +15,8 @@ import {
   compareTaskScheduleKey,
   isTaskScheduleOverdue,
   scheduleDay,
-  type TaskDuePrecision,
+  type TaskLifecycle,
+  type TaskSchedule,
 } from '@/task-ui'
 
 export type YearMonth = { year: number; month: number }
@@ -38,16 +39,9 @@ export type DayAnnotation = {
 }
 
 /** Full task shape returned by GET /api/tasks, kept beside the slim chip type. */
-export type CalendarTask = {
-  id: string
-  title: string
+export type CalendarTask = TaskLifecycle & TaskSchedule & {
   body_md: string | null
-  status: 'open' | 'completed'
   priority: 'p1' | 'p2' | 'p3' | null
-  due_precision: TaskDuePrecision
-  due_on: string | null
-  due_at: string | null
-  is_private: boolean
   pinned: boolean
   created_at: string | null
   updated_at: string | null
@@ -59,13 +53,7 @@ export type CalendarTask = {
   }>
 }
 
-export type TaskSummary = {
-  id: string
-  title: string
-  status: 'open' | 'completed'
-  due_precision: TaskDuePrecision
-  due_on: string | null
-  due_at: string | null
+export type TaskSummary = Omit<TaskLifecycle, 'is_private'> & TaskSchedule & {
   created_at: string | null
   pinned?: boolean
   is_private?: boolean

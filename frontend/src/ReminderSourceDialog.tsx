@@ -16,6 +16,7 @@ import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogDescription } f
 import { NO_POLLING_QUERY_OPTIONS } from '@/query-polling'
 import { reminderKey, type ReminderSource } from '@/reminder-ui'
 import { ensurePushSubscription } from '@/push-subscription'
+import { taskReadPath } from '@/task-ui'
 
 export function ReminderSourceDialog({ kind, sourceId, onClose }: { kind: ReminderSource; sourceId: string; onClose: () => void }) {
   const client = useQueryClient()
@@ -24,7 +25,7 @@ export function ReminderSourceDialog({ kind, sourceId, onClose }: { kind: Remind
     ? `/api/tracker/trackers/${sourceId}` : kind === 'annotation'
       ? `/api/reminders/annotation-detail/${sourceId}` : `/api/reminders/event-detail/${sourceId}`
   const source = useQuery({ queryKey: [...reminderKey, 'detail', kind, sourceId],
-    queryFn: ({ signal }) => apiRequest<Task | Tracker | CalendarEvent | DayAnnotation>(path, { signal }),
+    queryFn: ({ signal }) => apiRequest<Task | Tracker | CalendarEvent | DayAnnotation>(kind === 'task' ? taskReadPath(path) : path, { signal }),
     ...NO_POLLING_QUERY_OPTIONS, refetchOnMount: 'always' })
   const groups = useQuery({ queryKey: [...reminderKey, 'groups'], enabled: kind === 'tracker',
     queryFn: ({ signal }) => apiRequest<{ items: TrackerGroup[] }>('/api/tracker/groups', { signal }), ...NO_POLLING_QUERY_OPTIONS })
@@ -70,7 +71,10 @@ function TaskSourceEditor({initial,pending,onSubmit,onCancel}:{
       for(const [key,next] of Object.entries(value))
         if(JSON.stringify(next)!==JSON.stringify((base as unknown as Record<string,unknown>)[key]))patch[key]=next
       if(['due_precision','due_on','due_at'].some(key => key in patch))
-        Object.assign(patch,{due_precision:value.due_precision,due_on:value.due_on,due_at:value.due_at})
+        Object.assign(patch,{
+          due_precision:value.due_precision,due_on:value.due_on,due_at:value.due_at,
+          ...(value.starts_on !== undefined && { starts_on: value.starts_on }),
+        })
       onSubmit(patch)
     }} />
 }

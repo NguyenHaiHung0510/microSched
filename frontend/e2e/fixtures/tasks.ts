@@ -1,5 +1,10 @@
 import { test as base, expect } from '@playwright/test'
 import { uuidv7 } from '../../src/lib/uuidv7'
+import { sameTaskInstant, sameTaskSchedule, type TaskStatus } from '../../src/task-ui'
+
+const isTaskOutcome = (status: TaskStatus) => status==='skipped' || status==='partial' || status==='unsatisfactory'
+const matchesTaskStatus = (status: TaskStatus, filter: string) =>
+  filter==='all' || (filter==='closed' ? isTaskOutcome(status) : status===filter)
 
 /**
  * This fixture mirrors backend/app/domain/tasks.py::TaskRead at the network
@@ -11,11 +16,16 @@ export type FixtureTask = {
   id: string
   title: string
   body_md: string | null
-  status: 'open' | 'completed'
+  status: TaskStatus
   priority: 'p1' | 'p2' | 'p3' | null
   due_precision: 'none' | 'date' | 'datetime'
   due_on: string | null
   due_at: string | null
+  starts_on: string | null
+  version: number
+  status_transition_required: boolean
+  completed_at: string | null
+  closed_at: string | null
   is_private: boolean
   pinned: boolean
   items: Array<{
@@ -74,6 +84,11 @@ function task(
     due_precision: 'none',
     due_on: null,
     due_at: null,
+    starts_on: null,
+    version: 1,
+    status_transition_required: false,
+    completed_at: null,
+    closed_at: null,
     is_private: false,
     pinned: false,
     items: [],
@@ -170,6 +185,11 @@ fixtureTasks.push(
 )
 
 export type TaskApiState = {
+  taskOutcomesEnabled: boolean
+  loseNextTaskTransitionAck: boolean
+  taskTransitionAttempts: Array<{ operation_id: string; expected_version: number; target: TaskStatus }>
+  loseNextTaskScheduleAck: boolean
+  taskScheduleAttempts: Array<{ expected_version?: number; expected_schedule?: TaskScheduleExpectation }>
   privateNow(): number
   tasks: FixtureTask[]
   sessionStatus: number
@@ -182,6 +202,9 @@ export type TaskApiState = {
   count(method: string, path: string): number
   resetCounts(): void
 }
+
+type TaskScheduleExpectation = Pick<FixtureTask, 'due_precision' | 'due_on' | 'due_at' | 'is_private' | 'updated_at'> &
+  Partial<Pick<FixtureTask, 'starts_on'>>
 
 function cloneTasks() {
   return fixtureTasks.map((entry) => ({
@@ -274,6 +297,7 @@ function fixturePage(
     from: url.searchParams.get('from') ?? '',
     to: url.searchParams.get('to') ?? '',
     bucket: url.searchParams.get('bucket') ?? 'dated',
+    contract: url.searchParams.get('task_contract') ?? '1',
   })
   let start = 0
   if (cursor) {
@@ -308,6 +332,11 @@ export const test = base.extend<{ taskApi: TaskApiState }>({
   // running in this e2e lane, and every request fails with ECONNREFUSED.
   taskApi: [async ({ page }, use) => {
     const state: TaskApiState = {
+      taskOutcomesEnabled: true,
+      loseNextTaskTransitionAck: false,
+      taskTransitionAttempts: [],
+      loseNextTaskScheduleAck: false,
+      taskScheduleAttempts: [],
       privateNow: Date.now,
       tasks: cloneTasks(),
       sessionStatus: 200,
@@ -324,6 +353,7 @@ export const test = base.extend<{ taskApi: TaskApiState }>({
         this.counts = {}
       },
     }
+    const transitions = new Map<string, { target: TaskStatus; expected_version: number; operation_id: string }>()
 
     await page.route('**/api/**', async (route) => {
       const request = route.request()
@@ -352,6 +382,8 @@ export const test = base.extend<{ taskApi: TaskApiState }>({
             private_locked_until: state.privateLockedUntil,
             pin_is_set: state.pinIsSet,
             pin_is_bootstrap: state.pinIsBootstrap,
+            task_contract_version: 2,
+            task_outcomes_enabled: state.taskOutcomesEnabled,
           }),
         )
         return
@@ -437,14 +469,15 @@ export const test = base.extend<{ taskApi: TaskApiState }>({
         const today = taskDateKey(new Date().toISOString())
         const visible = state.tasks
           .filter((entry) => !entry.is_private || privateOpen)
-          .filter((entry) => status === 'all' || entry.status === status)
+          .filter((entry) => matchesTaskStatus(entry.status,status))
+          .filter((entry) => url.searchParams.get('task_contract')==='2' || !isTaskOutcome(entry.status))
         const inRange = (entry: FixtureTask) => {
           if (entry.due_precision === 'date' && entry.due_on) {
-            return (!fromDay || entry.due_on >= fromDay) && (!toDay || entry.due_on < toDay)
+            return (!fromDay || entry.due_on >= fromDay) && (!toDay || (entry.starts_on ?? entry.due_on) < toDay)
           }
           return entry.due_precision === 'datetime' && entry.due_at !== null &&
             (!from || Date.parse(entry.due_at) >= Date.parse(from)) &&
-            (!to || Date.parse(entry.due_at) < Date.parse(to))
+            (!to || Date.parse(entry.starts_on ? entry.starts_on + 'T00:00:00+07:00' : entry.due_at) < Date.parse(to))
         }
         const dated = visible.filter(inRange).sort((left, right) => compareTasks(left, right, 'dated'))
         const overdue = visible
@@ -511,7 +544,8 @@ export const test = base.extend<{ taskApi: TaskApiState }>({
         const bucket = url.searchParams.get('bucket') ?? 'dated'
         const visible = state.tasks
           .filter((entry) => !entry.is_private || privateOpen)
-          .filter((entry) => bucket === 'overdue' || bucket === 'open_picker' ? entry.status === 'open' : status === 'all' || entry.status === status)
+          .filter((entry) => bucket === 'overdue' || bucket === 'open_picker' ? entry.status === 'open' : matchesTaskStatus(entry.status,status))
+          .filter((entry) => url.searchParams.get('task_contract')==='2' || !isTaskOutcome(entry.status))
           .filter((entry) => {
             if (bucket === 'open_picker') return true
             if (bucket === 'undated') return entry.due_precision === 'none'
@@ -522,10 +556,11 @@ export const test = base.extend<{ taskApi: TaskApiState }>({
               return Boolean(entry.due_precision === 'datetime' && entry.due_at && from && Date.parse(entry.due_at) < Date.now() && Date.parse(entry.due_at) < Date.parse(from))
             }
             if (entry.due_precision === 'date' && entry.due_on) {
-              return (!fromDay || entry.due_on >= fromDay) && (!toDay || entry.due_on < toDay)
+              return (!fromDay || entry.due_on >= fromDay) && (!toDay || (entry.starts_on ?? entry.due_on) < toDay)
             }
             if (entry.due_precision !== 'datetime' || !entry.due_at) return false
-            return (!from || Date.parse(entry.due_at) >= Date.parse(from)) && (!to || Date.parse(entry.due_at) < Date.parse(to))
+            return (!from || Date.parse(entry.due_at) >= Date.parse(from)) &&
+              (!to || Date.parse(entry.starts_on ? entry.starts_on + 'T00:00:00+07:00' : entry.due_at) < Date.parse(to))
           })
           .sort((left, right) => compareTasks(left, right, bucket as 'dated' | 'overdue' | 'undated' | 'open_picker'))
         const page = fixturePage(visible, url)
@@ -549,6 +584,8 @@ export const test = base.extend<{ taskApi: TaskApiState }>({
             body_md: payload.body_md ?? null,
             priority: payload.priority ?? null,
             ...schedule,
+            starts_on: payload.starts_on ?? null,
+            pinned: payload.pinned ?? false,
             is_private: payload.is_private ?? false,
             items: (payload.items ?? []).map((content,index) => item(payload.item_ids?.[index] ?? uuidv7(),content)),
           },
@@ -558,11 +595,42 @@ export const test = base.extend<{ taskApi: TaskApiState }>({
         return
       }
 
+      const transitionMatch = path.match(/^\/api\/tasks\/([^/]+)\/transition$/)
+      if (transitionMatch && method === 'POST') {
+        const current = state.tasks.find(entry => entry.id === transitionMatch[1])
+        const unlocked = state.privateUntil && Date.parse(state.privateUntil) > state.privateNow()
+        if (!current || current.is_private && !unlocked) return route.fulfill({status:404})
+        const body = request.postDataJSON() as { target: TaskStatus; expected_version: number; operation_id: string }
+        state.taskTransitionAttempts.push(body)
+        const previous = transitions.get(current.id)
+        const conflict = (code: string) => route.fulfill({
+          ...jsonResponse({detail:code},409), headers:{'X-MicroSched-Error-Code':code},
+        })
+        if (body.operation_id===previous?.operation_id) {
+          return body.target===previous.target && body.expected_version===previous.expected_version
+            ? route.fulfill(jsonResponse(current)) : conflict('TASK_OPERATION_CONFLICT')
+        }
+        if (current.version!==body.expected_version) return conflict('TASK_VERSION_CONFLICT')
+        if (isTaskOutcome(body.target) && !state.taskOutcomesEnabled) return conflict('TASK_OUTCOMES_DISABLED')
+        const now = new Date().toISOString()
+        Object.assign(current,{status:body.target,version:current.version+1,status_transition_required:true,
+          completed_at:body.target==='completed'?now:null,closed_at:body.target==='open'?null:now,updated_at:now})
+        transitions.set(current.id,body)
+        if (state.loseNextTaskTransitionAck) {
+          state.loseNextTaskTransitionAck = false
+          await route.abort()
+          return
+        }
+        await route.fulfill(jsonResponse(current))
+        return
+      }
+
       const taskMatch = path.match(/^\/api\/tasks\/([^/]+)(\/schedule)?$/)
       if (taskMatch && !taskMatch[2] && method === 'GET') {
         const current = state.tasks.find(entry => entry.id === taskMatch[1])
         const unlocked = state.privateUntil && Date.parse(state.privateUntil) > state.privateNow()
-        await route.fulfill(current && (!current.is_private || unlocked) ? jsonResponse(current) : {status:404})
+        await route.fulfill(current && (!current.is_private || unlocked) &&
+          (url.searchParams.get('task_contract')==='2' || !isTaskOutcome(current.status)) ? jsonResponse(current) : {status:404})
         return
       }
       if (taskMatch && method === 'PATCH') {
@@ -571,24 +639,36 @@ export const test = base.extend<{ taskApi: TaskApiState }>({
           await route.fulfill({ status: 404 })
           return
         }
-        const { expected_schedule: expected, ...payload } = request.postDataJSON() as Partial<FixtureTask> & {
-          expected_schedule?: Pick<FixtureTask, 'due_precision' | 'due_on' | 'due_at' | 'is_private' | 'updated_at'>
+        const body = request.postDataJSON() as Partial<FixtureTask> & {
+          expected_version?: number
+          expected_schedule?: TaskScheduleExpectation
         }
-        if (taskMatch[2] && (!expected || expected.due_precision !== current.due_precision ||
-          expected.due_on !== current.due_on || expected.is_private !== current.is_private ||
-          expected.updated_at !== current.updated_at || (expected.due_at !== current.due_at &&
-            Date.parse(expected.due_at ?? '') !== Date.parse(current.due_at ?? '')))) {
-          await route.fulfill({ ...jsonResponse({ detail: 'Lịch đã thay đổi.' }, 409),
-            headers: { 'X-MicroSched-Error-Code': 'CALENDAR_SCHEDULE_CONFLICT' } })
-          return
+        const { expected_schedule: expected, expected_version: expectedVersion, ...payload } = body
+        const conflict = (code: string) => route.fulfill({ ...jsonResponse({detail:code},409),
+          headers:{'X-MicroSched-Error-Code':code} })
+        if (taskMatch[2]) {
+          state.taskScheduleAttempts.push(body)
+          if (!expected || expected.is_private !== current.is_private || !sameTaskSchedule(expected, current) ||
+            !sameTaskInstant(expected.updated_at, current.updated_at) ||
+            expectedVersion !== undefined && expectedVersion !== current.version || sameTaskSchedule(payload, current)) {
+            return conflict(expected?.is_private === current.is_private && sameTaskSchedule(payload, current)
+              ? 'CALENDAR_SCHEDULE_ALREADY_CURRENT' : 'CALENDAR_SCHEDULE_CONFLICT')
+          }
+        } else {
+          if (payload.status && current.status_transition_required) return conflict('TASK_TRANSITION_REQUIRED')
+          if (expectedVersion !== undefined && expectedVersion !== current.version) return conflict('TASK_VERSION_CONFLICT')
         }
         const hasSchedule = ['due_precision', 'due_on', 'due_at'].some((key) => Object.hasOwn(payload, key))
         Object.assign(
           current,
           payload,
           hasSchedule ? canonicalSchedule(payload) : {},
-          { updated_at: new Date().toISOString() },
+          { updated_at: new Date().toISOString(), version: current.version+1 },
         )
+        if (taskMatch[2] && state.loseNextTaskScheduleAck) {
+          state.loseNextTaskScheduleAck = false
+          return route.abort('failed')
+        }
         await route.fulfill(jsonResponse(current))
         return
       }

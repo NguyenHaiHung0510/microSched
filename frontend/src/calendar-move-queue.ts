@@ -5,6 +5,7 @@ import {
   reverseCalendarMove,
   type CalendarMoveConfirmation,
   type CalendarMoveOperation,
+  type CalendarMoveRevision,
 } from '@/calendar-move'
 
 export type CalendarMoveKind = CalendarMoveOperation['kind']
@@ -25,10 +26,10 @@ type Undo = { run: () => void; release: () => void }
 type Dependencies = {
   access: () => { principal: string; privateOpen: boolean }
   execute: (operation: CalendarMoveOperation, principal: string, retryUnknownAnnotation?: boolean) => Promise<CalendarMoveConfirmation>
-  reconcile: (operation: CalendarMoveOperation, principal: string) => Promise<string | null>
+  reconcile: (operation: CalendarMoveOperation, principal: string) => Promise<CalendarMoveRevision>
   hasOutboxWork: (id: string) => boolean
   refresh: (kind: CalendarMoveKind) => void
-  saved: (undo?: Undo) => (() => void) | void
+  saved: (undo?: Undo, copied?: boolean) => (() => void) | void
   unconfirmed: (awaitingOutbox: boolean) => void
   failed: (error: unknown) => void
   watch: (callback: () => void) => () => void
@@ -74,7 +75,7 @@ export function createCalendarMoveQueue(dependencies: Dependencies) {
         lanes.delete(id)
         changed = true
       } else if (lane.phase === 'unknown' && lane.waitForOutbox &&
-        lane.operation.kind === 'task' && !dependencies.hasOutboxWork(lane.operation.id)) {
+        lane.operation.kind === 'task' && !dependencies.hasOutboxWork(lane.operation.copyId ?? lane.operation.id)) {
         check(lane.operation.kind, lane.operation.id)
       }
     }
@@ -83,7 +84,8 @@ export function createCalendarMoveQueue(dependencies: Dependencies) {
 
   function showSaved(id: string, lane: Lane, confirmed?: CalendarMoveConfirmation) {
     if (!confirmed) {
-      dependencies.saved()
+      if (lane.operation.kind === 'task' && lane.operation.copyId) dependencies.saved(undefined, true)
+      else dependencies.saved()
       return
     }
     const ticket: { isPrivate: boolean; principal: string; dismiss?: () => void } = {
@@ -103,7 +105,7 @@ export function createCalendarMoveQueue(dependencies: Dependencies) {
           return
         }
         release()
-        void submit(reverseCalendarMove(lane.operation, confirmed.updatedAt), ticket.principal, true).catch(dependencies.failed)
+        void submit(reverseCalendarMove(lane.operation, confirmed), ticket.principal, true).catch(dependencies.failed)
       },
     })
     if (dismiss) ticket.dismiss = dismiss
@@ -114,7 +116,7 @@ export function createCalendarMoveQueue(dependencies: Dependencies) {
     let result: CalendarMoveConfirmation
     try {
       result = checking
-        ? { updatedAt: await dependencies.reconcile(operation, lane.principal), undoEligible: false }
+        ? { ...await dependencies.reconcile(operation, lane.principal), undoEligible: false }
         : retryUnknownAnnotation
           ? await dependencies.execute(operation, lane.principal, true)
           : await dependencies.execute(operation, lane.principal)
@@ -145,16 +147,28 @@ export function createCalendarMoveQueue(dependencies: Dependencies) {
     }
 
     if (lanes.get(id) !== lane) return
-    lanes.delete(id)
     const access = dependencies.access()
     if (access.principal !== lane.principal || operation.isPrivate && !access.privateOpen) {
+      lanes.delete(id)
       publish()
       return
     }
 
     dependencies.refresh(operation.kind)
-    if (lane.queued && !isSameCalendarPosition(lane.queued)) {
-      void submit({ ...lane.queued, expectedUpdatedAt: result.updatedAt }, lane.principal, false, true).catch(dependencies.failed)
+    if (lane.queued && !result.undoEligible) {
+      // Matching dates alone do not prove our write created the revision that
+      // the queued successor would depend on.
+      lane.phase = 'blocked'
+      lane.retryWrite = false
+      showSaved(id, lane)
+      publish()
+      return
+    }
+    lanes.delete(id)
+    if (lane.queued) {
+      const next = { ...lane.queued, expectedUpdatedAt: result.updatedAt }
+      if (next.kind === 'task') next.expectedVersion = result.version
+      void submit(next, lane.principal, false, true).catch(dependencies.failed)
     } else {
       showSaved(id, lane, lane.allowUndo && result.undoEligible ? result : undefined)
       publish()
@@ -169,6 +183,9 @@ export function createCalendarMoveQueue(dependencies: Dependencies) {
     const active = lanes.get(id)
     if (active && active.phase !== 'blocked') {
       if (isUndo) throw Error('Mục đang có lần chuyển khác. Mở lại mục để chọn ngày.')
+      if (operation.kind === 'task' && active.operation.kind === 'task' &&
+        (operation.copyId || active.operation.copyId))
+        throw Error('Task còn một lần chuyển hoặc nhân bản đang chờ xác minh.')
       const latest = afterCalendarMove(active.operation, operation)
       active.queued = isSameCalendarPosition(latest) ? undefined : latest
       publish()
@@ -194,6 +211,7 @@ export function createCalendarMoveQueue(dependencies: Dependencies) {
     const id = key(kind, itemId)
     const lane = lanes.get(id)
     if (!lane || (lane.phase !== 'unknown' && lane.phase !== 'blocked')) return
+    if (lane.phase === 'blocked' && lane.queued) return
     const access = dependencies.access()
     if (lane.principal !== access.principal || lane.operation.isPrivate && !access.privateOpen) return
     const retryWrite = lane.phase === 'blocked' && lane.retryWrite && !lane.queued
@@ -208,7 +226,7 @@ export function createCalendarMoveQueue(dependencies: Dependencies) {
     const lane = lanes.get(key(kind, id))
     if (!lane) return
     if (lane.phase === 'blocked')
-      return { message: 'Đích chuyển chưa gửi. Kiểm tra lại hoặc mở mục để chọn lại ngày.', canCheck: true }
+      return { message: 'Đích chuyển chưa gửi. Mở mục để chọn lại ngày.', canCheck: !lane.queued }
     if (lane.phase === 'unknown') {
       const waiting = lane.waitForOutbox ? 'Chờ đồng bộ và xác minh' : 'Chờ xác minh'
       return { message: lane.queued ? `${waiting} · có ngày chuyển tiếp chưa gửi` : waiting, canCheck: true }

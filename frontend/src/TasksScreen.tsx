@@ -39,7 +39,7 @@ import {
   DialogTrigger,
 } from '@/components/ui/dialog'
 import { Input } from '@/components/ui/input'
-import { TaskPreview } from '@/TaskPreview'
+import { TaskChecklistList, TaskPreview } from '@/TaskPreview'
 import { cn } from '@/lib/utils'
 import { PrivateMarker } from '@/PrivateMarker'
 import { PRIVATE_SURFACE_CLASS } from '@/private-presentation'
@@ -48,22 +48,25 @@ import { sessionQuerySpec } from '@/calendar-queries'
 import { uuidv7 } from '@/lib/uuidv7'
 import { taskRefetchInterval } from '@/query-polling'
 import { TaskForm } from '@/TaskForm'
+import { TaskOutcomeBadge, TaskStatusActions, TaskStatusToggle } from '@/TaskStatusActions'
 import { TaskTitleCombobox } from '@/TaskTitleCombobox'
 import { ReminderButton } from '@/ReminderEditor'
 import {
   type TaskFilter,
-  type TaskDuePrecision,
+  type TaskLifecycle,
   type TaskPayload,
   type TaskPriority,
   type TaskSchedule,
-  type TaskStatus,
   compareTaskScheduleKey,
+  isTaskOutcome,
   isTaskScheduleOverdue,
+  matchesTaskStatus,
   rescheduleTaskSchedule,
   scheduleDay,
   taskInvalidationKey,
   taskQueryKey,
-  toggledStatus,
+  taskReadPath,
+  taskTouchesDays,
 } from '@/task-ui'
 import { errorMessage, restoreTask } from '@/task-undo'
 
@@ -74,16 +77,9 @@ type TaskItem = {
   position: number
 }
 
-type Task = {
-  id: string
-  title: string
+type Task = TaskLifecycle & TaskSchedule & {
   body_md: string | null
-  status: TaskStatus
   priority: TaskPriority | null
-  due_precision: TaskDuePrecision
-  due_on: string | null
-  due_at: string | null
-  is_private: boolean
   pinned: boolean
   items: TaskItem[]
   created_at?: string | null
@@ -131,6 +127,13 @@ export function TasksScreen() {
   const quickInputRef = useRef<HTMLInputElement>(null)
   const overdueRef = useRef<HTMLDivElement>(null)
   const [filter, setFilter] = useState<ListView>('open')
+  useEffect(() => {
+    const acknowledge = () => toast.success('Đã lưu kết quả', {
+      action: { label: 'Xem kết quả', onClick: () => setFilter('closed') },
+    })
+    window.addEventListener('microsched:task-outcome-ack', acknowledge)
+    return () => window.removeEventListener('microsched:task-outcome-ack', acknowledge)
+  }, [])
   const [quickTitle, setQuickTitle] = useState('')
   const [createOpen, setCreateOpen] = useState(false)
   const [migratingPins, setMigratingPins] = useState(false)
@@ -175,6 +178,9 @@ export function TasksScreen() {
     undated: defaultRangeKey,
   })
   const cursorStoreSeededRef = useRef(false)
+  const requestScope = useMemo(() => ({ filter, privateUnlocked }), [filter, privateUnlocked])
+  const currentScope = useRef(requestScope)
+  useEffect(() => { currentScope.current = requestScope }, [requestScope])
 
   useEffect(() => {
     queueMicrotask(() => {
@@ -197,15 +203,17 @@ export function TasksScreen() {
       setHasNext(false)
       setRangeError(null)
       setContinuationError(null)
+      setLoadingDirection(null)
+      setContinuationLoading(false)
       setCompletedOpen(new Set())
     })
-  }, [defaultEnd, defaultStart, filter])
+  }, [defaultEnd, defaultStart, requestScope])
 
   const timeline = useQuery({
     queryKey: ['tasks', 'timeline', filter, defaultStart, defaultEnd],
     queryFn: () =>
       apiRequest<TaskTimelineResponse>(
-        `/api/tasks/timeline?status=${filter}&from=${encodeURIComponent(`${defaultStart}T00:00:00+07:00`)}&to=${encodeURIComponent(`${addVietnamDays(defaultEnd, 1)}T00:00:00+07:00`)}&limit=50`,
+        taskReadPath(`/api/tasks/timeline?status=${filter}&from=${encodeURIComponent(`${defaultStart}T00:00:00+07:00`)}&to=${encodeURIComponent(`${addVietnamDays(defaultEnd, 1)}T00:00:00+07:00`)}&limit=50`),
       ),
     refetchInterval: taskRefetchInterval,
     retry: (failureCount, error) =>
@@ -328,7 +336,9 @@ export function TasksScreen() {
         undated.push(task)
         continue
       }
+      // A continuing range is visible once in the loaded Task window.
       if (dateGroups.has(key)) dateGroups.get(key)?.push(task)
+      else if (taskTouchesDays(task, loadedStart, loadedEnd)) dateGroups.get(loadedEnd)?.push(task)
       else if (task.status === 'open' && key < loadedStart) overdue.push(task)
     }
     return {
@@ -336,7 +346,7 @@ export function TasksScreen() {
       overdue: sortTimelineTasks(overdue, 'overdue'),
       undated: sortTimelineTasks(undated, 'undated'),
     }
-  }, [dateKeys, loadedStart, tasks])
+  }, [dateKeys, loadedStart, loadedEnd, tasks])
 
   async function loadBlock(direction: 'earlier' | 'later') {
     if (
@@ -351,8 +361,9 @@ export function TasksScreen() {
     setContinuationError(null)
     try {
       const response = await apiRequest<TaskTimelineResponse>(
-        `/api/tasks/timeline?status=${filter}&from=${encodeURIComponent(`${from}T00:00:00+07:00`)}&to=${encodeURIComponent(`${to}T00:00:00+07:00`)}&limit=50`,
+        taskReadPath(`/api/tasks/timeline?status=${filter}&from=${encodeURIComponent(`${from}T00:00:00+07:00`)}&to=${encodeURIComponent(`${to}T00:00:00+07:00`)}&limit=50`),
       )
+      if (currentScope.current !== requestScope) return
       const terminal =
         response.items.length === 0 &&
         (direction === 'earlier' ? !response.has_previous : !response.has_next)
@@ -408,8 +419,9 @@ export function TasksScreen() {
     setContinuationError(null)
     try {
       const response = await apiRequest<{ items: Task[]; next_cursor: string | null }>(
-        `/api/tasks?status=${filter}&from=${encodeURIComponent(`${cursorRange.from}T00:00:00+07:00`)}&to=${encodeURIComponent(`${cursorRange.to}T00:00:00+07:00`)}&bucket=${bucket}&cursor=${encodeURIComponent(cursor)}&limit=50`,
+        taskReadPath(`/api/tasks?status=${filter}&from=${encodeURIComponent(`${cursorRange.from}T00:00:00+07:00`)}&to=${encodeURIComponent(`${cursorRange.to}T00:00:00+07:00`)}&bucket=${bucket}&cursor=${encodeURIComponent(cursor)}&limit=50`),
       )
+      if (currentScope.current !== requestScope) return
       setExtraTasks((current) => [...current, ...response.items])
       cursorRange.cursors[bucket] = response.next_cursor
       let nextRangeKey = rangeKey
@@ -451,19 +463,19 @@ export function TasksScreen() {
   }
 
   const visibleForFilter = (group: Task[]) =>
-    group.filter((task) => filter === 'all' || task.status === filter)
+    group.filter((task) => matchesTaskStatus(task.status, filter))
 
   function renderGroup(day: string, groupTasks: Task[]) {
     const isToday = day === today
     const visible = visibleForFilter(groupTasks)
     const completed = visible.filter((task) => task.status === 'completed')
-    const open = visible.filter((task) => task.status === 'open')
+    const immediate = visible.filter((task) => task.status !== 'completed')
     if (filter === 'completed' && completed.length === 0) return null
     const isOpen = completedOpen.has(day)
     const hasTasks = visible.length > 0
 
     if (!hasTasks) {
-      if (filter === 'completed') return null
+      if (filter === 'completed' || filter === 'closed') return null
       return (
         <Card
           key={day}
@@ -539,7 +551,7 @@ export function TasksScreen() {
           ) : null}
         </div>
         <div className="space-y-3">
-          {open.map((task) => <TaskCard key={task.id} task={task} migratingPins={migratingPins} onTaskUpdated={handleTaskUpdated} />)}
+          {immediate.map((task) => <TaskCard key={task.id} task={task} migratingPins={migratingPins} onTaskUpdated={handleTaskUpdated} />)}
           {isOpen ? <div id={`task-completed-${day}`} className="space-y-3">{completed.map((task) => <TaskCard key={task.id} task={task} migratingPins={migratingPins} onTaskUpdated={handleTaskUpdated} />)}</div> : null}
         </div>
       </Card>
@@ -603,7 +615,7 @@ export function TasksScreen() {
       <section aria-labelledby="task-list-heading" className="space-y-3">
         <h2 className="sr-only" id="task-list-heading">Danh sách task</h2>
         <div className="flex flex-wrap gap-1" role="group" aria-label="Lọc task">
-          {(['open', 'completed', 'all'] as ListView[]).map((value) => <Button data-testid={`filter-${value}`} className="rounded-full px-4" size="lg" variant={filter === value ? 'selected' : 'ghost'} aria-pressed={filter === value} key={value} onClick={() => setFilter(value)}>{listFilterLabels[value]}</Button>)}
+          {(['open', 'completed', 'closed', 'all'] as ListView[]).map((value) => <Button data-testid={`filter-${value}`} className="rounded-full px-4" size="lg" variant={filter === value ? 'selected' : 'ghost'} aria-pressed={filter === value} key={value} onClick={() => setFilter(value)}>{listFilterLabels[value]}</Button>)}
         </div>
         {timeline.isPending ? <p className="text-sm text-muted-foreground">Đang tải task…</p> : null}
         {timeline.isError ? <div className="flex flex-wrap items-center gap-3"><p className="text-sm text-bad" role="alert">Không tải được việc. Thử lại.</p><Button variant="outline" size="lg" onClick={() => void timeline.refetch()}>Thử lại</Button></div> : null}
@@ -625,6 +637,14 @@ export function TasksScreen() {
         <div data-testid="task-list" className="grid grid-cols-2 gap-3 sm:grid-cols-3 [&>section]:col-span-full">
           {groups.dateGroups.map(({ day, tasks: groupTasks }) => renderGroup(day, groupTasks))}
           {groups.undated.some((task) => task.status === 'open') && filter !== 'completed' ? <section data-testid="task-undated-group" className="space-y-3"><h3 className="text-base font-bold">Chưa xếp ngày</h3>{groups.undated.filter((task) => task.status === 'open').map((task) => <TaskCard key={task.id} task={task} migratingPins={migratingPins} onTaskUpdated={handleTaskUpdated} />)}</section> : null}
+          {groups.undated.some(task => isTaskOutcome(task.status)) ? (
+            <section data-testid="task-undated-outcomes" className="space-y-3">
+              <h3 className="text-base font-bold">Kết quả khác · Chưa xếp ngày</h3>
+              {groups.undated.filter(task => isTaskOutcome(task.status)).map(task =>
+                <TaskCard key={task.id} task={task} migratingPins={migratingPins} onTaskUpdated={handleTaskUpdated} />,
+              )}
+            </section>
+          ) : null}
           {groups.undated.some((task) => task.status === 'completed') && filter !== 'open' ? <section data-testid="task-undated-group" className="space-y-3"><h3 className="text-base font-bold">Chưa xếp ngày</h3><Button data-testid="task-day-completed-toggle" size="lg" variant="ghost" aria-expanded={completedOpen.has('undated')} onClick={() => setCompletedOpen((current) => new Set(current).has('undated') ? new Set([...current].filter((key) => key !== 'undated')) : new Set([...current, 'undated']))}>Đã xong ({groups.undated.filter((task) => task.status === 'completed').length})</Button>{completedOpen.has('undated') ? groups.undated.filter((task) => task.status === 'completed').map((task) => <TaskCard key={task.id} task={task} migratingPins={migratingPins} onTaskUpdated={handleTaskUpdated} />) : null}</section> : null}
         </div>
         <div className="flex flex-wrap gap-2 pt-2">
@@ -658,6 +678,7 @@ const priorityLabels: Record<TaskPriority, string> = {
 const filterLabels: Record<TaskFilter, string> = {
   open: 'Đang mở',
   completed: 'Đã xong',
+  closed: 'Kết quả khác',
   all: 'Tất cả',
 }
 
@@ -676,12 +697,13 @@ function isOverdue(task: Task): boolean {
 }
 
 function formatSchedule(task: Task): string {
+  const start = task.starts_on ? `${task.starts_on.split('-').reverse().join('/')} – ` : ''
   if (task.due_precision === 'date' && task.due_on) {
     const [year, month, day] = task.due_on.split('-')
-    return `${day}/${month}/${year}`
+    return `${start}${day}/${month}/${year}`
   }
   if (task.due_precision === 'datetime' && task.due_at) {
-    return formatDateTimeDue(task.due_at)
+    return start + formatDateTimeDue(task.due_at)
   }
   return 'Chưa xếp lịch'
 }
@@ -758,7 +780,7 @@ const TaskCard = memo(function TaskCard({
       refresh()
       toast(
         <span className="block min-w-0 max-w-full break-words">
-          Đã dời “{task.title}”
+          Đang đồng bộ lịch của “{task.title}”
         </span>,
         {
           duration: 8000,
@@ -774,11 +796,14 @@ const TaskCard = memo(function TaskCard({
   const update = useMutation({
     networkMode: 'always',
     mutationFn: (
-      payload: Partial<TaskPayload> & { status?: TaskStatus; pinned?: boolean },
+      payload: Partial<TaskPayload> & { pinned?: boolean },
     ) =>
       apiRequest<Task>(`/api/tasks/${task.id}`, {
         method: 'PATCH',
-        body: JSON.stringify(payload),
+        body: JSON.stringify({
+          ...payload,
+          ...(isTaskOutcome(task.status) && { expected_version: payload.expected_version ?? task.version }),
+        }),
       }),
     onSuccess: (updated) => {
       onTaskUpdated?.(updated)
@@ -836,6 +861,7 @@ const TaskCard = memo(function TaskCard({
   })
 
   const completedItems = task.items.filter((item) => item.is_completed).length
+  const hasOutcome = isTaskOutcome(task.status)
   const visibleItems = expanded ? task.items : task.items.slice(0, 3)
   const hiddenItems = Math.max(0, task.items.length - 3)
   const mutationError =
@@ -891,6 +917,7 @@ const TaskCard = memo(function TaskCard({
   function rescheduleTo(daysFromNow: number) {
     const previous: TaskSchedule = {
       due_precision: task.due_precision,
+      ...(task.starts_on && { starts_on: task.starts_on }),
       due_on: task.due_on,
       due_at: task.due_at,
     }
@@ -918,16 +945,9 @@ const TaskCard = memo(function TaskCard({
         )}
       >
         <div className="grid grid-cols-[1.5rem_minmax(0,1fr)] items-start gap-3 sm:flex">
-          <Checkbox
-            data-testid="task-checkbox"
-            className="mt-1 size-6 rounded-md"
-            aria-label={`Đánh dấu ${task.title} hoàn thành`}
-            checked={task.status === 'completed'}
-            disabled={update.isPending}
-            onCheckedChange={(checked) =>
-              update.mutate({ status: toggledStatus(checked === true) })
-            }
-          />
+          {hasOutcome ? <span aria-hidden="true" /> : <TaskStatusToggle
+            task={task} testId="task-checkbox" className="mt-1 size-6 rounded-md" disabled={update.isPending}
+          />}
 
           <div className="min-w-0 flex-1">
             <div className="flex flex-wrap items-center gap-2">
@@ -958,6 +978,7 @@ const TaskCard = memo(function TaskCard({
                   </Button>
               </TaskPreview>
               {task.priority ? <PriorityBadge priority={task.priority} /> : null}
+              <TaskOutcomeBadge status={task.status} />
               {task.is_private ? (
                 <PrivateMarker />
               ) : null}
@@ -1028,7 +1049,7 @@ const TaskCard = memo(function TaskCard({
             >
               <Edit3 />
             </Button>
-            <Button
+            {!hasOutcome && <Button
               data-testid="task-delete"
               size="icon-lg"
               variant="ghost"
@@ -1038,13 +1059,13 @@ const TaskCard = memo(function TaskCard({
               onClick={() => remove.mutate()}
             >
               <Trash2 />
-            </Button>
+            </Button>}
           </div>
         </div>
 
         {task.items.length > 0 ? (
           <div className="ml-8 space-y-2">
-            {visibleItems.map((item) => (
+            {hasOutcome ? <TaskChecklistList items={visibleItems} /> : visibleItems.map((item) => (
               <label
                 className="flex min-h-8 items-center gap-3 text-sm text-foreground"
                 key={item.id}
@@ -1100,7 +1121,7 @@ const TaskCard = memo(function TaskCard({
 
       </Card>
 
-      <Dialog open={!!deletingChild} onOpenChange={open=>{if(!open&&!removeItem.isPending)setDeletingChild(null)}}><DialogContent data-testid="task-child-delete-confirm"><DialogHeader><DialogTitle>Xoá mục nhỏ?</DialogTitle><DialogDescription>Xác nhận xoá mục này khỏi task.</DialogDescription></DialogHeader><p className="break-words text-sm">{deletingChild?.content}</p>{removeItem.isError?<p role="alert" className="text-sm text-bad">{errorMessage(removeItem.error)}</p>:null}<div className="flex justify-end gap-2"><Button size="lg" variant="outline" disabled={removeItem.isPending} onClick={()=>setDeletingChild(null)}>Huỷ</Button><Button data-testid="task-child-delete-commit" size="lg" variant="destructive" disabled={removeItem.isPending} onClick={()=>{if(deletingChild)removeItem.mutate(deletingChild,{onSuccess:()=>setDeletingChild(null)})}}>{removeItem.isPending?'Đang xoá…':'Xoá mục'}</Button></div></DialogContent></Dialog>
+      {!hasOutcome && <Dialog open={!!deletingChild} onOpenChange={open=>{if(!open&&!removeItem.isPending)setDeletingChild(null)}}><DialogContent data-testid="task-child-delete-confirm"><DialogHeader><DialogTitle>Xoá mục nhỏ?</DialogTitle><DialogDescription>Xác nhận xoá mục này khỏi task.</DialogDescription></DialogHeader><p className="break-words text-sm">{deletingChild?.content}</p>{removeItem.isError?<p role="alert" className="text-sm text-bad">{errorMessage(removeItem.error)}</p>:null}<div className="flex justify-end gap-2"><Button size="lg" variant="outline" disabled={removeItem.isPending} onClick={()=>setDeletingChild(null)}>Huỷ</Button><Button data-testid="task-child-delete-commit" size="lg" variant="destructive" disabled={removeItem.isPending} onClick={()=>{if(deletingChild)removeItem.mutate(deletingChild,{onSuccess:()=>setDeletingChild(null)})}}>{removeItem.isPending?'Đang xoá…':'Xoá mục'}</Button></div></DialogContent></Dialog>}
       <Dialog
         open={detailsOpen}
         onOpenChange={(open) => {
@@ -1146,9 +1167,9 @@ const TaskCard = memo(function TaskCard({
                 {task.is_private ? (
                   <PrivateMarker />
                 ) : null}
-                <Badge variant={task.status === 'completed' ? 'secondary' : 'outline'}>
+                {hasOutcome ? <TaskOutcomeBadge status={task.status} /> : <Badge variant={task.status === 'completed' ? 'secondary' : 'outline'}>
                   {task.status === 'completed' ? 'Đã xong' : 'Đang mở'}
-                </Badge>
+                </Badge>}
               </div>
 
               <div className="space-y-1">
@@ -1183,6 +1204,8 @@ const TaskCard = memo(function TaskCard({
 
                 {task.items.length === 0 ? (
                   <p className="text-sm text-muted-foreground">Chưa có mục nhỏ.</p>
+                ) : hasOutcome ? (
+                  <TaskChecklistList items={task.items} />
                 ) : (
                   <div className="space-y-2">
                     {task.items.map((item) => (
@@ -1221,7 +1244,9 @@ const TaskCard = memo(function TaskCard({
                   </div>
                 )}
 
-                <form
+                {hasOutcome ? (
+                  <p className="text-sm text-muted-foreground">Mở lại task để sửa checklist hoặc xoá task.</p>
+                ) : <form
                   className="flex gap-2"
                   onSubmit={(event) => {
                     event.preventDefault()
@@ -1247,7 +1272,7 @@ const TaskCard = memo(function TaskCard({
                     <Plus data-icon="inline-start" />
                     Thêm
                   </Button>
-                </form>
+                </form>}
               </div>
 
               <div className="flex flex-wrap gap-2 border-t pt-4">
@@ -1255,7 +1280,7 @@ const TaskCard = memo(function TaskCard({
                   <Edit3 data-icon="inline-start" />
                   Sửa task
                 </Button>
-                <Button
+                {!hasOutcome && <Button
                   size="lg"
                   variant="destructive"
                   disabled={remove.isPending}
@@ -1263,8 +1288,9 @@ const TaskCard = memo(function TaskCard({
                 >
                   <Trash2 data-icon="inline-start" />
                   {remove.isPending ? 'Đang xoá…' : 'Xoá'}
-                </Button>
+                </Button>}
               </div>
+              <TaskStatusActions task={task} />
             </div>
           )}
 
@@ -1288,7 +1314,7 @@ export function LegacyTasksScreen() {
   const tasks = useQuery({
     queryKey: taskQueryKey('all'),
     queryFn: () =>
-      apiRequest<{ items: Task[] }>('/api/tasks?status=all&limit=100'),
+      apiRequest<{ items: Task[] }>(taskReadPath('/api/tasks?status=all&limit=100')),
     refetchInterval: taskRefetchInterval,
     retry: (failureCount, error) =>
       !(error instanceof UnauthenticatedError) && failureCount < 2,
@@ -1412,7 +1438,7 @@ export function LegacyTasksScreen() {
       .filter((task) =>
         activeFilter === 'overdue'
           ? isOverdue(task)
-          : activeFilter === 'all' || task.status === activeFilter,
+          : matchesTaskStatus(task.status, activeFilter),
       )
   }, [activeFilter, projectedLegacyTasks])
 
@@ -1436,7 +1462,7 @@ export function LegacyTasksScreen() {
     })
   }
 
-  const filterValues: ListView[] = ['open', 'completed', 'all']
+  const filterValues: ListView[] = ['open', 'completed', 'closed', 'all']
   if (overdueCount > 0 || activeFilter === 'overdue') filterValues.push('overdue')
 
   return (

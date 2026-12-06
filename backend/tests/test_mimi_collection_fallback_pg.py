@@ -71,7 +71,7 @@ def isolated_0017(pg_dsn):
         asyncio.run(drop())
 
 
-def test_feature_off_0017_existing_task_and_mimi_readers_before_activation(
+def test_feature_off_existing_0017_task_and_mimi_readers_after_schema_expand(
     isolated_0017, monkeypatch
 ):
     monkeypatch.setenv("MIMI_COLLECTION_ENABLED", "0")
@@ -102,6 +102,9 @@ def test_feature_off_0017_existing_task_and_mimi_readers_before_activation(
             )
         finally:
             await c.close()
+        # The current binary serves only after the additive Task schema is installed.
+        # The same pre-existing records must still be readable with Mimi disabled.
+        migrate(url, "upgrade", "0025")
         e = create_async_engine(async_postgres_url(url))
         maker = async_sessionmaker(e, expire_on_commit=False)
         actor = auth()
@@ -170,7 +173,12 @@ def test_0017_downgrade_retains_encrypted_recovery_and_pending_notification_data
     monkeypatch.setenv("MIMI_NOTIFICATIONS_ENABLED", "0")
     get_settings.cache_clear()
 
-    async def seed_and_fingerprint():
+    # Use the current ORM only on its matching schema. The fixture creates no
+    # Task ranges/transition receipts or miGarden state, so those expansions
+    # can be removed before testing the actual 0017 loss categories.
+    migrate(isolated_0017, "upgrade", "0025")
+
+    async def seed():
         e = create_async_engine(async_postgres_url(isolated_0017))
         maker = async_sessionmaker(e, expire_on_commit=False)
         try:
@@ -209,7 +217,6 @@ def test_0017_downgrade_retains_encrypted_recovery_and_pending_notification_data
                 await db.commit()
         finally:
             await e.dispose()
-        return await fingerprint()
 
     async def fingerprint():
         c = await asyncpg.connect(isolated_0017)
@@ -239,7 +246,10 @@ def test_0017_downgrade_retains_encrypted_recovery_and_pending_notification_data
         finally:
             await c.close()
 
-    before = asyncio.run(seed_and_fingerprint())
+    asyncio.run(seed())
+    migrate(isolated_0017, "downgrade", "0017")
+    before = asyncio.run(fingerprint())
+    assert before["revision"] == "0017"
     if kind == "receipt":
         assert len(before["mimi_execution_receipt"]) == 1
         assert before["mimi_execution_receipt"][0]["result_ciphertext"].startswith("mimi:v1:")
