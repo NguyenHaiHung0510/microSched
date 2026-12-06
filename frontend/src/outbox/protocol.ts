@@ -44,14 +44,21 @@ function isSchedule(fields: Fields): boolean {
   const time = fields.due_at
   switch (fields.due_precision) {
     case 'none': return day === null && time === null
-    case 'date': return typeof day === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(day) && time === null
+    case 'date': return isCivilDay(day) && time === null
     case 'datetime': return day === null && isOffsetInstant(time)
     default: return false
   }
 }
 
+function isCivilDay(value: unknown): value is string {
+  return typeof value === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(value) && !value.startsWith('0000-') &&
+    Number.isFinite(Date.parse(value)) && new Date(value).toISOString().slice(0, 10) === value
+}
+
 function isOffsetInstant(value: unknown): value is string {
-  return typeof value === 'string' && /(?:Z|[+-]\d{2}:\d{2})$/i.test(value) && Number.isFinite(Date.parse(value))
+  if (typeof value !== 'string') return false
+  const shape = /^(\d{4}-\d{2}-\d{2})T(?:[01]\d|2[0-3]):[0-5]\d(?::[0-5]\d(?:\.\d{1,6})?)?(?:Z|[+-](?:[01]\d|2[0-3]):[0-5]\d)$/i
+  return shape.test(value) && isCivilDay(value.slice(0, 10)) && Number.isFinite(Date.parse(value))
 }
 
 function isExpectedSchedule(value: unknown): boolean {

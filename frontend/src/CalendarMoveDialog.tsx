@@ -16,8 +16,10 @@ export function CalendarMoveDialog({ target, onMove, onClose }: {
   const [pending, setPending] = useState(false)
   const submitting = useRef(false)
   const input = useRef<HTMLInputElement>(null)
+  const progress = useRef<HTMLParagraphElement>(null)
   const errorId = useId()
   useEffect(() => { if (message) input.current?.focus() }, [message])
+  useEffect(() => { if (pending) progress.current?.focus({ preventScroll: true }) }, [pending])
   const valid = validMoveDay(day)
   let plan: CalendarMoveOperation | undefined
   let planError: string | undefined
@@ -48,8 +50,15 @@ export function CalendarMoveDialog({ target, onMove, onClose }: {
       setPending(false)
     }
   }
-  return <Dialog open onOpenChange={open => !open && onClose()}>
+  function requestClose() {
+    if (!submitting.current) onClose()
+  }
+
+  return <Dialog open onOpenChange={open => { if (!open) requestClose() }}>
     <DialogContent data-testid="calendar-move-dialog" className="max-h-[85vh] overflow-y-auto sm:max-w-md"
+      showCloseButton={!pending}
+      onEscapeKeyDown={event => { if (submitting.current) event.preventDefault() }}
+      onInteractOutside={event => { if (submitting.current) event.preventDefault() }}
       onCloseAutoFocus={event => {
         event.preventDefault()
         document.querySelector<HTMLButtonElement>(
@@ -78,8 +87,11 @@ export function CalendarMoveDialog({ target, onMove, onClose }: {
           {formatFullVietnameseDate(day)}{schedule.due_at ? ` · ${formatVietnamTime({ starts_at: schedule.due_at, ends_at: schedule.due_at, all_day: false }).split('–')[0]}` : ''}
         </p> : null}
         {message ? <p id={errorId} data-testid="calendar-move-error" role="alert" className="break-words text-sm text-bad">{message}</p> : null}
+        {pending ? <p ref={progress} tabIndex={-1} role="status" className="text-xs text-muted-foreground">
+          Đang xử lý lần chuyển. Nếu cần xác minh thêm, Lịch sẽ hiện trạng thái sau khi đóng.
+        </p> : null}
         <div className="flex flex-wrap gap-2">
-          <Button type="button" variant="outline" className="min-h-11" onClick={onClose}>Huỷ</Button>
+          <Button type="button" variant="outline" className="min-h-11" onClick={requestClose} disabled={pending}>Huỷ</Button>
           <Button type="submit" className="min-h-11" disabled={pending}>{pending ? 'Đang chuyển ngày…' : 'Chuyển ngày'}</Button>
         </div>
       </form>

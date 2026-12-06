@@ -75,7 +75,6 @@ import { PRIVATE_SURFACE_CLASS } from '@/private-presentation'
 type Envelope<T> = { items: T[] }
 type SessionLite = { private_until: string | null }
 
-const HEADER_HEIGHT = 56
 const EDGE_EXTEND_PX = 80
 const EXTEND_MONTHS = 6
 const CALENDAR_MODE_KEY = 'microsched:calendar-mode'
@@ -208,8 +207,7 @@ export function CalendarScrollView({ viewSwitch }: { viewSwitch?: ReactNode }) {
   const todayMonthKey = today.slice(0, 7)
   const isDesktop = useIsDesktop()
   const containerRef = useRef<HTMLDivElement>(null)
-  const headerRef = useRef<HTMLDivElement>(null)
-  const [headerHeight, setHeaderHeight] = useState(HEADER_HEIGHT)
+  const [scrollbarWidth, setScrollbarWidth] = useState(0)
   const quickDraft = useRef<CalendarQuickTaskDraft>(null)
   const [calendarMode, setCalendarMode] = useState<'grid' | 'agenda'>(getSavedCalendarMode)
   const [showMiniNav, setShowMiniNav] = useState(false)
@@ -458,7 +456,7 @@ export function CalendarScrollView({ viewSwitch }: { viewSwitch?: ReactNode }) {
   )
 
   const headerMonth = useMemo(() => {
-    // Navigation centers its target week below the measured sticky controls.
+    // Navigation centers its target week in the scrollable calendar.
     // Name that central week, rather than a preceding month at the top edge.
     const visible = new Set(visibleWeekKeys)
     const first = weekRows.find((row) => row.key === centerWeekKey) ?? weekRows.find((row) => visible.has(row.key))
@@ -467,13 +465,14 @@ export function CalendarScrollView({ viewSwitch }: { viewSwitch?: ReactNode }) {
   }, [visibleWeekKeys, centerWeekKey, weekRows, today])
 
   useLayoutEffect(() => {
-    const header = headerRef.current
-    if (!header) return
-    const measure = () => setHeaderHeight(Math.ceil(header.getBoundingClientRect().height))
+    const container = containerRef.current
+    if (!container) return
+    // Match the weekday columns to the scrollport on devices with classic scrollbars.
+    const measure = () => setScrollbarWidth(container.offsetWidth - container.clientWidth)
     measure()
     if (typeof ResizeObserver === 'undefined') return
     const observer = new ResizeObserver(measure)
-    observer.observe(header)
+    observer.observe(container)
     return () => observer.disconnect()
   }, [])
 
@@ -516,7 +515,7 @@ export function CalendarScrollView({ viewSwitch }: { viewSwitch?: ReactNode }) {
         setVisibleWeekKeys((previous) =>
           previous.join(',') === next.join(',') ? previous : next,
         )
-        const center = container.getBoundingClientRect().top + (headerHeight + container.clientHeight) / 2
+        const center = container.getBoundingClientRect().top + container.clientHeight / 2
         const nearest = next.map((key) => {
           const row = container.querySelector<HTMLElement>(`[data-week-key="${key}"]`)
           const bounds = row?.getBoundingClientRect()
@@ -524,19 +523,18 @@ export function CalendarScrollView({ viewSwitch }: { viewSwitch?: ReactNode }) {
         }).sort((a, b) => a.distance - b.distance)[0]
         setCenterWeekKey(nearest?.key ?? null)
       },
-      { root: container, threshold: [0, 0.5, 1], rootMargin: `-${headerHeight}px 0px 0px 0px` },
+      { root: container, threshold: [0, 0.5, 1] },
     )
     for (const row of container.querySelectorAll<HTMLElement>('[data-week-key]')) {
       observer.observe(row)
     }
     return () => observer.disconnect()
-  }, [weekRows, calendarMode, headerHeight])
+  }, [weekRows, calendarMode])
 
   function scrollToRow(row: HTMLElement) {
     const container = containerRef.current
     if (!container) return
-    const centered =
-      row.offsetTop - (container.clientHeight - row.clientHeight) / 2 - headerHeight / 2
+    const centered = row.offsetTop - (container.clientHeight - row.clientHeight) / 2
     container.scrollTop = Math.max(0, centered)
   }
 
@@ -641,19 +639,11 @@ export function CalendarScrollView({ viewSwitch }: { viewSwitch?: ReactNode }) {
   return (
     <div className="-mx-3 flex gap-4 sm:mx-0">
       <div data-testid="calendar-scroll-frame" className="min-w-0 flex-1 overflow-hidden rounded-xl border bg-card p-1 shadow-1">
-      <div
-        data-testid="calendar-scroll-container"
-        ref={containerRef}
-        onScroll={handleScroll}
-        style={{ scrollPaddingTop: headerHeight }}
-        className="relative h-[calc(100dvh-13rem)] min-h-80 min-w-0 overflow-y-auto rounded-lg bg-card [scrollbar-gutter:stable] lg:h-[calc(100dvh-8rem)]"
-     >
+      <div className="flex h-[calc(100dvh-13rem)] min-h-80 min-w-0 flex-col overflow-hidden rounded-lg bg-card lg:h-[calc(100dvh-8rem)]">
+        {/* Keep toolbar focus and activation independent of the saved scroll position. */}
        <div
-         ref={headerRef}
-         className={cn(
-           'sticky top-0 z-10 border-b bg-background px-3 py-2',
-           'flex flex-col gap-2',
-         )}
+          style={{ marginInlineEnd: scrollbarWidth }}
+          className="relative z-10 flex shrink-0 flex-col gap-2 border-b bg-background px-3 py-2"
        >
          <div className="flex flex-wrap items-center justify-between gap-2 w-full">
             <div className="flex min-w-0 flex-wrap items-center gap-2">
@@ -734,6 +724,12 @@ export function CalendarScrollView({ viewSwitch }: { viewSwitch?: ReactNode }) {
           ) : null}
        </div>
 
+        <div
+          data-testid="calendar-scroll-container"
+          ref={containerRef}
+          onScroll={handleScroll}
+          className="relative min-h-0 min-w-0 flex-1 overflow-y-auto [scrollbar-gutter:stable]"
+        >
        {staleWithData ? (
           <p
             data-testid="calendar-stale-indicator"
@@ -1194,6 +1190,7 @@ export function CalendarScrollView({ viewSwitch }: { viewSwitch?: ReactNode }) {
             </div>
           )
         }))}
+        </div>
       </div>
 
       </div>

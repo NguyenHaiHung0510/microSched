@@ -44,6 +44,7 @@ function queueFor(client: QueryClient) {
         ? 'Lần chuyển ngày đang chờ đồng bộ và xác minh.'
         : 'Chưa xác minh được lần chuyển ngày. Xem trạng thái tại mục trên lịch.')
     },
+    privateDraftDropped: () => { toast('Đã bỏ đích chuyển chưa gửi khi khóa riêng tư.') },
     failed: error => { toast.error(importErrorMessage(error)) },
     watch: callback => {
       const unsubscribe = subscribe(callback)
@@ -75,6 +76,7 @@ export function useCalendarMove() {
   return {
     status: queue.status,
     check: queue.check,
+    confirm: queue.confirm,
     dismiss: queue.dismiss,
     pending: queue.pending(),
     async move(target: CalendarMoveTarget, day: string, { allowPublicOffline = false } = {}) {

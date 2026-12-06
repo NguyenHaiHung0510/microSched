@@ -6,10 +6,17 @@ const addDays = (value: string, delta: number) => new Date(Date.parse(value + 'T
 const range = { id: '019a0e2e-0000-7000-8001-000000000099', starts_on: day.slice(0, 8) + '26', ends_on: day.slice(0, 8) + '28',
   label: 'Dấu khoảng synthetic', note_md: null, color: 'rose', is_private: false, created_at: null, updated_at: null }
 
-async function calendar(page: Page) {
+function holdResponse() {
+  let resolve!: () => void
+  const promise = new Promise<void>(done => { resolve = done })
+  return { promise, resolve }
+}
+
+async function calendar(page: Page, annotation = range) {
   const state = {
-    annotation: { ...range } as Omit<typeof range, 'updated_at'> & { updated_at: string | null },
+    annotation: { ...annotation } as Omit<typeof range, 'updated_at'> & { updated_at: string | null },
     writes: 0, rejectNext: false, loseNext: false,
+    beforeWrite: undefined as Promise<void> | undefined,
   }
   await page.route('**/api/calendar/**', async route => {
     const request = route.request(), path = new URL(request.url()).pathname
@@ -23,6 +30,7 @@ async function calendar(page: Page) {
     }
     if (path === '/api/calendar/annotations/' + range.id + '/schedule' && request.method() === 'PATCH') {
       state.writes++
+      await state.beforeWrite
       if (state.loseNext) { state.loseNext = false; return route.abort('failed') }
       if (state.rejectNext) { state.rejectNext = false; return route.fulfill({ status: 422, json: { detail: 'Ngày chưa hợp lệ trong phép thử.' } }) }
       const { expected_schedule: expected, starts_on, ends_on } = request.postDataJSON()
@@ -153,7 +161,19 @@ test('middle-day range move keeps duration, canceled/empty input sends no reques
   await dialog.getByLabel('Chuyển ngày đã chọn tới').fill(last)
   await expect(dialog.getByTestId('calendar-move-preview')).toContainText('3 ngày')
   state.rejectNext = true
+  const send = holdResponse()
+  state.beforeWrite = send.promise
   await dialog.getByRole('button', { name: 'Chuyển ngày', exact: true }).click()
+  try {
+    await expect(dialog.getByRole('button', { name: 'Huỷ', exact: true })).toBeDisabled()
+    await expect(dialog.getByRole('button', { name: 'Đóng', exact: true })).toHaveCount(0)
+    await expect(dialog.getByRole('status')).toBeFocused()
+    await page.keyboard.press('Escape')
+    await page.mouse.click(5, 5)
+    await expect(dialog).toBeVisible()
+  } finally {
+    send.resolve()
+  }
   await expect(dialog.getByTestId('calendar-move-error')).toContainText('Ngày chưa hợp lệ')
   await expect(dialog.getByLabel('Chuyển ngày đã chọn tới')).toHaveValue(last)
   expect(state.annotation).toEqual(range)
@@ -220,7 +240,7 @@ test('toast close and swipe dismiss without Undo or covering Mimi', async ({ pag
   expect(state.annotation.starts_on).toBe(range.starts_on)
 })
 
-test('keeps an unsent follow-up across app navigation and recovers it after the first move', async ({ page, taskApi }) => {
+test('keeps an unsent follow-up across navigation and requires approval when readback has no write ACK', async ({ page, taskApi }) => {
   taskApi.tasks = []
   const state = await calendar(page)
   const middle = day.slice(0, 8) + '27'
@@ -242,11 +262,88 @@ test('keeps an unsent follow-up across app navigation and recovers it after the 
   await page.getByRole('tab', { name: 'Task', exact: true }).click()
   const leave = page.getByTestId('leave-draft-confirm')
   await expect(leave).toBeVisible()
-  await leave.getByRole('button', { name: 'Rời bản nháp', exact: true }).click()
+  await expect(leave).toContainText('Lượt chuyển ngày đang chờ được giữ khi đổi màn hình')
+  await leave.getByRole('button', { name: 'Rời màn hình', exact: true }).click()
   await expect(recovery).toHaveCount(0)
   await page.getByRole('tab', { name: 'Lịch', exact: true }).click()
+  // A separate writer reached the first destination. The read agrees on dates
+  // but Calendar has no receipt for the request that lost its response.
+  state.annotation = { ...state.annotation, starts_on: day.slice(0, 8) + '22',
+    ends_on: day.slice(0, 8) + '24', updated_at: new Date().toISOString() }
   await recovery.getByRole('button', { name: 'Thử lại lần chuyển' }).click()
+  const confirm = recovery.getByRole('button', { name: 'Xác nhận gửi đích' })
+  await expect(confirm).toBeVisible()
+  await expect(recovery).toContainText('Ngày đã đọc lại')
+  expect(state.writes).toBe(1)
+  await expect(page.getByRole('button', { name: 'Hoàn tác', exact: true })).toHaveCount(0)
+  await confirm.click()
   await expect.poll(() => state.annotation.starts_on).toBe(day.slice(0, 8) + '24')
   await expect(recovery).toHaveCount(0)
-  expect(state.writes).toBe(3)
+  expect(state.writes).toBe(2)
+})
+
+test('Task ALREADY_CURRENT requires a new choice before dispatching the queued destination', async ({ page, taskApi, isMobile }) => {
+  test.skip(isMobile, 'Uses desktop drag while the first request is in flight')
+  const task = taskApi.tasks.find(item => !item.is_private)!
+  Object.assign(task, { due_precision: 'date', due_on: day, due_at: null })
+  taskApi.tasks = [task]
+  const firstDay = addDays(day, 1), lastDay = addDays(day, 3)
+  const pending = holdResponse()
+  let writes = 0
+  await page.route(`**/api/tasks/${task.id}/schedule`, async route => {
+    writes++
+    if (writes !== 1) return route.fallback()
+    await pending.promise
+    Object.assign(task, { due_on: firstDay, updated_at: new Date().toISOString() })
+    return route.fulfill({
+      status: 409, json: { detail: 'Lịch đã thay đổi.' },
+      headers: { 'X-MicroSched-Error-Code': 'CALENDAR_SCHEDULE_ALREADY_CURRENT' },
+    })
+  })
+  await calendar(page)
+  const chip = (date: string) => cell(page, date).getByTestId('calendar-task-title')
+  try {
+    await chip(day).dragTo(cell(page, firstDay))
+    await expect.poll(() => writes).toBe(1)
+    await chip(firstDay).dragTo(cell(page, lastDay))
+    const recovery = page.getByTestId('calendar-move-recovery')
+    await expect(recovery).toContainText('Ngày chuyển tiếp chưa gửi')
+    pending.resolve()
+    const approve = recovery.getByRole('button', { name: 'Xác nhận gửi đích' })
+    await expect(approve).toBeVisible()
+    expect(writes).toBe(1)
+    expect(task.due_on).toBe(firstDay)
+    await expect(page.getByRole('button', { name: 'Hoàn tác', exact: true })).toHaveCount(0)
+    await approve.click()
+    await expect.poll(() => task.due_on).toBe(lastDay)
+    expect(writes).toBe(2)
+  } finally {
+    pending.resolve()
+  }
+})
+
+test('private lock removes an unsent destination and shows only the generic notice', async ({ page, taskApi }) => {
+  taskApi.tasks = []
+  const label = 'Dấu riêng tư synthetic canary'
+  const state = await calendar(page, { ...range, label, is_private: true })
+  const middle = day.slice(0, 8) + '27'
+  const submit = async (destination: string) => {
+    await cell(page, middle).getByTestId('calendar-day-open').click({ position: { x: 8, y: 8 } })
+    await page.getByTestId('calendar-annotation-move').click()
+    const dialog = page.getByTestId('calendar-move-dialog')
+    await dialog.getByLabel('Chuyển ngày đã chọn tới').fill(destination)
+    await dialog.getByRole('button', { name: 'Chuyển ngày', exact: true }).click()
+    await expect(dialog).toBeHidden()
+  }
+  state.loseNext = true
+  await submit(day.slice(0, 8) + '23')
+  await submit(day.slice(0, 8) + '25')
+  const recovery = page.getByTestId('calendar-move-recovery')
+  await expect(recovery).toContainText(label)
+  await page.getByTestId('private-lock-now').evaluate(button => (button as HTMLButtonElement).click())
+  await expect(recovery).toHaveCount(0)
+  await expect(page.getByText(label, { exact: true })).toHaveCount(0)
+  await expect(page.locator('[data-sonner-toast] [data-title]').filter({ hasText: 'Đã bỏ đích chuyển chưa gửi' }))
+    .toHaveText('Đã bỏ đích chuyển chưa gửi khi khóa riêng tư.')
+  expect(state.writes).toBe(1)
 })

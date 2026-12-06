@@ -27,6 +27,7 @@ const cancelled = new Map<string,Command[]>()
 let admitting = 0
 const reconciling = new Map<string,Command[]>()
 const calendarScheduleAcks = new Map<string, (updatedAt: string) => void>()
+const unsupportedCommandReason = 'Định dạng/toàn vẹn chưa được hỗ trợ'
 export const getSnapshot = () => snapshot
 export const subscribe = (fn:() => void) => { listeners.add(fn); return () => listeners.delete(fn) }
 export const unlocked = () => context.privateUntil > Date.now()
@@ -78,6 +79,37 @@ export function effectivePrivate(row:Pick<Command,'kind'|'parent'|'requires_priv
   const sourceCreate = ref ? snapshot.rows.find(r => r.kind==='entry.create' && r.entity===ref && r.principal===context.principal) : undefined
   const sourceParent = known('tracker',String(source?.tracker_id??sourceCreate?.parent??''))
   return row.requires_private || Boolean(ref && sourceParent?.is_private !== false) || (parent ? parent.is_private !== false : row.kind==='task.create' ? false : !pendingParent)
+}
+
+function recoverableScheduleHold(row: Command, owner: string, now: number): boolean {
+  return row.kind === 'task.schedule' && row.version === 1 && row.principal === owner &&
+    row.state === 'held' && row.reason === unsupportedCommandReason && !row.invalid &&
+    row.requires_private === false && known('task', row.parent)?.is_private === false &&
+    Number.isSafeInteger(row.operation_id) && row.operation_id! > 0 &&
+    Number.isSafeInteger(row.attempt) && row.attempt >= 0 && row.attempt < Number.MAX_SAFE_INTEGER &&
+    typeof row.attempted === 'boolean' &&
+    Number.isFinite(row.expires_at) && row.expires_at > now &&
+    Number.isFinite(row.next_due) && (row.transport_until === undefined || Number.isFinite(row.transport_until))
+}
+
+function unchangedScheduleHold(current: Command, checked: Command): boolean {
+  const fields = [
+    'id', 'entity', 'parent', 'aggregate', 'payload', 'digest', 'envelope_digest', 'byte_length',
+    'predecessor', 'dependency', 'expires_at', 'requires_private', 'attempt', 'attempted', 'next_due', 'transport_until',
+  ] as const
+  return fields.every(field => current[field] === checked[field])
+}
+
+function canSendRecoveredSchedule(row: Command, owner: string): boolean {
+  const now = Date.now()
+  return navigator.onLine && context.verified && context.principal === owner && context.expires > now &&
+    recoverableScheduleHold(row, owner, now)
+}
+
+function hasScheduleHoldToSend(): boolean {
+  const now = Date.now()
+  return snapshot.rows.some(row => recoverableScheduleHold(row, context.principal, now) &&
+    row.next_due <= now && (row.transport_until ?? 0) <= now)
 }
 export function visibleCommands():Command[] {
   return [...snapshot.rows,...[...reconciling.values()].flat()].filter(row =>
@@ -184,6 +216,7 @@ export async function startOutbox(queryClient:QueryClient):Promise<void> {
           if(key.startsWith('tracker:') && !ids.has(String(row.id)) || key.startsWith('entry:') && !ids.has(String(row.tracker_id))) confirmed.delete(key)
       }
       if (path.startsWith('/api/tasks') || path.startsWith('/api/tracker/')) remember(body)
+      if (path.startsWith('/api/tasks') && hasScheduleHoldToSend()) wake()
       if (path === '/api/private/lock') { lockRequested=false;lockLocal() }
       if (path === '/api/private/unlock') { lockRequested=false;privateEpoch++;checkedGeneration=-1; wake() }
     })
@@ -389,40 +422,65 @@ export async function flush():Promise<void> {
   if (!navigator.locks) { publish({capability:'Trình duyệt chưa hỗ trợ đồng bộ an toàn; đang giữ'}); return }
   running = true
   try {
-    await navigator.locks.request('microsched-outbox-flush',{ifAvailable:true},async lock => {
+    // A legacy tab may broadcast its hold before releasing the flush lock.
+    // Queue for that same lock when repair is ready instead of losing the wake.
+    await navigator.locks.request('microsched-outbox-flush',{ifAvailable:!hasScheduleHoldToSend()},async lock => {
       if (!lock) return
       const current = await db.rows.where('principal').equals(context.principal).toArray()
       if(!current.length)return
       const notBefore=Math.max(0,...current.map(r => r.transport_until??0))
       if(notBefore>Date.now()){schedule(notBefore);return}
       if(!await capability())return
+      const checkedHolds = new Set<string>()
       while (navigator.onLine && context.verified && capable) {
         const owner = context.principal
         const all = (await db.rows.toArray()).sort(byOrder)
         const dangling = all.filter(r => r.principal===owner && (r.predecessor && !all.some(p => p.id===r.predecessor) || r.dependency && !all.some(p => p.id===r.dependency)))
         for (const broken of dangling) await hold(broken,'Thiếu lệnh tiền nhiệm; cần kiểm tra')
         const ids = new Set(all.map(r => r.id))
-        const row = all.find(r => r.principal===owner && r.state!=='rejected' && r.state!=='held' &&
+        const now = Date.now()
+        const canRecover = (row: Command) => !checkedHolds.has(row.id) && row.state === 'held' &&
+          recoverableScheduleHold(row, owner, now)
+        const row = all.find(r => r.principal===owner && r.state!=='rejected' && (r.state!=='held' || canRecover(r)) &&
           (!needsFunding(r) || fundingCapable) &&
           (!r.predecessor || !ids.has(r.predecessor)) && (!r.dependency || !ids.has(r.dependency)) &&
-          r.next_due<=Date.now() && (!effectivePrivate(r) || unlocked()))
+          r.next_due<=now && (!effectivePrivate(r) || unlocked()))
         if (!row) {
           if (!fundingCapable && all.some(needsFunding)) publish({capability:'Máy chủ chưa hỗ trợ nguồn thu; đang giữ khoản chi. Thử đồng bộ lại sau khi cập nhật.'})
-          const due = all.filter(r => r.principal===owner && r.next_due>Date.now() && r.state!=='held' && r.state!=='rejected').map(r => r.next_due)
+          const due = all.filter(r => r.principal===owner && r.next_due>now && r.state!=='rejected' &&
+            (r.state!=='held' || canRecover(r))).map(r => r.next_due)
           if (due.length) schedule(Math.min(...due))
           break
         }
+        const recovered = row.state === 'held'
+        if (recovered) checkedHolds.add(row.id)
         let body:Fields
-        try { body=await decode(row) } catch { await hold(row,'Định dạng/toàn vẹn chưa được hỗ trợ');await changed();continue }
-        if (row.expires_at<=Date.now()) { await hold(row,'Lệnh hết hạn; cần đối chiếu, không tự xoá');await changed();continue }
+        try { body=await decode(row) } catch {
+          if (!recovered) { await hold(row,unsupportedCommandReason); await changed() }
+          continue
+        }
+        if (recovered && ((body.expected_schedule as Fields).is_private !== false ||
+          !canSendRecoveredSchedule(row, owner))) continue
+        if (row.expires_at<=Date.now()) {
+          if (!recovered) { await hold(row,'Lệnh hết hạn; cần đối chiếu, không tự xoá'); await changed() }
+          continue
+        }
         const claim = await db.transaction('rw',db.rows,async () => {
           const current = await db.rows.get(row.operation_id!)
-          if (!current || current.id!==row.id || current.state==='rejected' || current.state==='held') return false
-          await db.rows.update(row.operation_id!,{state:'sending',attempted:true,attempt:row.attempt+1})
+          if (!current || current.id!==row.id || current.state==='rejected') return false
+          if (recovered ? !unchangedScheduleHold(current, row) ||
+            !canSendRecoveredSchedule(current, owner) : current.state==='held') return false
+          // Claim the held envelope directly. No intermediate pending state for an old tab to re-hold.
+          await db.rows.update(row.operation_id!,{state:'sending',attempted:true,attempt:current.attempt+1})
           return true
         })
         if (!claim) continue
         await refresh()
+        if (recovered && !canSendRecoveredSchedule(row, owner)) {
+          await db.rows.update(row.operation_id!,{state:'held',attempted:row.attempted,attempt:row.attempt})
+          await changed()
+          continue
+        }
         try {
           const target = route(row)
           const response = await apiRequest<unknown>(target.path,{method:target.method,

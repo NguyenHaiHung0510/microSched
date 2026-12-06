@@ -11,7 +11,7 @@ import { Button } from '@/components/ui/button'
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from '@/components/ui/dialog'
 import { DomainNavigation, ApplicationMenu } from '@/AppNavigation'
 import { APP_SCREENS, type AppScreen } from '@/app-navigation'
-import { hasUnsavedFormChanges } from '@/draft-baselines'
+import { hasInSessionDrafts, hasUnsavedFormChanges } from '@/draft-baselines'
 import { Card } from '@/components/ui/card'
 import { Toaster } from '@/components/ui/sonner'
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from '@/components/ui/tooltip'
@@ -229,7 +229,25 @@ function SignedIn({ session, onLogoutFailure, trackerPush, onTrackerPush, naviga
       {session.mimi_available && !mimiDockOpen && currentTab !== 'mimi' ? <Tooltip><TooltipTrigger asChild>
         <Button ref={mimiQuickAccess} type="button" size="icon-lg" variant="outline" data-testid="mimi-quick-access" className="mimi-quick-access size-12 rounded-full bg-card shadow-3" aria-label="Chat với Mimi" aria-keyshortcuts="Alt+A" aria-controls="mimi-side-chat" aria-expanded={false} onClick={openMimi}><MimiAvatar size="md" /></Button>
       </TooltipTrigger><TooltipContent side="left">Chat với Mimi · Alt+A</TooltipContent></Tooltip> : null}
-      <Dialog open={pendingNavigation!==null} onOpenChange={open=>{if(!open)setPendingNavigation(null)}}><DialogContent data-testid="leave-draft-confirm"><DialogHeader><DialogTitle>Rời nội dung chưa lưu?</DialogTitle><DialogDescription>Nội dung đang nhập chưa lưu sẽ mất. Bạn có thể ở lại để lưu trước. Các thay đổi đã lưu vào hàng đợi vẫn được giữ.</DialogDescription></DialogHeader>{outboxState.admitting>0?<p role="status">Đang lưu cục bộ. Đợi lưu xong trước khi rời.</p>:null}{savingGarden?<p role="status">Đang lưu cấu hình miGarden. Đợi lưu xong trước khi rời.</p>:null}<div className="flex flex-wrap gap-2"><Button variant="outline" className="min-h-11" onClick={()=>setPendingNavigation(null)}>Ở lại</Button><Button variant="destructive" className="min-h-11" disabled={outboxState.admitting>0||savingGarden} onClick={()=>{if(queryClient.isMutating({mutationKey:gardenConfigMutation}))return;const action=pendingNavigation;setPendingNavigation(null);action?.()}}>Rời bản nháp</Button></div></DialogContent></Dialog>
+      <Dialog open={pendingNavigation!==null} onOpenChange={open=>{if(!open)setPendingNavigation(null)}}><DialogContent data-testid="leave-draft-confirm">
+        <DialogHeader>
+          <DialogTitle>Rời nội dung chưa lưu?</DialogTitle>
+          <DialogDescription>
+            {currentTab === 'calendar' && hasInSessionDrafts()
+              ? 'Lượt chuyển ngày đang chờ được giữ khi đổi màn hình trong tab này. Nếu đóng hoặc tải lại tab, đích chưa gửi sẽ mất. Bản nháp trong biểu mẫu có thể mất khi rời màn hình.'
+              : 'Nội dung đang nhập chưa lưu sẽ mất. Bạn có thể ở lại để lưu trước. Các thay đổi đã lưu vào hàng đợi vẫn được giữ.'}
+          </DialogDescription>
+        </DialogHeader>
+        {outboxState.admitting>0?<p role="status">Đang lưu cục bộ. Đợi lưu xong trước khi rời.</p>:null}
+        {savingGarden?<p role="status">Đang lưu cấu hình miGarden. Đợi lưu xong trước khi rời.</p>:null}
+        <div className="flex flex-wrap gap-2">
+          <Button variant="outline" className="min-h-11" onClick={()=>setPendingNavigation(null)}>Ở lại</Button>
+          <Button variant="destructive" className="min-h-11" disabled={outboxState.admitting>0||savingGarden} onClick={()=>{
+            if(queryClient.isMutating({mutationKey:gardenConfigMutation}))return
+            const action=pendingNavigation;setPendingNavigation(null);action?.()
+          }}>{currentTab === 'calendar' && hasInSessionDrafts() ? 'Rời màn hình' : 'Rời bản nháp'}</Button>
+        </div>
+      </DialogContent></Dialog>
     </div>
   )
 }

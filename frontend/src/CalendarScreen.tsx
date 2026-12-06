@@ -37,6 +37,7 @@ import { CALENDAR_QUERY_OPTIONS } from '@/calendar-queries'
 import { subscribeCalendarTaskCommits } from '@/calendar-task-events'
 import { SourceForm } from '@/SourceForm'
 import { formatShortVietnamDate, vnDayKey } from '@/calendar-scroll'
+import type { CalendarMoveOperation } from '@/calendar-move'
 
 type SourceEnvelope = { items: CalendarSource[] }
 type EventEnvelope = { items: CalendarEvent[] }
@@ -47,8 +48,15 @@ type ConfirmState =
 
 const VIEW_KEY = 'microsched:calendar-view'
 
+function calendarMoveDate(position: CalendarMoveOperation['after']): string {
+  if ('starts_on' in position)
+    return `${formatShortVietnamDate(position.starts_on)} – ${formatShortVietnamDate(position.ends_on)}`
+  if (position.due_on) return formatShortVietnamDate(position.due_on)
+  return position.due_at ? formatShortVietnamDate(vnDayKey(position.due_at)) : 'Không có hạn'
+}
+
 function PendingCalendarMoves() {
-  const { pending, check, dismiss } = useCalendarMove()
+  const { pending, check, confirm, dismiss } = useCalendarMove()
   if (!pending.length) return null
   return (
     <section aria-label="Chuyển ngày đang chờ" data-testid="calendar-move-recovery" data-update-dirty="true"
@@ -56,16 +64,16 @@ function PendingCalendarMoves() {
       <p className="font-bold">Chuyển ngày đang chờ</p>
       <p className="text-xs text-muted-foreground">Các đích chưa gửi chỉ được giữ trong tab này.</p>
       <ul className="space-y-2">
-        {pending.map(({ kind, id, label, destination, status, dismissible, blocked, queued, retryAnnotation }) => {
-          const target = 'starts_on' in destination
-            ? `${formatShortVietnamDate(destination.starts_on)} – ${formatShortVietnamDate(destination.ends_on)}`
-            : destination.due_on ? formatShortVietnamDate(destination.due_on)
-              : destination.due_at ? formatShortVietnamDate(vnDayKey(destination.due_at)) : 'Không có hạn'
+        {pending.map(({ kind, id, label, destination, status, dismissible, blocked, queued, retryAnnotation, confirmationSource }) => {
           return (
             <li key={`${kind}:${id}`} className="flex flex-wrap items-center gap-2">
               <span role="status" className="min-w-0 flex-1 text-xs [overflow-wrap:anywhere]">
-                {label ?? (kind === 'task' ? 'Task' : 'Dấu ngày')} · {target} · {status.message}
+                {label ?? (kind === 'task' ? 'Task' : 'Dấu ngày')} · {calendarMoveDate(destination)} · {status.message}
+                {confirmationSource ? <span className="mt-1 block">Ngày đã đọc lại: {calendarMoveDate(confirmationSource)}</span> : null}
               </span>
+              {confirmationSource ? <Button type="button" variant="outline" size="sm" onClick={() => void confirm(kind, id)}>
+                Xác nhận gửi đích
+              </Button> : null}
               {status.canCheck ? <Button type="button" variant="outline" size="sm" onClick={() => check(kind, id, retryAnnotation)}>
                 {retryAnnotation ? 'Thử lại lần chuyển' : 'Kiểm tra lại'}
               </Button> : null}

@@ -14,6 +14,7 @@ export type CalendarMoveOperation = MoveIdentity & (
   | { kind: 'task'; before: TaskSchedule; after: TaskSchedule; allowPublicOffline?: boolean }
   | { kind: 'annotation'; before: AnnotationDates; after: AnnotationDates }
 )
+/** undoEligible requires a write ACK for this operation, not a matching canonical read. */
 export type CalendarMoveConfirmation = { updatedAt: string | null; undoEligible: boolean }
 
 export class CalendarMoveUnconfirmed extends Error {
@@ -222,7 +223,7 @@ export async function executeCalendarMove(
         throw new CalendarMoveUnconfirmed(taskMoveHasOutboxWork(operation.id))
       }
       const updatedAt = await reconcileCalendarMove(operation, principal)
-      return { updatedAt, undoEligible: updatedAt !== null && acknowledgedAt === updatedAt }
+      return { updatedAt, undoEligible: updatedAt !== null && updatedAt !== operation.expectedUpdatedAt && acknowledgedAt === updatedAt }
     } finally {
       release()
     }
@@ -242,7 +243,7 @@ export async function executeCalendarMove(
     assertCalendarMoveAccess(operation.isPrivate, principal)
     if (row?.id === operation.id && row.is_private === operation.isPrivate && sameDates(row, operation.after)) {
       const updatedAt = row.updated_at ?? null
-      return { updatedAt, undoEligible: updatedAt !== null }
+      return { updatedAt, undoEligible: updatedAt !== null && updatedAt !== operation.expectedUpdatedAt }
     }
   } catch (error) {
     if (error instanceof UnauthenticatedError || error instanceof ApiError && error.status === 401)
