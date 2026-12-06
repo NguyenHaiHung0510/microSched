@@ -13,7 +13,6 @@ import {
   mergeDayChips,
   monthFetchRange,
   monthWeeks,
-  sourceTone,
   vnDayKey,
 } from '../src/calendar-scroll'
 
@@ -220,19 +219,4 @@ test('lastDayOfMonth handles leap and short months', () => {
   assert.equal(lastDayOfMonth(2026, 2), '2026-02-28')
   assert.equal(lastDayOfMonth(2028, 2), '2028-02-29')
   assert.equal(lastDayOfMonth(2026, 12), '2026-12-31')
-})
-
-test('sourceTone maps every SOURCE_COLORS key to existing tokens', () => {
-  assert.deepEqual(sourceTone('rose'), {
-    background: 'var(--rose-100)',
-    color: 'var(--rose-700)',
-  })
-  assert.deepEqual(sourceTone(null), {
-    background: 'var(--n-100)',
-    color: 'var(--n-700)',
-  })
-  for (const key of ['rose', 'amber', 'emerald', 'sky', 'violet', 'slate']) {
-    assert.match(sourceTone(key).background, /^var\(--/)
-    assert.match(sourceTone(key).color, /^var\(--/)
-  }
 })

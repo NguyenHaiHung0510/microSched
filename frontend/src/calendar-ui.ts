@@ -33,44 +33,44 @@ export type ImportReport = {
 }
 
 export const VIETNAM_TIME_ZONE = 'Asia/Ho_Chi_Minh'
-export const SOURCE_COLORS: Record<string, string> = {
-  rose: 'var(--rose-500)',
-  amber: 'var(--warn)',
-  emerald: 'var(--ok)',
-  sky: 'var(--primary)',
-  violet: 'var(--rose-700)',
-  slate: 'var(--n-500)',
-  teal: '#0d9488',
-  indigo: '#4f46e5',
-  orange: '#ea580c',
-  cyan: '#0891b2',
+const SOURCE_PALETTE = {
+  rose: { token: 'var(--rose-500)', label: 'Hồng ấm' },
+  teal: { token: 'var(--calendar-teal)', label: 'Xanh mòng két' },
+  indigo: { token: 'var(--calendar-indigo)', label: 'Chàm hoàng gia' },
+  orange: { token: 'var(--calendar-orange)', label: 'Cam san hô' },
+  emerald: { token: 'var(--calendar-emerald)', label: 'Xanh lục bảo' },
+  // Keep the stored legacy keys and their warm-theme meanings.
+  amber: { token: 'var(--warn)', label: 'Vàng hổ phách' },
+  sky: { token: 'var(--primary)', label: 'Hồng đậm (Chính)' },
+  violet: { token: 'var(--rose-800)', label: 'Mận tím' },
+  slate: { token: 'var(--n-500)', label: 'Xám ấm' },
+  cyan: { token: 'var(--calendar-cyan)', label: 'Xanh lơ biển' },
 }
 
-export const SOURCE_COLOR_LABELS: Record<string, string> = {
-  rose: 'Hồng ấm',
-  amber: 'Vàng hổ phách',
-  emerald: 'Xanh lục bảo',
-  sky: 'Hồng đậm (Chính)',
-  violet: 'Mận tím',
-  slate: 'Xám ấm',
-  teal: 'Xanh mòng két',
-  indigo: 'Chàm hoàng gia',
-  orange: 'Cam san hô',
-  cyan: 'Xanh lơ biển',
+const CURATED_COLOR_KEYS = ['rose', 'teal', 'indigo', 'orange', 'emerald'] as const
+export const CURATED_COLOR_SWATCHES = CURATED_COLOR_KEYS.map(key => ({ key, ...SOURCE_PALETTE[key] }))
+
+function sourceColorKey(color: string | null): keyof typeof SOURCE_PALETTE {
+  const key = color?.trim().toLowerCase() ?? ''
+  return Object.hasOwn(SOURCE_PALETTE, key) ? key as keyof typeof SOURCE_PALETTE : 'slate'
 }
-
-export const SOURCE_COLOR_KEYS = Object.keys(SOURCE_COLORS)
-
-export const CURATED_COLOR_SWATCHES = [
-  { key: 'rose', label: 'Hồng ấm', hex: '#e8698c' },
-  { key: 'teal', label: 'Xanh mòng két', hex: '#0d9488' },
-  { key: 'indigo', label: 'Chàm hoàng gia', hex: '#4f46e5' },
-  { key: 'orange', label: 'Cam san hô', hex: '#ea580c' },
-  { key: 'emerald', label: 'Xanh lục bảo', hex: '#10b981' },
-] as const
 
 export function sourceColorToken(color: string | null): string {
-  return SOURCE_COLORS[color ?? 'slate'] ?? SOURCE_COLORS.slate
+  return SOURCE_PALETTE[sourceColorKey(color)].token
+}
+
+export function sourceColorLabel(color: string | null): string {
+  return SOURCE_PALETTE[sourceColorKey(color)].label
+}
+
+export function sourceTone(color: string | null): { backgroundColor: string; color: string } {
+  const key = sourceColorKey(color)
+  return {
+    backgroundColor: key === 'slate'
+      ? 'var(--n-100)'
+      : `color-mix(in srgb, ${SOURCE_PALETTE[key].token} 14%, var(--card))`,
+    color: 'var(--card-foreground)',
+  }
 }
 
 function dateParts(value: Date): Record<string, string> {

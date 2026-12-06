@@ -12,7 +12,12 @@ async function calendar(page: Page) {
     const request = route.request(), path = new URL(request.url()).pathname
     if (path === '/api/calendar/sources') return route.fulfill({ json: { items: [] } })
     if (path === '/api/calendar/events') return route.fulfill({ json: { items: [] } })
-    if (path === '/api/calendar/annotations' && request.method() === 'GET') return route.fulfill({ json: { items: [state.annotation] } })
+    if (path === '/api/calendar/annotations' && request.method() === 'GET') {
+      const { searchParams } = new URL(request.url())
+      const items = state.annotation.starts_on <= searchParams.get('to')! && state.annotation.ends_on >= searchParams.get('from')!
+        ? [state.annotation] : []
+      return route.fulfill({ json: { items } })
+    }
     if (path === '/api/calendar/annotations/' + range.id && request.method() === 'PATCH') {
       state.writes++
       if (state.rejectNext) { state.rejectNext = false; return route.fulfill({ status: 422, json: { detail: 'Ngày chưa hợp lệ trong phép thử.' } }) }
@@ -103,7 +108,15 @@ test('desktop Task drag retains datetime instead of flattening it to a date', as
   taskApi.tasks = [task]
   Object.assign(task, { due_precision: 'datetime', due_on: null, due_at: day + 'T09:30:12.345+07:00' })
   await calendar(page)
-  await page.locator(`[data-testid="calendar-day-chip-task"][data-task-id="${task.id}"]`).dragTo(cell(page, addDays(day, 2)))
+  const chip = page.locator(`[data-testid="calendar-day-chip-task"][data-task-id="${task.id}"]`)
+  const body = chip.getByTestId('calendar-task-title')
+  await expect(chip.locator('svg.lucide-grip-vertical')).toHaveCount(0)
+  await body.click()
+  await expect(page.getByTestId('calendar-day-dialog')).toBeVisible()
+  await page.keyboard.press('Escape')
+  await expect(page.getByTestId('calendar-day-dialog')).toBeHidden()
+  await body.dragTo(cell(page, addDays(day, 2)))
+  await expect(page.getByTestId('calendar-day-dialog')).toBeHidden()
   await expect.poll(() => Date.parse(task.due_at!)).toBe(Date.parse(addDays(day, 2) + 'T09:30:12.345+07:00'))
   expect(task.due_precision).toBe('datetime'); expect(task.due_on).toBeNull()
 })
@@ -124,7 +137,7 @@ test('middle-day range move keeps duration, canceled/empty input sends no reques
   await dialog.getByRole('button', { name: 'Chuyển ngày', exact: true }).click()
   expect(state.writes).toBe(0)
   await dialog.getByRole('button', { name: 'Huỷ', exact: true }).click()
-  await expect(cell(page, middle)).toBeFocused()
+  await expect(cell(page, middle).getByTestId('calendar-day-open')).toBeFocused()
   expect(state.annotation).toEqual(range)
   await open(); dialog = page.getByTestId('calendar-move-dialog')
   await dialog.getByLabel('Chuyển ngày đã chọn tới').fill(last)
@@ -142,4 +155,46 @@ test('middle-day range move keeps duration, canceled/empty input sends no reques
   await page.getByRole('button', { name: 'Hoàn tác', exact: true }).click()
   await expect.poll(() => state.annotation.starts_on).toBe(range.starts_on)
   expect(state.annotation.ends_on).toBe(range.ends_on)
+})
+
+test('toast close and swipe dismiss without Undo or covering Mimi', async ({ page, taskApi }) => {
+  taskApi.tasks = []
+  const signedIn = new Date().toISOString()
+  await page.route('**/api/me', route => route.fulfill({ json: {
+    email: 'qa@example.test', signed_in_at: signedIn, expires_at: new Date(Date.now() + 3_600_000).toISOString(),
+    private_until: null, private_locked_until: null, pin_is_set: true, pin_is_bootstrap: false, mimi_available: true,
+  } }))
+  const state = await calendar(page)
+  const middle = day.slice(0, 8) + '27'
+  await cell(page, middle).click({ position: { x: 8, y: 8 } })
+  await page.getByTestId('calendar-annotation-move').click()
+  const dialog = page.getByTestId('calendar-move-dialog')
+  await dialog.getByLabel('Chuyển ngày đã chọn tới').fill(middle.slice(0, 8) + '25')
+  await dialog.getByRole('button', { name: 'Chuyển ngày', exact: true }).click()
+  await expect(dialog).toBeHidden()
+  const notice = page.locator('[data-sonner-toast]').filter({ hasText: 'Đã chuyển ngày' })
+  await expect(notice.getByRole('button', { name: 'Hoàn tác' })).toBeVisible()
+  const mimi = page.getByTestId('mimi-quick-access')
+  await expect(mimi).toBeVisible()
+  const [toastBox, mimiBox] = await Promise.all([notice.boundingBox(), mimi.boundingBox()])
+  expect(toastBox!.x + toastBox!.width <= mimiBox!.x || toastBox!.y + toastBox!.height <= mimiBox!.y).toBe(true)
+  await notice.getByRole('button', { name: 'Đóng thông báo' }).click()
+  await expect(notice).toHaveCount(0)
+  expect(state.writes).toBe(1)
+  expect(state.annotation.starts_on).toBe(middle.slice(0, 8) + '24')
+
+  await cell(page, middle.slice(0, 8) + '25').click({ position: { x: 8, y: 8 } })
+  await page.getByTestId('calendar-annotation-move').click()
+  await dialog.getByLabel('Chuyển ngày đã chọn tới').fill(middle)
+  await dialog.getByRole('button', { name: 'Chuyển ngày', exact: true }).click()
+  await expect(dialog).toBeHidden()
+  await expect(notice.getByRole('button', { name: 'Hoàn tác' })).toBeVisible()
+  const box = (await notice.boundingBox())!
+  await page.mouse.move(box.x + 20, box.y + box.height / 2)
+  await page.mouse.down()
+  await page.mouse.move(box.x + 100, box.y + box.height / 2, { steps: 8 })
+  await page.mouse.up()
+  await expect(notice).toHaveCount(0)
+  expect(state.writes).toBe(2)
+  expect(state.annotation.starts_on).toBe(range.starts_on)
 })

@@ -84,6 +84,13 @@
   --heatmap-2: var(--rose-400);
   --heatmap-3: var(--rose-700);
 
+  /* Calendar source swatches. Chip text uses the foreground on a light tint. */
+  --calendar-teal:    #0d9488;
+  --calendar-indigo:  #4f46e5;
+  --calendar-orange:  #ea580c;
+  --calendar-emerald: #10b981;
+  --calendar-cyan:    #0891b2;
+
   /* --- hợp đồng token của shadcn: component đang chạy đọc đúng các tên này --- */
   --background:             var(--n-50);
   --foreground:             var(--n-900);

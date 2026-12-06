@@ -3,7 +3,7 @@ import { Check } from 'lucide-react'
 
 import {
   CURATED_COLOR_SWATCHES,
-  SOURCE_COLOR_LABELS,
+  sourceColorLabel,
   todayInVietnam,
 } from '@/calendar-ui'
 import type { DayAnnotation } from '@/calendar-scroll'
@@ -103,10 +103,13 @@ export function AnnotationForm({
       <div className="space-y-1.5 text-sm font-semibold">
         <span>Màu nhận diện</span>
         <div data-testid="color-swatch-picker" className="flex flex-wrap items-center gap-3 pt-1">
-          <button
+          <Button
             type="button"
+            size="icon"
+            variant="ghost"
             data-testid="color-swatch-none"
             aria-label="Không màu"
+            aria-pressed={!color}
             onClick={() => setColor(null)}
             className={cn(
               'flex size-8 cursor-pointer items-center justify-center rounded-full border-2 border-dashed border-input bg-card transition-all hover:scale-110',
@@ -114,16 +117,19 @@ export function AnnotationForm({
             )}
           >
             {!color ? <Check className="size-4 stroke-[3] text-primary" /> : null}
-          </button>
+          </Button>
 
           {CURATED_COLOR_SWATCHES.map((swatch) => {
-            const isSelected = color === swatch.key
+            const isSelected = color?.trim().toLowerCase() === swatch.key
             return (
-              <button
+              <Button
                 type="button"
+                size="icon"
+                variant="ghost"
                 key={swatch.key}
                 data-testid={`color-swatch-${swatch.key}`}
                 aria-label={swatch.label}
+                aria-pressed={isSelected}
                 onClick={() => setColor(swatch.key)}
                 className={cn(
                   'flex size-8 cursor-pointer items-center justify-center rounded-full border-2 transition-all hover:scale-110',
@@ -131,15 +137,15 @@ export function AnnotationForm({
                     ? 'border-foreground ring-2 ring-primary/40 ring-offset-1 scale-105'
                     : 'border-transparent hover:border-border',
                 )}
-                style={{ backgroundColor: swatch.hex }}
+                style={{ backgroundColor: swatch.token }}
               >
-                {isSelected ? <Check className="size-4 stroke-[3] text-white" /> : null}
-              </button>
+                {isSelected ? <Check className="size-4 rounded-full bg-card p-0.5 stroke-[3] text-foreground" /> : null}
+              </Button>
             )
           })}
         </div>
         <p className="text-xs text-muted-foreground">
-          {color ? (SOURCE_COLOR_LABELS[color] ?? color) : 'Không màu (Mặc định)'}
+          {color ? sourceColorLabel(color) : 'Không màu (Mặc định)'}
         </p>
       </div>
 

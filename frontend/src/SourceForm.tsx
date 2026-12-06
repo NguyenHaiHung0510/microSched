@@ -3,7 +3,7 @@ import { Check } from 'lucide-react'
 
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
-import { CURATED_COLOR_SWATCHES, SOURCE_COLOR_LABELS } from '@/calendar-ui'
+import { CURATED_COLOR_SWATCHES, sourceColorLabel } from '@/calendar-ui'
 import { cn } from '@/lib/utils'
 
 export function SourceForm({
@@ -49,13 +49,16 @@ export function SourceForm({
         <span>Màu nhận diện</span>
         <div data-testid="source-color-swatch-picker" className="flex flex-wrap items-center gap-3 pt-1">
           {CURATED_COLOR_SWATCHES.map((swatch) => {
-            const isSelected = color === swatch.key
+            const isSelected = color.trim().toLowerCase() === swatch.key
             return (
-              <button
+              <Button
                 type="button"
+                size="icon"
+                variant="ghost"
                 key={swatch.key}
                 data-testid={`source-color-swatch-${swatch.key}`}
                 aria-label={swatch.label}
+                aria-pressed={isSelected}
                 onClick={() => setColor(swatch.key)}
                 className={cn(
                   'flex size-8 cursor-pointer items-center justify-center rounded-full border-2 transition-all hover:scale-110',
@@ -63,15 +66,15 @@ export function SourceForm({
                     ? 'border-foreground ring-2 ring-primary/40 ring-offset-1 scale-105'
                     : 'border-transparent hover:border-border',
                 )}
-                style={{ backgroundColor: swatch.hex }}
+                style={{ backgroundColor: swatch.token }}
               >
-                {isSelected ? <Check className="size-4 stroke-[3] text-white" /> : null}
-              </button>
+                {isSelected ? <Check className="size-4 rounded-full bg-card p-0.5 stroke-[3] text-foreground" /> : null}
+              </Button>
             )
           })}
         </div>
         <p className="text-xs text-muted-foreground">
-          {SOURCE_COLOR_LABELS[color] ?? color}
+          {sourceColorLabel(color)}
         </p>
       </div>
       <p className="text-sm text-muted-foreground">

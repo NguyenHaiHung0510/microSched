@@ -1,270 +1,185 @@
-import { useState } from 'react'
-import { Check, GripVertical, LockKeyhole } from 'lucide-react'
+import { useRef, useState } from 'react'
+import { LockKeyhole } from 'lucide-react'
 
-import { formatVietnamTime, type CalendarEvent } from '@/calendar-ui'
-import {
-  mergeDayChips,
-  sourceTone,
-  type DayAnnotation,
-  type TaskSummary,
-} from '@/calendar-scroll'
+import { startCalendarDrag } from '@/calendar-drag'
+import { formatVietnamTime, sourceColorToken, sourceTone, type CalendarEvent } from '@/calendar-ui'
+import { formatFullVietnameseDate, mergeDayChips, type TaskSummary } from '@/calendar-scroll'
 import { Button } from '@/components/ui/button'
+import { Checkbox } from '@/components/ui/checkbox'
 import { cn } from '@/lib/utils'
 import { TaskPreview } from '@/TaskPreview'
 
-export type DropTaskPayload =
-  | { kind: 'quick-new-task'; title: string }
-  | { kind: 'reschedule-task'; taskId: string; fromDay?: string }
-  | { kind: 'move-annotation'; annotationId: string; fromDay: string }
+function TaskChip({ task, day, onSelect, onToggle, previewDisabled, moveMessage }: {
+  task: TaskSummary
+  day: string
+  onSelect: (day: string, opener: HTMLElement) => void
+  onToggle: (taskId: string, status: 'open' | 'completed') => void
+  previewDisabled: boolean
+  moveMessage?: string
+}) {
+  const [dragging, setDragging] = useState(false)
+  const didDrag = useRef(false)
+  const completed = task.status === 'completed'
+  return (
+    <div
+      data-testid="calendar-day-chip-task"
+      data-task-id={task.id}
+      data-private={task.is_private ?? false}
+      className={cn(
+        'pointer-events-auto group flex items-start rounded-sm border border-dashed border-input bg-card/60 text-xs font-semibold text-secondary-foreground hover:border-primary',
+        task.is_private && 'border-s-2 border-s-primary bg-brand-50',
+      )}
+    >
+      <TaskPreview task={task} disabled={previewDisabled || dragging}>
+        <Button
+          type="button"
+          variant="ghost"
+          data-testid="calendar-task-title"
+          aria-label={`Mở chi tiết ${task.title}`}
+          draggable
+          onPointerDown={() => { didDrag.current = false }}
+          onDragStart={event => {
+            didDrag.current = true
+            setDragging(true)
+            startCalendarDrag(event, { kind: 'reschedule-task', taskId: task.id, fromDay: day })
+          }}
+          onDragEnd={() => setDragging(false)}
+          onClick={event => {
+            if (event.detail === 0 || !didDrag.current) onSelect(day, event.currentTarget)
+          }}
+          className="h-auto min-h-6 min-w-0 flex-1 cursor-grab flex-col items-start gap-0 rounded-sm px-1 py-0.5 text-left text-xs font-semibold active:cursor-grabbing"
+        >
+          <span className={cn('line-clamp-2 w-full whitespace-normal leading-4 [overflow-wrap:anywhere]', completed && 'line-through')}>
+            {task.is_private ? <LockKeyhole aria-label="Riêng tư" role="img" className="mr-1 inline size-3 text-primary" /> : null}
+            {task.title}
+          </span>
+          {moveMessage ? <span role="status" className="w-full truncate text-xs">{moveMessage}</span> : null}
+        </Button>
+      </TaskPreview>
+      <Checkbox
+        checked={completed}
+        onCheckedChange={checked => onToggle(task.id, checked ? 'completed' : 'open')}
+        data-testid="calendar-chip-task-toggle"
+        aria-label={`Đổi trạng thái ${task.title}`}
+        className="size-6 shrink-0 rounded-sm after:inset-0"
+      />
+    </div>
+  )
+}
 
 export function DayCell({
-  day,
-  isToday,
-  isOtherMonth,
-  events,
-  tasks,
-  annotations,
-  chipLimit,
-  showAnnotationLabels,
-  sourceColorOf,
-  onSelect,
-  isDesktop = false,
-  onToggleTask,
-  onDropTask,
-  previewDisabled = false,
+  day, column, isToday, isDesktop, isDragOver, events, tasks, chipLimit, rangeLanes, rangeOverflow,
+  sourceColorOf, onSelect, onToggleTask, previewDisabled, moveMessage,
 }: {
   day: string
+  column: number
   isToday: boolean
-  isOtherMonth: boolean
+  isDesktop: boolean
+  isDragOver: boolean
   events: CalendarEvent[]
   tasks: TaskSummary[]
-  annotations: DayAnnotation[]
   chipLimit: number
-  showAnnotationLabels: boolean
+  rangeLanes: number
+  rangeOverflow: number
   sourceColorOf: (sourceId: string) => string | null
-  onSelect: (day: string) => void
-  isDesktop?: boolean
-  onToggleTask?: (taskId: string, newStatus: 'open' | 'completed') => void
-  onDropTask?: (day: string, payload: DropTaskPayload) => void
-  previewDisabled?: boolean
+  onSelect: (day: string, opener: HTMLElement) => void
+  onToggleTask: (taskId: string, newStatus: 'open' | 'completed') => void
+  previewDisabled: boolean
+  moveMessage?: (id: string) => string | undefined
 }) {
-  const [isDragOver, setIsDragOver] = useState(false)
-  const [draggingTask, setDraggingTask] = useState<string | null>(null)
   const merged = mergeDayChips(events, tasks, chipLimit)
-  const visibleAnnotations = annotations.slice(0, 2)
-  const hiddenAnnotations = Math.max(0, annotations.length - 2)
-  const dayNumber = Number(day.slice(8, 10))
-
-  function handleDragOver(e: React.DragEvent) {
-    if (!isDesktop) return
-    e.preventDefault()
-    e.dataTransfer.dropEffect = e.dataTransfer.effectAllowed === 'move' ? 'move' : 'copy'
-    if (!isDragOver) setIsDragOver(true)
-  }
-
-  function handleDragLeave() {
-    setIsDragOver(false)
-  }
-
-  function handleDrop(e: React.DragEvent) {
-    if (!isDesktop) return
-    e.preventDefault()
-    setIsDragOver(false)
-    const raw = e.dataTransfer.getData('application/json') || e.dataTransfer.getData('text/plain')
-    if (!raw || !onDropTask) return
-    try {
-      const payload = JSON.parse(raw) as DropTaskPayload
-      if (payload.kind === 'quick-new-task' || payload.kind === 'reschedule-task' || payload.kind === 'move-annotation') {
-        onDropTask(day, payload)
-      }
-    } catch {
-      // Ignored if non-json drag
-    }
-  }
+  const dateLabel = formatFullVietnameseDate(day)
 
   return (
-    <Button
+    <div
       data-testid="calendar-day-cell"
       data-day={day}
-      variant="ghost"
-      onClick={() => onSelect(day)}
-      onDragOver={handleDragOver}
-      onDragLeave={handleDragLeave}
-      onDrop={handleDrop}
-     className={cn(
-       'flex h-auto min-h-16 w-full flex-col items-stretch justify-start gap-0.5 rounded-lg border p-1 text-left transition-colors sm:min-h-24 md:min-h-28',
+      style={{ gridColumn: column + 1, gridRow: 1 }}
+      className={cn(
+        'relative min-h-16 min-w-0 rounded-lg border p-1 sm:min-h-24 md:min-h-28',
         isToday ? 'border-primary bg-accent' : 'border-transparent',
-       isDragOver && 'border-primary bg-primary/10 ring-2 ring-primary/30',
-     )}
+        isDragOver && 'border-primary bg-primary/10 ring-2 ring-primary/30',
+      )}
     >
-      <div className="flex flex-col gap-0.5">
-        {visibleAnnotations.map((annotation) => (
-          <span
-            data-testid="calendar-day-annotation"
-            data-annotation-id={annotation.id}
-            data-private={annotation.is_private}
-            key={annotation.id}
-            draggable={isDesktop}
-            onDragStart={event => {
-              event.stopPropagation()
-              event.dataTransfer.setData('application/json', JSON.stringify({ kind: 'move-annotation', annotationId: annotation.id, fromDay: day }))
-              event.dataTransfer.effectAllowed = 'move'
-            }}
-            style={sourceTone(annotation.color)}
-            className={cn(
-              'block truncate rounded-sm px-1 py-px text-xs font-semibold',
-              annotation.is_private && 'border-s-2 border-s-primary',
-              !showAnnotationLabels && 'min-h-1.5 py-0',
-              isDesktop && 'cursor-grab active:cursor-grabbing',
-            )}
-          >
-            {isDesktop ? <GripVertical aria-hidden="true" className="mr-0.5 inline size-3" /> : null}
-            {annotation.is_private ? <LockKeyhole aria-label="Riêng tư" role="img" className="mr-1 inline size-3 text-primary" /> : null}
-            {showAnnotationLabels ? annotation.label : null}
-          </span>
-        ))}
-        {hiddenAnnotations > 0 ? (
-          <span className="px-1 text-xs font-semibold text-muted-foreground">
-            +{hiddenAnnotations}
-          </span>
-        ) : null}
-      </div>
-
-      <span
-        className={cn(
-          'text-sm font-bold',
-          isToday
-            ? 'text-accent-foreground'
-            : isOtherMonth
-              ? 'text-muted-foreground'
-              : 'text-foreground',
-        )}
-      >
-        {dayNumber}
-      </span>
-
-      <div className="flex flex-col gap-0.5">
-        {merged.chips.map((chip) =>
-          chip.kind === 'event' ? (
-            <span
-              data-testid="calendar-day-chip-event"
-              key={chip.event.id}
-              title={chip.event.location ? `${chip.event.title} · ${chip.event.location}` : chip.event.title}
-              style={sourceTone(sourceColorOf(chip.event.source_id))}
-              className={cn('rounded-sm px-1 py-px text-xs font-bold', isDesktop ? 'line-clamp-2 whitespace-normal [overflow-wrap:anywhere] leading-4' : 'block truncate')}
+      <Button
+        type="button"
+        data-testid="calendar-day-open"
+        aria-label={dateLabel}
+        aria-current={isToday ? 'date' : undefined}
+        variant="ghost"
+        onClick={event => onSelect(day, event.currentTarget)}
+        className="absolute inset-0 h-full w-full rounded-lg"
+      />
+      <div className="pointer-events-none relative flex flex-col gap-0.5">
+        <span className={cn('h-5 text-sm leading-5 font-bold', isToday && 'text-accent-foreground')}>
+          {Number(day.slice(8, 10))}
+        </span>
+        {rangeLanes > 0 ? <div aria-hidden="true" style={{ blockSize: `calc(${rangeLanes} * var(--calendar-range-step))` }} /> : null}
+        <div
+          className="flex min-w-0 flex-col gap-0.5"
+        >
+          {rangeOverflow > 0 ? (
+            <Button
+              type="button"
+              variant="ghost"
+              size="xs"
+              data-testid="calendar-annotation-overflow"
+              aria-label={`Xem thêm ${rangeOverflow} dấu ngày · ${dateLabel}`}
+              onClick={event => onSelect(day, event.currentTarget)}
+              className="pointer-events-auto h-6 w-fit max-w-full self-start px-1 text-muted-foreground"
             >
-              {!chip.event.all_day && isDesktop ? (
-                <span className="mr-1 font-semibold">
-                  {formatVietnamTime(chip.event).split('–')[0]}
+              +{rangeOverflow}
+            </Button>
+          ) : null}
+          {merged.chips.map(chip => {
+            if (chip.kind === 'event') {
+              const event = chip.event
+              const color = sourceColorOf(event.source_id)
+              return (
+                <span
+                  data-testid="calendar-day-chip-event"
+                  key={event.id}
+                  title={event.location ? `${event.title} · ${event.location}` : event.title}
+                  style={{ ...sourceTone(color), borderInlineStartColor: sourceColorToken(color) }}
+                  className={cn('rounded-sm border-s-2 bg-muted px-1 py-px text-xs font-bold',
+                    isDesktop ? 'line-clamp-2 whitespace-normal [overflow-wrap:anywhere] leading-4' : 'block truncate')}
+                >
+                  {!event.all_day && isDesktop ? <span className="mr-1 font-semibold">{formatVietnamTime(event).split('–')[0]}</span> : null}
+                  {event.title}
                 </span>
-              ) : null}
-              {chip.event.title}
-            </span>
-          ) : isDesktop ? (
-            <div
-              data-testid="calendar-day-chip-task"
-              data-task-id={chip.task.id}
-              data-private={chip.task.is_private ?? false}
-              key={chip.task.id}
-              draggable={isDesktop}
-              onDragStart={(e) => {
-                if (!isDesktop) return
-                setDraggingTask(chip.task.id)
-                e.stopPropagation()
-                e.dataTransfer.setData(
-                  'application/json',
-                  JSON.stringify({
-                    kind: 'reschedule-task',
-                    taskId: chip.task.id,
-                    fromDay: day,
-                  }),
-                )
-                e.dataTransfer.effectAllowed = 'move'
-              }}
-              onDragEnd={() => setDraggingTask(null)}
-              className={cn(
-                'group flex items-start justify-between gap-1 rounded-sm border border-dashed border-input bg-card/60 px-1 py-0.5 text-xs font-semibold text-secondary-foreground hover:border-primary',
-                chip.task.is_private && 'border-s-2 border-s-primary bg-brand-50',
-                chip.task.status === 'completed' && 'line-through',
-              )}
-            >
-              <TaskPreview task={chip.task} disabled={previewDisabled || draggingTask === chip.task.id}>
+              )
+            }
+            const task = chip.task
+            const message = moveMessage?.(task.id)
+            return isDesktop ? (
+              <TaskChip key={task.id} task={task} day={day} onSelect={onSelect} onToggle={onToggleTask}
+                previewDisabled={previewDisabled} moveMessage={message} />
+            ) : (
               <span
-                data-testid="calendar-task-title"
-                role="button" tabIndex={0} aria-label={`Mở chi tiết ${chip.task.title}`}
-                onKeyDown={event => {
-                  if (event.key !== 'Enter' && event.key !== ' ') return
-                  event.preventDefault(); event.stopPropagation(); onSelect(day)
-                }}
+                data-testid="calendar-day-chip-task"
+                data-task-id={task.id}
+                data-private={task.is_private ?? false}
+                key={task.id}
                 className={cn(
-                  'outline-none focus-visible:ring-2 focus-visible:ring-ring min-w-0 flex-1 line-clamp-2 whitespace-normal [overflow-wrap:anywhere] leading-4',
-                  chip.task.status === 'completed' && 'line-through',
+                  'block min-w-0 rounded-sm border border-dashed border-input px-1 py-px text-xs font-semibold text-secondary-foreground',
+                  task.is_private && 'border-s-2 border-s-primary bg-brand-50',
                 )}
               >
-                <GripVertical aria-hidden="true" className="inline size-3 shrink-0" />
-                {chip.task.is_private ? <LockKeyhole aria-label="Riêng tư" role="img" className="mr-1 inline size-3 text-primary" /> : null}
-                {chip.task.title}
-              </span>
-              </TaskPreview>
-              {onToggleTask ? (
-                <span
-                  role="checkbox"
-                  tabIndex={0}
-                  aria-checked={chip.task.status === 'completed'}
-                  data-testid="calendar-chip-task-toggle"
-                  aria-label={`Đổi trạng thái ${chip.task.title}`}
-                  onKeyDown={(event) => {
-                    if (event.key !== 'Enter' && event.key !== ' ') return
-                    event.preventDefault()
-                    event.stopPropagation()
-                    onToggleTask(chip.task.id, chip.task.status === 'completed' ? 'open' : 'completed')
-                  }}
-                  onClick={(e) => {
-                    e.stopPropagation()
-                    onToggleTask(
-                      chip.task.id,
-                      chip.task.status === 'completed' ? 'open' : 'completed',
-                    )
-                  }}
-                  className={cn(
-                    'flex size-6 shrink-0 items-center justify-center rounded border border-input transition-colors hover:border-primary focus-visible:outline-none focus-visible:ring-2 focus-visible:ring-primary',
-                    chip.task.status === 'completed'
-                      ? 'border-primary bg-primary text-primary-foreground'
-                      : 'bg-background',
-                  )}
-                >
-                  {chip.task.status === 'completed' ? (
-                    <Check className="size-2.5 stroke-[3]" />
-                  ) : null}
+                <span className={cn('block truncate', task.status === 'completed' && 'line-through')}>
+                  {task.is_private ? <LockKeyhole aria-label="Riêng tư" role="img" className="mr-1 inline size-3 text-primary" /> : null}
+                  {task.title}
                 </span>
-              ) : null}
-            </div>
-          ) : (
-            <span
-              data-testid="calendar-day-chip-task"
-              data-private={chip.task.is_private ?? false}
-              key={chip.task.id}
-              title={chip.task.title}
-              className={cn(
-                'block truncate rounded-sm border border-dashed border-input px-1 py-px text-xs font-semibold text-secondary-foreground',
-                chip.task.is_private && 'border-s-2 border-s-primary bg-brand-50',
-                chip.task.status === 'completed' && 'line-through',
-              )}
-            >
-              {chip.task.is_private ? <LockKeyhole aria-label="Riêng tư" role="img" className="mr-1 inline size-3 text-primary" /> : null}
-              {chip.task.title}
+                {message ? <span role="status" className="block truncate">{message}</span> : null}
+              </span>
+            )
+          })}
+          {merged.overflow > 0 ? (
+            <span data-testid="calendar-day-overflow" className="px-1 text-xs font-semibold text-muted-foreground">
+              +{merged.overflow}
             </span>
-          ),
-        )}
-        {merged.overflow > 0 ? (
-          <span
-            data-testid="calendar-day-overflow"
-            className="px-1 text-xs font-semibold text-muted-foreground"
-          >
-            +{merged.overflow}
-          </span>
-        ) : null}
+          ) : null}
+        </div>
       </div>
-    </Button>
+    </div>
   )
 }

@@ -14,6 +14,7 @@ import {
   importErrorMessage,
   rangeQuery,
   sourceColorToken,
+  sourceTone,
   todayInVietnam,
   type CalendarEvent,
   type CalendarSource,
@@ -87,7 +88,8 @@ const EventCard = memo(function EventCard({
     <Card
       data-testid="calendar-event-card"
       data-event-id={event.id}
-      className="gap-3 p-4 shadow-1 ring-0"
+      className="gap-3 border-s-2 p-4 shadow-1 ring-0"
+      style={{ ...sourceTone(source?.color ?? null), borderInlineStartColor: sourceColorToken(source?.color ?? null) }}
     >
       <div className="flex items-start gap-3">
         <span
@@ -97,17 +99,17 @@ const EventCard = memo(function EventCard({
         />
         <div className="min-w-0 flex-1 space-y-1">
           <p className="break-words text-base font-bold">{event.title}</p>
-          <p className="text-sm text-muted-foreground">
+          <p className="text-sm">
             {formatVietnamTime(event)} · {source?.name ?? 'Nguồn không còn'}
           </p>
           {event.location ? <p className="break-words text-sm">{event.location}</p> : null}
           {event.description_md ? (
-            <p className="whitespace-pre-wrap break-words text-sm text-muted-foreground">
+            <p className="whitespace-pre-wrap break-words text-sm text-secondary-foreground">
               {event.description_md}
             </p>
           ) : null}
           {source?.kind === 'ics' ? (
-            <p className="text-sm text-warn">
+            <p className="text-sm font-semibold text-secondary-foreground">
               Buổi này thuộc nguồn nhập từ file — sửa tay sẽ mất khi nhập lại.
             </p>
           ) : null}
@@ -244,8 +246,11 @@ export function CalendarScreen() {
         body: JSON.stringify(body),
       })
     },
-    onSuccess: () => {
+    onSuccess: (updated) => {
       setEditingSource(null)
+      queryClient.setQueryData<SourceEnvelope>(['calendar', 'sources'], current => current && ({
+        items: current.items.map(source => source.id === updated.id ? updated : source),
+      }))
       refreshCalendar()
     },
     onError: (error) => setSourceError(importErrorMessage(error)),
@@ -360,43 +365,45 @@ export function CalendarScreen() {
     } catch {
       // Storage bị chặn (private mode) không được làm hỏng việc chuyển view.
     }
+    requestAnimationFrame(() => {
+      document.querySelector<HTMLButtonElement>(`[data-testid="calendar-view-toggle-${next}"]`)?.focus({ preventScroll: true })
+    })
   }
+
+  const viewSwitch = (
+    <div className="flex shrink-0 gap-1 rounded-lg bg-muted p-1" role="group" aria-label="Chế độ xem lịch">
+      <Button
+        data-testid="calendar-view-toggle-grid"
+        size="sm"
+        variant={view === 'grid' ? 'secondary' : 'ghost'}
+        aria-pressed={view === 'grid'}
+        onClick={() => chooseView('grid')}
+      >
+        Lịch
+      </Button>
+      <Button
+        data-testid="calendar-view-toggle-list"
+        size="sm"
+        variant={view === 'list' ? 'secondary' : 'ghost'}
+        aria-pressed={view === 'list'}
+        onClick={() => chooseView('list')}
+      >
+        Danh sách
+      </Button>
+    </div>
+  )
 
   return (
     <div className="space-y-5">
-      <div className="flex flex-wrap items-center justify-between gap-3">
-        <div>
-          <h2 className="text-xl font-extrabold tracking-tight">Lịch</h2>
-          <p className="text-sm text-muted-foreground">
-            {view === 'grid'
-              ? 'Lịch cuộn theo tháng, tuần bắt đầu Thứ Hai.'
-              : 'Danh sách 30 ngày theo giờ Việt Nam.'}
-          </p>
-        </div>
-        <div className="flex gap-1 rounded-lg bg-muted p-1" role="group" aria-label="Chế độ xem lịch">
-          <Button
-            data-testid="calendar-view-toggle-grid"
-            size="sm"
-            variant={view === 'grid' ? 'secondary' : 'ghost'}
-            aria-pressed={view === 'grid'}
-            onClick={() => chooseView('grid')}
-          >
-            Lịch
-          </Button>
-          <Button
-            data-testid="calendar-view-toggle-list"
-            size="sm"
-            variant={view === 'list' ? 'secondary' : 'ghost'}
-            aria-pressed={view === 'list'}
-            onClick={() => chooseView('list')}
-          >
-            Danh sách
-          </Button>
-        </div>
-      </div>
-
-      {view === 'grid' ? <CalendarScrollView /> : (
+      {view === 'grid' ? <CalendarScrollView viewSwitch={viewSwitch} /> : (
         <div className="space-y-5">
+          <div className="flex flex-wrap items-center justify-between gap-3">
+            <div>
+              <h2 className="text-xl font-extrabold tracking-tight">Lịch</h2>
+              <p className="text-sm text-muted-foreground">Danh sách 30 ngày theo giờ Việt Nam.</p>
+            </div>
+            {viewSwitch}
+          </div>
           {sourceError || mutationError ? (
         <p className="text-sm text-bad" role="alert">
           {sourceError ?? importErrorMessage(mutationError)}

@@ -1,0 +1,42 @@
+.app-toaster {
+  /* Leave the bottom navigation and Mimi launcher reachable at phone widths. */
+  --app-toast-bottom: max(
+    calc(9rem + env(safe-area-inset-bottom)),
+    calc(var(--app-toast-viewport-inset, 0px) + 1rem)
+  );
+}
+
+@media (min-width: 1024px) {
+  .app-toaster {
+    --app-toast-bottom: max(1.5rem, env(safe-area-inset-bottom));
+  }
+}
+
+.app-toaster [data-sonner-toast][data-styled="true"]:has(> [data-close-button]) {
+  padding-inline-end: 3.25rem;
+}
+
+.app-toaster [data-sonner-toast][data-styled="true"] [data-close-button] {
+  inset-inline: auto 0.5rem;
+  top: 50%;
+  width: 2rem;
+  height: 2rem;
+  transform: translateY(-50%);
+}
+
+.app-toaster [data-sonner-toast][data-styled="true"] [data-content] {
+  overflow-wrap: anywhere;
+}
+
+.app-toaster [data-sonner-toast][data-styled="true"] {
+  font-family: var(--font-sans);
+}
+
+.app-toaster [data-sonner-toast][data-styled="true"] [data-action] {
+  min-height: 2rem;
+}
+
+.app-toaster [data-sonner-toast][data-styled="true"] :is([data-close-button], [data-button]):focus-visible {
+  outline: 2px solid var(--ring);
+  outline-offset: 2px;
+}

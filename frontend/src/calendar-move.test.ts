@@ -19,6 +19,8 @@ describe('calendar move temporal shape', () => {
     expect(after.due_on).toBeNull()
     expect(Date.parse(after.due_at!)).toBe(Date.parse('2026-11-01T23:30:45.123+07:00'))
     expect(taskSchedule(before).due_at).toBe(before.due_at)
+    expect(shiftedTaskSchedule({ ...before, due_at: '2026-10-26T23:30:45.123456+07:00' }, '2026-11-01').due_at)
+      .toBe('2026-11-01T16:30:45.123456Z')
   })
   it('moves a middle-grabbed range across a month without changing inclusive duration', () => {
     expect(shiftedAnnotation({ starts_on: '2026-10-26', ends_on: '2026-10-28' }, '2026-10-27', '2026-10-31'))

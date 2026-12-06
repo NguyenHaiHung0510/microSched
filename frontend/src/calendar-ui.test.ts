@@ -7,10 +7,10 @@ import {
   eventDialogErrorMessage,
   groupEvents,
   rangeQuery,
-  SOURCE_COLOR_KEYS,
-  SOURCE_COLOR_LABELS,
-  SOURCE_COLORS,
+  CURATED_COLOR_SWATCHES,
+  sourceColorLabel,
   sourceColorToken,
+  sourceTone,
   vietnamInputToIso,
 } from '@/calendar-ui'
 import {
@@ -55,16 +55,26 @@ describe('calendar UI helpers', () => {
   it('falls back to slate for an unknown or missing source color', () => {
     expect(sourceColorToken(null)).toBe('var(--n-500)')
     expect(sourceColorToken('unknown')).toBe('var(--n-500)')
+    expect(sourceColorToken('constructor')).toBe('var(--n-500)')
+    expect(sourceTone('invalid')).toEqual(sourceTone('slate'))
   })
 
-  it('provides expanded curated color palette with labels', () => {
-    expect(SOURCE_COLOR_KEYS).toContain('teal')
-    expect(SOURCE_COLOR_KEYS).toContain('indigo')
-    expect(SOURCE_COLOR_KEYS).toContain('orange')
-    expect(SOURCE_COLOR_KEYS).toContain('cyan')
-    expect(SOURCE_COLORS.teal).toBe('#0d9488')
-    expect(SOURCE_COLOR_LABELS.teal).toBe('Xanh mòng két')
-    expect(sourceColorToken('teal')).toBe('#0d9488')
+  it('uses the same color token for the picker, dot and calendar tint', () => {
+    expect(CURATED_COLOR_SWATCHES.map(swatch => swatch.key)).toEqual(['rose', 'teal', 'indigo', 'orange', 'emerald'])
+    const tints = CURATED_COLOR_SWATCHES.map(swatch => {
+      expect(sourceColorLabel(swatch.key)).toBe(swatch.label)
+      expect(sourceColorToken(swatch.key)).toBe(swatch.token)
+      const tone = sourceTone(swatch.key)
+      expect(tone.backgroundColor).toContain(swatch.token)
+      expect(tone.color).toBe('var(--card-foreground)')
+      return tone.backgroundColor
+    })
+    expect(new Set(tints).size).toBe(5)
+    for (const legacy of ['amber', 'sky', 'violet', 'cyan']) {
+      expect(sourceTone(legacy).backgroundColor).toContain(sourceColorToken(legacy))
+      expect(sourceTone(legacy)).not.toEqual(sourceTone(null))
+    }
+    expect(sourceTone(' TEAL ')).toEqual(sourceTone('teal'))
   })
 
   it('groups event cards by their Vietnam calendar day', () => {

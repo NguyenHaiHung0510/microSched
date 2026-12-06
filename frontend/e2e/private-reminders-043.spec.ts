@@ -53,7 +53,7 @@ test('calendar private task and annotation show markers in grid and full day det
   await page.getByRole('tab', { name: 'Lịch' }).click()
   const day = page.locator(`[data-testid="calendar-day-cell"][data-day="${today}"]`)
   await expect(day.locator('[data-testid="calendar-day-chip-task"][data-private="true"]')).toBeVisible()
-  await expect(day.locator('[data-testid="calendar-day-annotation"][data-private="true"]')).toBeVisible()
+  await expect(page.locator(`[data-testid="calendar-day-annotation"][data-first-day="${today}"][data-private="true"]`)).toBeVisible()
   await day.click({ position: { x: 5, y: 5 } })
   await expect(page.getByTestId('calendar-day-dialog')).toBeVisible()
   await expect(page.getByTestId('calendar-day-task').getByTestId('private-marker')).toBeVisible()

@@ -10,6 +10,7 @@ import {
   formatVietnamTime,
   importErrorMessage,
   sourceColorToken,
+  sourceTone,
   type CalendarEvent,
   type CalendarSource,
 } from '@/calendar-ui'
@@ -37,15 +38,14 @@ import { TaskForm } from '@/TaskForm'
 import { cn } from '@/lib/utils'
 import { restoreTask } from '@/task-undo'
 import {
-  rescheduleTaskSchedule,
   scheduleDay,
-  type TaskSchedule,
   type TaskWritePayload,
 } from '@/task-ui'
 import { CALENDAR_FAMILY_KEY } from '@/calendar-queries'
 import { PrivateMarker } from '@/PrivateMarker'
 import { PRIVATE_SURFACE_CLASS } from '@/private-presentation'
 import type { CalendarMoveTarget } from '@/calendar-move'
+import type { CalendarMoveKind, CalendarMoveStatus } from '@/calendar-move-queue'
 
 type OpenTaskPage = { items: CalendarTask[]; next_cursor?: string | null }
 
@@ -69,6 +69,18 @@ type AnnotationFormState =
   | { mode: 'edit'; annotation: DayAnnotation }
   | null
 
+function MoveFeedback({ status, onCheck }: { status?: CalendarMoveStatus; onCheck: () => void }) {
+  if (!status) return null
+  return (
+    <div className="space-y-1">
+      <p role="status" className="text-xs text-muted-foreground">{status.message}</p>
+      {status.canCheck ? (
+        <Button type="button" variant="outline" size="sm" onClick={onCheck}>Kiểm tra lần lưu</Button>
+      ) : null}
+    </div>
+  )
+}
+
 function DayOverdueTasksSection({
   day,
   open,
@@ -77,7 +89,8 @@ function DayOverdueTasksSection({
   onMoveTask,
   onToggleStatus,
   onDeleteTask,
-  isRescheduling,
+  moveStatus,
+  onCheckMove,
   isDeleting,
 }: {
   day: string
@@ -87,7 +100,8 @@ function DayOverdueTasksSection({
   onMoveTask: (task: CalendarTask) => void
   onToggleStatus: (variables: { taskId: string; status: 'completed' | 'open' }) => void
   onDeleteTask: (taskId: string) => void
-  isRescheduling: boolean
+  moveStatus: (kind: CalendarMoveKind, id: string) => CalendarMoveStatus | undefined
+  onCheckMove: (kind: CalendarMoveKind, id: string) => void
   isDeleting: boolean
 }) {
   const [extraOverdue, setExtraOverdue] = useState<CalendarTask[]>([])
@@ -209,23 +223,26 @@ function DayOverdueTasksSection({
                         }}
                         className="size-4 rounded-sm ml-1"
                       />
-                      <Button
-                        variant="ghost"
-                        data-testid="calendar-day-overdue-task-edit-trigger"
-                        className={cn(
-                          'h-auto min-w-0 max-w-full flex-1 flex-col items-start justify-start whitespace-normal [overflow-wrap:anywhere] p-1 text-left text-sm font-semibold hover:bg-transparent hover:underline',
-                          task.status === 'completed' && 'line-through',
-                        )}
-                        onClick={() => onEditTask(task)}
-                      >
-                        <span className="min-w-0 max-w-full [overflow-wrap:anywhere]">{task.title}</span>
-                        {scheduleDay(task) ? (
-                          <span className="text-xs font-bold text-bad">
-                            Hạn: {formatShortVietnamDate(scheduleDay(task) as string)}
-                          </span>
-                        ) : null}
-                        {task.is_private ? <PrivateMarker /> : null}
-                      </Button>
+                      <div className="min-w-0 flex-1">
+                        <Button
+                          variant="ghost"
+                          data-testid="calendar-day-overdue-task-edit-trigger"
+                          className={cn(
+                            'h-auto min-w-0 max-w-full flex-col items-start justify-start whitespace-normal [overflow-wrap:anywhere] p-1 text-left text-sm font-semibold hover:bg-transparent hover:underline',
+                            task.status === 'completed' && 'line-through',
+                          )}
+                          onClick={() => onEditTask(task)}
+                        >
+                          <span className="min-w-0 max-w-full [overflow-wrap:anywhere]">{task.title}</span>
+                          {scheduleDay(task) ? (
+                            <span className="text-xs font-bold text-bad">
+                              Hạn: {formatShortVietnamDate(scheduleDay(task) as string)}
+                            </span>
+                          ) : null}
+                          {task.is_private ? <PrivateMarker /> : null}
+                        </Button>
+                        <MoveFeedback status={moveStatus('task', task.id)} onCheck={() => onCheckMove('task', task.id)} />
+                      </div>
                       <Button
                         size="icon-sm"
                         variant="ghost"
@@ -233,7 +250,6 @@ function DayOverdueTasksSection({
                         className="text-muted-foreground hover:text-foreground"
                         aria-label={`Dời ${task.title} sang ngày này`}
                         title="Dời sang ngày này"
-                        disabled={isRescheduling}
                         onClick={() => onMoveTask(task)}
                       >
                         <Calendar className="size-4" />
@@ -278,6 +294,10 @@ export function DayDetailDialog({
   sourceById,
   privateLocked,
   onRequestMove,
+  onMoveTask,
+  moveStatus,
+  onCheckMove,
+  onRestoreFocus,
 }: {
   open: boolean
   onOpenChange: (open: boolean) => void
@@ -289,6 +309,10 @@ export function DayDetailDialog({
   sourceById: Map<string, CalendarSource>
   privateLocked: boolean
   onRequestMove?: (target: CalendarMoveTarget) => void
+  onMoveTask: (task: CalendarTask, day: string) => Promise<void>
+  moveStatus: (kind: CalendarMoveKind, id: string) => CalendarMoveStatus | undefined
+  onCheckMove: (kind: CalendarMoveKind, id: string) => void
+  onRestoreFocus: () => void
 }) {
   const queryClient = useQueryClient()
   const [annotationForm, setAnnotationForm] = useState<AnnotationFormState>(null)
@@ -307,6 +331,7 @@ export function DayDetailDialog({
     const mask = () => {
       setTaskEdit(task => task?.is_private ? null : task)
       setMoveTasks(tasks => tasks.filter(task => !task.is_private))
+      setAnnotationForm(form => form?.mode === 'edit' && form.annotation.is_private ? null : form)
     }
     window.addEventListener('microsched:visibility', mask)
     return () => window.removeEventListener('microsched:visibility', mask)
@@ -449,55 +474,9 @@ export function DayDetailDialog({
     onError: (error) => setEventError(importErrorMessage(error)),
   })
 
-  const rescheduleTask = useMutation({
-    networkMode: 'always',
-    mutationFn: (variables: {
-      taskId: string
-      schedule: TaskSchedule
-      previousSchedule: TaskSchedule
-      showToast: boolean
-    }) =>
-      taskRequest<CalendarTask>(`/api/tasks/${variables.taskId}`, {
-        method: 'PATCH',
-        body: JSON.stringify(variables.schedule),
-      }),
-    onSuccess: (_data, variables) => {
-      refreshAll()
-      if (!variables.showToast) return
-      toast(
-        <span className="block min-w-0 max-w-full break-words">
-          Đã dời việc sang {formatShortVietnamDate(day)}
-        </span>,
-        {
-          duration: 8000,
-          action: {
-            label: 'Hoàn tác',
-            onClick: () =>
-              rescheduleTask.mutate({
-                taskId: variables.taskId,
-                schedule: variables.previousSchedule,
-                previousSchedule: variables.schedule,
-                showToast: false,
-              }),
-          },
-        },
-      )
-    },
-  })
-
   function moveTask(task: CalendarTask) {
     setMoveOpen(false)
-    const previousSchedule: TaskSchedule = {
-      due_precision: task.due_precision,
-      due_on: task.due_on,
-      due_at: task.due_at,
-    }
-    rescheduleTask.mutate({
-      taskId: task.id,
-      schedule: rescheduleTaskSchedule(previousSchedule, day),
-      previousSchedule,
-      showToast: true,
-    })
+    void onMoveTask(task, day).catch(error => toast.error(importErrorMessage(error)))
   }
 
   async function openMoveDialog() {
@@ -558,6 +537,14 @@ export function DayDetailDialog({
         <DialogContent
           data-testid="calendar-day-dialog"
           className="max-h-[85vh] grid-cols-[minmax(0,1fr)] overflow-y-auto sm:max-w-lg"
+          onCloseAutoFocus={event => {
+            if (document.querySelector('[data-testid="calendar-move-dialog"]')) {
+              event.preventDefault()
+              return
+            }
+            event.preventDefault()
+            onRestoreFocus()
+          }}
         >
           <DialogHeader>
             <DialogTitle>{formatFullVietnameseDate(day)}</DialogTitle>
@@ -640,6 +627,7 @@ export function DayDetailDialog({
                             {annotation.note_md}
                           </p>
                         ) : null}
+                        <MoveFeedback status={moveStatus('annotation', annotation.id)} onCheck={() => onCheckMove('annotation', annotation.id)} />
                         {onRequestMove ? <Button type="button" variant="outline" className="mt-2 min-h-11"
                           data-testid="calendar-annotation-move" aria-label={`Chuyển ngày dấu ${annotation.label}`}
                           onClick={() => onRequestMove({ kind: 'annotation', item: annotation, grabbedDay: day })}>
@@ -692,7 +680,8 @@ export function DayDetailDialog({
                    return (
                       <div
                         key={event.id}
-                        className="flex items-center gap-2 rounded-lg border p-1 pr-2"
+                        className="flex items-center gap-2 rounded-lg border border-s-2 p-1 pr-2"
+                        style={{ ...sourceTone(source?.color ?? null), borderInlineStartColor: sourceColorToken(source?.color ?? null) }}
                       >
                         <Button
                           data-testid="calendar-day-event"
@@ -712,8 +701,8 @@ export function DayDetailDialog({
                             <span className="block truncate text-sm font-bold">
                               {event.title}
                             </span>
-                            <span className="block truncate text-xs text-muted-foreground">
-                              {formatVietnamTime(event)}
+                            <span className="block truncate text-xs">
+                              {formatVietnamTime(event)} · {source?.name ?? 'Nguồn không còn'}
                               {event.location ? ` · ${event.location}` : ''}
                             </span>
                           </span>
@@ -767,18 +756,21 @@ export function DayDetailDialog({
                        }}
                         className="size-4 rounded-sm ml-1"
                       />
-                      <Button
-                        variant="ghost"
-                        data-testid="calendar-day-task-edit-trigger"
-                        className={cn(
-                          'h-auto min-w-0 max-w-full flex-1 flex-col items-start justify-start whitespace-normal [overflow-wrap:anywhere] p-1 text-left text-sm font-semibold hover:bg-transparent hover:underline',
-                         task.status === 'completed' && 'line-through',
-                        )}
-                        onClick={() => setTaskEdit(task)}
-                      >
-                        {task.title}
-                        {task.is_private ? <PrivateMarker /> : null}
-                      </Button>
+                      <div className="min-w-0 flex-1">
+                        <Button
+                          variant="ghost"
+                          data-testid="calendar-day-task-edit-trigger"
+                          className={cn(
+                            'h-auto min-w-0 max-w-full flex-col items-start justify-start whitespace-normal [overflow-wrap:anywhere] p-1 text-left text-sm font-semibold hover:bg-transparent hover:underline',
+                            task.status === 'completed' && 'line-through',
+                          )}
+                          onClick={() => setTaskEdit(task)}
+                        >
+                          {task.title}
+                          {task.is_private ? <PrivateMarker /> : null}
+                        </Button>
+                        <MoveFeedback status={moveStatus('task', task.id)} onCheck={() => onCheckMove('task', task.id)} />
+                      </div>
                       {onRequestMove ? <Button
                         type="button"
                         variant="ghost"
@@ -816,7 +808,8 @@ export function DayDetailDialog({
                 onMoveTask={(task) => moveTask(task)}
                 onToggleStatus={(vars) => toggleTaskStatus.mutate(vars)}
                 onDeleteTask={(taskId) => deleteTask.mutate(taskId)}
-                isRescheduling={rescheduleTask.isPending}
+                moveStatus={moveStatus}
+                onCheckMove={onCheckMove}
                 isDeleting={deleteTask.isPending}
               />
 
@@ -864,11 +857,13 @@ export function DayDetailDialog({
                   data-task-id={task.id}
                   variant="outline"
                   className="h-auto w-full justify-start gap-3 p-3 text-left"
-                  disabled={rescheduleTask.isPending}
                   onClick={() => moveTask(task)}
                 >
                   <span className="min-w-0 flex-1 truncate text-sm font-semibold">
                     {task.title}
+                    {moveStatus('task', task.id) ? (
+                      <span className="block text-xs">{moveStatus('task', task.id)?.message}</span>
+                    ) : null}
                   </span>
                   {scheduleDay(task) ? (
                     <span
@@ -901,11 +896,6 @@ export function DayDetailDialog({
                 <p className="text-sm text-bad" role="alert">{moveError}</p>
                 <Button size="lg" variant="outline" disabled={moveLoading} onClick={() => void (moveCursor ? loadMoreMoveTasks() : openMoveDialog())}>Thử lại</Button>
               </div>
-            ) : null}
-            {rescheduleTask.isError ? (
-              <p className="text-sm text-bad" role="alert">
-                {importErrorMessage(rescheduleTask.error)}
-              </p>
             ) : null}
           </div>
         </DialogContent>

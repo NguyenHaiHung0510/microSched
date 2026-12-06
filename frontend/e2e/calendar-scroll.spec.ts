@@ -220,7 +220,7 @@ test.describe('mobile (390x844, touch)', () => {
     await page.locator('body').tap({ position: { x: 12, y: 12 } })
     await expect(
       page.locator(
-        `[data-testid="calendar-day-cell"][data-day="${vnDay(0)}"] [data-testid="calendar-day-annotation"]`,
+        `[data-testid="calendar-day-annotation"][data-first-day="${vnDay(0)}"]`,
       ),
     ).toHaveCount(1)
   })
@@ -296,10 +296,10 @@ test.describe('mobile (390x844, touch)', () => {
     await page.getByRole('button', { name: /Việc trễ hạn thứ nhất/ }).tap()
 
     await expect(page.getByRole('button', { name: 'Hoàn tác' })).toBeVisible()
-    await expect.poll(() => moved).toMatchObject({
+    await expect.poll(() => ({ ...moved, due_at: Date.parse(moved.due_at ?? '') })).toMatchObject({
       due_precision: 'datetime',
       due_on: null,
-      due_at: `${vnDay(0)}T${oldClock}:00+07:00`,
+      due_at: Date.parse(`${vnDay(0)}T${oldClock}:00+07:00`),
     })
 
     await page.getByRole('button', { name: 'Hoàn tác' }).tap()
@@ -462,6 +462,27 @@ test.describe('mobile (390x844, touch)', () => {
 
 test.describe('desktop (1280x800)', () => {
   test.skip(({ isMobile }) => isMobile, 'desktop project only')
+
+  test('Calendar A keeps the desktop controls in one row and keeps quick add above one weekday header', async ({ page }) => {
+    await calendarRoutes(page, { events: [], annotations: [] })
+    await page.goto('/')
+    await page.getByRole('tab', { name: 'Lịch' }).click()
+    const month = page.getByTestId('calendar-month-header')
+    const switchToList = page.getByTestId('calendar-view-toggle-list')
+    const quickTask = page.getByTestId('calendar-quick-task-input')
+    const weekdays = page.getByTestId('calendar-grid-weekdays')
+    await expect(weekdays).toHaveCount(1)
+    await expect(quickTask).toBeVisible()
+    await expect(page.getByText('Lịch cuộn theo tháng, tuần bắt đầu Thứ Hai.')).toHaveCount(0)
+    const [monthBox, listBox, quickBox, weekdayBox] = await Promise.all(
+      [month, switchToList, quickTask, weekdays].map(locator => locator.boundingBox()),
+    )
+    expect(Math.abs(monthBox!.y + monthBox!.height / 2 - listBox!.y - listBox!.height / 2)).toBeLessThan(2)
+    expect(quickBox!.y + quickBox!.height).toBeLessThan(weekdayBox!.y)
+    await switchToList.click()
+    await expect(page.getByRole('heading', { name: 'Nguồn lịch' })).toBeVisible()
+    await expect(page.getByTestId('calendar-range-next')).toBeVisible()
+  })
 
   test('view toggle persists across a reload', async ({ page }) => {
     await calendarRoutes(page, { events: [], annotations: [] })

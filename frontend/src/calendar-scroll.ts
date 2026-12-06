@@ -188,14 +188,16 @@ export function formatShortVietnamDate(day: string): string {
   }).format(new Date(`${day}T12:00:00+07:00`))
 }
 
+const fullVietnameseDate = new Intl.DateTimeFormat('vi-VN', {
+  timeZone: VIETNAM_TIME_ZONE,
+  weekday: 'long',
+  day: '2-digit',
+  month: '2-digit',
+  year: 'numeric',
+})
+
 export function formatFullVietnameseDate(day: string): string {
-  return new Intl.DateTimeFormat('vi-VN', {
-    timeZone: VIETNAM_TIME_ZONE,
-    weekday: 'long',
-    day: '2-digit',
-    month: '2-digit',
-    year: 'numeric',
-  }).format(new Date(`${day}T12:00:00+07:00`))
+  return fullVietnameseDate.format(new Date(`${day}T12:00:00+07:00`))
 }
 
 export function dedupeById<T extends { id: string }>(items: T[]): T[] {
@@ -207,29 +209,6 @@ export function dedupeById<T extends { id: string }>(items: T[]): T[] {
     result.push(item)
   }
   return result
-}
-
-/**
- * Light tint + dark text for source-colored chips and annotation bars. Only
- * existing tokens from index.css are used; the key set is SOURCE_COLORS.
- */
-export function sourceTone(color: string | null): { background: string; color: string } {
-  switch (color) {
-    case 'rose':
-      return { background: 'var(--rose-100)', color: 'var(--rose-700)' }
-    case 'amber':
-      return { background: 'var(--warn-bg)', color: 'var(--warn)' }
-    case 'emerald':
-      return { background: 'var(--ok-bg)', color: 'var(--ok)' }
-    case 'sky':
-      // The sky key maps to --primary (rose-700) in SOURCE_COLORS, so it shares
-      // the warm rose ramp instead of inventing a blue token.
-      return { background: 'var(--rose-100)', color: 'var(--rose-700)' }
-    case 'violet':
-      return { background: 'var(--rose-200)', color: 'var(--rose-800)' }
-    default:
-      return { background: 'var(--n-100)', color: 'var(--n-700)' }
-  }
 }
 
 export function isTaskOverdue(task: TaskSummary, now: number): boolean {
@@ -308,10 +287,13 @@ export function eventsByDay(
 
 export function annotationsByDay(
   annotations: DayAnnotation[],
+  loadedDays?: { from: string; to: string },
 ): Map<string, DayAnnotation[]> {
   const groups = new Map<string, DayAnnotation[]>()
   for (const annotation of dedupeById(annotations)) {
-    for (const day of annotationDays(annotation)) {
+    const first = loadedDays && annotation.starts_on < loadedDays.from ? loadedDays.from : annotation.starts_on
+    const last = loadedDays && annotation.ends_on > loadedDays.to ? loadedDays.to : annotation.ends_on
+    for (let day = first; day <= last; day = addVietnamDays(day, 1)) {
       const current = groups.get(day) ?? []
       current.push(annotation)
       groups.set(day, current)
