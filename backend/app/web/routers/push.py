@@ -1,7 +1,7 @@
 """Web Push subscription and confirmation endpoints."""
 
 from datetime import datetime, timezone
-from typing import Annotated
+from typing import Annotated, Literal
 from uuid import UUID
 
 from fastapi import APIRouter, Depends, HTTPException, status
@@ -35,10 +35,11 @@ class PushUnsubscribeRequest(BaseModel):
 
 
 class ConfirmReminderRequest(BaseModel):
-    """Payload for confirming a medication reminder occurrence."""
+    """Payload for confirming a tracker reminder occurrence."""
 
     entry_id: UUID
     occurred_at: datetime
+    explicit_confirmation: Literal["history"] | None = None
 
 
 @router.get("/push/vapid-public-key")
@@ -122,13 +123,14 @@ async def confirm_reminder(
     db: Annotated[AsyncSession, Depends(get_session)],
     auth: Annotated[AuthSession, Depends(require_session)],
 ) -> dict[str, object]:
-    """Idempotently confirm a medication reminder dispatch and create an Entry."""
+    """Idempotently confirm a tracker reminder dispatch and create an Entry."""
     entry, created = await confirm_reminder_dispatch(
         db,
         dispatch_id=dispatch_id,
         entry_id=body.entry_id,
         occurred_at=body.occurred_at,
         auth=auth,
+        explicit_confirmation=body.explicit_confirmation == "history",
     )
     return {
         "confirmed_entry_id": str(getattr(entry, "id")),

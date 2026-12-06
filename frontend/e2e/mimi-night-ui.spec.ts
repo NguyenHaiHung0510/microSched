@@ -1,4 +1,5 @@
 import { expect, type Page } from '@playwright/test'
+import { signalNotification } from './fixtures/notification'
 import { test } from './fixtures/tasks'
 import type { MimiChangeSet, MimiConversation } from '../src/mimi-api'
 
@@ -368,6 +369,35 @@ test('workspace answer and verified notice both accept bound feedback without st
   await page.keyboard.press('Escape')
   await expect(dialog).toBeHidden()
   await expect(notice.getByRole('button', { name: /Chưa tốt/ })).toBeFocused()
+})
+
+test('nontracker notification defers while dismissed Mimi feedback remains in memory', async ({ page }) => {
+  const state = await setup(page)
+  await page.goto('/')
+  await openDock(page)
+  const down = page.getByRole('button', { name: 'Chưa tốt · câu trả lời 1', exact: true })
+  await down.click()
+  const feedback = page.getByTestId('mimi-feedback').locator('#mimi-feedback')
+  const draft = 'Bản nháp feedback chỉ ở bộ nhớ'
+  await feedback.fill(draft)
+  await page.keyboard.press('Escape')
+  await page.getByRole('button', { name: 'Đóng side-chat', exact: true }).click()
+  await expect(feedback).toHaveCount(0)
+
+  const target = '/subscription?highlight=synthetic'
+  expect(await signalNotification(page, target)).toBe('deferred')
+  await expect(page).toHaveURL(/\/$/)
+  await openDock(page)
+  await down.click()
+  await expect(feedback).toHaveValue(draft)
+  expect(state.feedback).toHaveLength(0)
+
+  await feedback.clear()
+  await page.keyboard.press('Escape')
+  await page.getByRole('button', { name: 'Đóng side-chat', exact: true }).click()
+  const navigated = page.waitForURL(url => url.pathname + url.search === target)
+  await signalNotification(page, target).catch(() => undefined)
+  await navigated
 })
 
 test('late feedback ACK after dock remount preserves the newer draft without automatic replay', async ({ page }) => {

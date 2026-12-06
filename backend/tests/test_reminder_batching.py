@@ -231,17 +231,16 @@ def test_batch_payload_public_private_multi_and_decrypt_fallback(monkeypatch, ca
     assert decrypt_calls == [public.tracker.name]
 
     decrypt_calls.clear()
-    assert dispatcher._build_payload(_batch(), [private])["body"] == (
-        "Có lời nhắc bạn đã đặt. Mở microSched để xem."
-    )
+    private_payload = dispatcher._build_payload(_batch(), [private])
+    assert private_payload["title"] == "Nhắc nhở microSched"
+    assert private_payload["body"] == "Có một lời nhắc bạn đã đặt. Mở microSched để xem."
+    assert private_payload["url"] == f"/trackers?reminders=history&dispatch={private.dispatch.id}"
     assert decrypt_calls == []
     multi = dispatcher._build_payload(_batch(), [public, private])
-    assert multi["body"] == (
-        "Nhắc: Tên tracker công khai\nĐã tới hạn: Tên tracker công khai\n\n"
-        "Có lời nhắc riêng tư. Mở microSched để xem."
-    )
-    assert multi["url"] == "/trackers"
-    assert decrypt_calls == [public.tracker.name]
+    assert multi["title"] == private_payload["title"]
+    assert multi["body"] == private_payload["body"]
+    assert multi["url"] == f"/trackers?reminders=history&batch={_batch().id}"
+    assert decrypt_calls == []
 
     corrupt = "enc:v1:CORRUPT-SENTINEL-CIPHERTEXT"
     public.tracker.name = corrupt
@@ -312,11 +311,9 @@ def test_same_key_two_trackers_two_current_endpoints_is_one_batch_two_calls(
 
         async def fake_send_push(_db, subscription, payload, **_kwargs):
             provider_calls.append(subscription.endpoint)
-            assert payload["title"] == "Hi, it's microSched 🌸"
-            assert payload["body"] == (
-                "Đã tới hạn ghi nhận.\n\nCó lời nhắc riêng tư. Mở microSched để xem."
-            )
-            assert payload["url"] == "/trackers"
+            assert payload["title"] == "Nhắc nhở microSched"
+            assert payload["body"] == "Có một lời nhắc bạn đã đặt. Mở microSched để xem."
+            assert payload["url"] == f"/trackers?reminders=history&batch={batch_id}"
             return PushResult.SENT
 
         monkeypatch.setattr(reminder_module, "send_push", fake_send_push)
@@ -567,13 +564,20 @@ def test_recurring_fanout_reclassifies_before_each_device(pg_dsn, monkeypatch, k
                 assert "SENSITIVE_" in str(payloads[0])
                 assert "SENSITIVE_" not in str(payloads[1])
                 assert "enc:v1:" not in str(payloads)
-                assert payloads[0]["url"] == payloads[1]["url"]
                 assert 0 in guards and 1 in guards
                 if kind == "mixed_batch":
-                    assert "SURVIVING_PUBLIC_COPY" in payloads[1]["body"]
-                    assert payloads[1]["body"].count("Có lời nhắc riêng tư.") == 1
+                    assert payloads[1]["url"].startswith("/trackers?reminders=history&batch=")
                 elif kind == "batch":
-                    assert payloads[1]["body"] == "Có lời nhắc bạn đã đặt. Mở microSched để xem."
+                    assert (
+                        payloads[1]["url"] == f"/trackers?reminders=history&dispatch={dispatch.id}"
+                    )
+                else:
+                    assert payloads[0]["url"] == payloads[1]["url"]
+                if kind in ("mixed_batch", "batch"):
+                    assert payloads[1]["title"] == "Nhắc nhở microSched"
+                    assert payloads[1]["body"] == (
+                        "Có một lời nhắc bạn đã đặt. Mở microSched để xem."
+                    )
         finally:
             async with maker() as db:
                 await db.execute(
@@ -947,14 +951,6 @@ def test_presend_revalidation_cancels_changed_member_and_uses_current_privacy(
                 await db.commit()
 
                 assert (await dispatcher.dispatch_batch(db, batch_id)).value == "sent"
-                assert payloads == [
-                    {
-                        "title": "Hi, it's microSched 🌸",
-                        "body": "Có lời nhắc bạn đã đặt. Mở microSched để xem.",
-                        "url": "/trackers",
-                        "tag": dispatcher._notification_tag(batch_id),
-                    }
-                ]
                 rows = list(
                     (
                         await db.execute(
@@ -962,6 +958,7 @@ def test_presend_revalidation_cancels_changed_member_and_uses_current_privacy(
                                 ReminderDispatch.subject_id,
                                 TrackerReminderBatchItem.state,
                                 ReminderDispatch.status,
+                                ReminderDispatch.id,
                             )
                             .join(
                                 TrackerReminderBatchItem,
@@ -971,10 +968,19 @@ def test_presend_revalidation_cancels_changed_member_and_uses_current_privacy(
                         )
                     ).all()
                 )
-                assert {row for row in rows} == {
+                assert {(subject, item, status) for subject, item, status, _ in rows} == {
                     (changed_id, "cancelled", "cancelled"),
                     (private_id, "sent", "sent"),
                 }
+                sent = next(dispatch for subject, _, _, dispatch in rows if subject == private_id)
+                assert payloads == [
+                    {
+                        "title": "Nhắc nhở microSched",
+                        "body": "Có một lời nhắc bạn đã đặt. Mở microSched để xem.",
+                        "url": f"/trackers?reminders=history&dispatch={sent}",
+                        "tag": dispatcher._notification_tag(batch_id),
+                    }
+                ]
         finally:
             await _cleanup_batch_domain(
                 session_factory,
