@@ -17,12 +17,22 @@ import { barrier, getSnapshot } from '@/outbox/core';
 import { uuidv7 } from '@/lib/uuidv7';
 import { navigate } from '@/lib/route';
 import { selectMimiConversation } from '@/mimi-selection';
-import { historyDay, historyIdentity, historyStatus, historyTime, type HistoryRow, type HistoryPage, type HistoryBatch } from '@/reminder-history';
+import type { TrackerNotificationTarget } from '@/notification-target';
+import {
+    confirmTrackerReminder, historyDay, historyIdentity, historyStatus, historyTime, newTrackerConfirmation,
+    trackerNotificationKey, type HistoryRow, type HistoryPage, type HistoryBatch,
+} from '@/reminder-history';
 const sources = [['all', 'Tất cả nguồn'], ['task', 'Task'], ['event', 'Buổi'], ['annotation', 'Dấu ngày'], ['tracker', 'Tracker'], ['subscription', 'Đăng ký'], ['mimi', 'Mimi']];
 const originLabel: Record<string, string> = { one_shot: 'Một lần', tracker_dispatch: 'Tracker định kỳ', subscription_dispatch: 'Gia hạn đăng ký', mimi_intent: 'Mimi' };
 class HistoryCommitUnknownError extends Error {}
 const historyCommitUnknownMessage = 'Chưa xác định kết quả xử lý. Giữ phiên này và thử lại đúng danh sách đã chốt.';
-export function ReminderHistory() {
+type Props = {
+    notification: TrackerNotificationTarget | null;
+    notifiedItems?: HistoryRow[];
+    onOpenTrackerEntry: (id: string, isPrivate: boolean) => void;
+};
+
+export function ReminderHistory({ notification, notifiedItems, onOpenTrackerEntry }: Props) {
     const client = useQueryClient(), state = useOutbox();
     const { rootRef, capturePosition, settlePosition, forgetPosition } = useHistoryPosition();
     const [epoch, setEpoch] = useState(0), [source, setSource] = useState('all'), [status, setStatus] = useState('all'), [handled, setHandled] = useState('all');
@@ -45,12 +55,42 @@ export function ReminderHistory() {
         getNextPageParam: page => page.next_cursor ?? undefined, retry: false, refetchOnWindowFocus: false, gcTime: 0,
     });
     const items = [...new Map((rows.data?.pages.flatMap(p => p.items) ?? []).map(r => [historyIdentity(r), r])).values()];
+    const notified = notifiedItems ?? [];
+    const highlighted = new Map(notified.map(row => [historyIdentity(row), row]));
+    const listed = new Set(items.map(historyIdentity));
+    const notifiedOutsideList = notified.filter(row => !listed.has(historyIdentity(row)));
+    const selectedRows = items.filter(row => !row.handled_at && selected.includes(historyIdentity(row)));
     const groups = new Map<string, HistoryRow[]>();
     for (const row of items) {
         const day = row.occurrence_on ?? '';
-        groups.set(day, [...(groups.get(day) ?? []), row]);
+        const dayRows = groups.get(day);
+        if (dayRows) dayRows.push(row);
+        else groups.set(day, [row]);
     }
-    const refresh = () => { setSelected([]); setBatch(null); replayId.current = null; const position = capturePosition(); void client.invalidateQueries({ queryKey: historyKey, exact: true }).finally(() => settlePosition(position)); };
+    const scrollTarget = notifiedOutsideList[0] ?? notified[0];
+    const firstNotified = scrollTarget ? historyIdentity(scrollTarget) : null;
+    const notificationRow = useRef<HTMLElement>(null);
+    const scrolledNotification = useRef<TrackerNotificationTarget | null>(null);
+    useEffect(() => {
+        if (!firstNotified) {
+            scrolledNotification.current = null;
+            return;
+        }
+        if (scrolledNotification.current === notification) return;
+        const frame = requestAnimationFrame(() => {
+            notificationRow.current?.scrollIntoView({ block: 'start', behavior: 'instant' });
+            scrolledNotification.current = notification;
+        });
+        return () => cancelAnimationFrame(frame);
+    }, [firstNotified, notification]);
+    const refresh = () => {
+        setSelected([]); setBatch(null); replayId.current = null;
+        const position = capturePosition();
+        void Promise.all([
+            client.invalidateQueries({ queryKey: historyKey, exact: true }),
+            client.invalidateQueries({ queryKey: trackerNotificationKey }),
+        ]).finally(() => settlePosition(position));
+    };
     async function queueBarrier(row?: Pick<HistoryRow, 'source_ref'>) {
         if (!navigator.onLine)
             throw new Error('Cần kết nối để xác nhận đã xử lý; chưa lưu thay đổi.');
@@ -78,10 +118,33 @@ export function ReminderHistory() {
                 if(historyIdentity(row)!==ack.occurrence_ref.origin+':'+ack.occurrence_ref.id)return [row];
                 return handled==='unhandled'?[]:[{...row,handled_at:ack.handled_at,can_handle:false}];
             })}))}) : undefined);
-            void client.invalidateQueries({queryKey:key,exact:true}).finally(() => settlePosition(position));
+            void Promise.all([
+                client.invalidateQueries({queryKey:key,exact:true}),
+                client.invalidateQueries({queryKey:trackerNotificationKey}),
+            ]).finally(() => settlePosition(position));
         }, onError: (e,row) => { const position=capturePosition(row.occurrence_ref.origin+':'+row.occurrence_ref.id); setMessage(commitOutcomeMessage(e) ?? e.message); settlePosition(position); } });
-    const prepare = useMutation({ networkMode: 'always', mutationFn: async (mode: 'all' | 'selected') => { const g = gate.current; await queueBarrier(); const selected_refs = mode === 'selected' ? items.filter(r => selected.includes(historyIdentity(r))).map(r => r.occurrence_ref) : undefined; const scope=JSON.stringify({filter,selected_refs}); if(scope!==replayScope.current){replayId.current=null;replayScope.current=scope} replayId.current ??= uuidv7(); const result = await apiRequest<HistoryBatch>('/api/reminder-history/handled-batches/prepare', { method: 'POST', body: JSON.stringify({ batch_id: replayId.current, filter, selected_refs }) }); if (g !== gate.current)
-            throw new Error('Phạm vi đã đổi; chuẩn bị lựa chọn mới.'); return result; }, onSuccess: result => { commit.reset(); setBatch(result); }, onError: e => setMessage(commitOutcomeMessage(e) ?? e.message) });
+    const prepare = useMutation({
+        networkMode: 'always',
+        mutationFn: async (mode: 'all' | 'selected') => {
+            const g = gate.current;
+            await queueBarrier();
+            if (g !== gate.current) throw new Error('Phạm vi đã đổi; chuẩn bị lựa chọn mới.');
+            const selected_refs = mode === 'selected' ? selectedRows.map(row => row.occurrence_ref) : undefined;
+            const scope = JSON.stringify({filter, selected_refs});
+            if (scope !== replayScope.current) {
+                replayId.current = null;
+                replayScope.current = scope;
+            }
+            replayId.current ??= uuidv7();
+            const result = await apiRequest<HistoryBatch>('/api/reminder-history/handled-batches/prepare', {
+                method: 'POST', body: JSON.stringify({ batch_id: replayId.current, filter, selected_refs }),
+            });
+            if (g !== gate.current) throw new Error('Phạm vi đã đổi; chuẩn bị lựa chọn mới.');
+            return result;
+        },
+        onSuccess: result => { commit.reset(); setBatch(result); },
+        onError: e => setMessage(commitOutcomeMessage(e) ?? e.message),
+    });
     const commit = useMutation({
         networkMode: 'always',
         mutationFn: async (intent: { id: string; gate: number; retryingUnknown: boolean }) => {
@@ -128,8 +191,59 @@ export function ReminderHistory() {
         navigate('/subscription');
     else
         setOpened(row); }
+
+    function renderRow(row: HistoryRow, selectable: boolean) {
+        const id = historyIdentity(row);
+        const pendingRef = mark.variables?.occurrence_ref;
+        const pending = mark.isPending && pendingRef?.origin === row.occurrence_ref.origin && pendingRef.id === row.occurrence_ref.id;
+        const fromNotification = highlighted.get(id);
+        const entryAction = fromNotification?.tracker_entry_action;
+        return <article key={id} ref={id === firstNotified ? notificationRow : undefined} data-testid="history-row"
+            data-occurrence={id} data-from-notification={fromNotification ? true : undefined} aria-busy={pending} tabIndex={-1}
+            className={'min-w-0 space-y-2 rounded-lg border p-3' + (fromNotification ? ' scroll-mt-4 border-primary ring-1 ring-primary' : '')}>
+          <div className="flex min-w-0 items-start gap-2">
+            {selectionMode && selectable && <label className="flex min-h-11 min-w-11 items-center justify-center">
+              <Checkbox aria-label={'Chọn ' + row.title} checked={selected.includes(id)} disabled={!!row.handled_at}
+                onCheckedChange={v => { replayId.current = null; setSelected(s => v ? [...new Set([...s, id])] : s.filter(x => x !== id)); }}/>
+            </label>}
+            <div className="min-w-0 flex-1">
+              {fromNotification && <p className="text-xs font-semibold text-primary">Từ thông báo</p>}
+              <p className="break-words font-semibold">{row.title}</p>
+              <p className="text-xs text-muted-foreground">
+                {originLabel[row.origin]} · {!selectable && `${historyDay(row.occurrence_on ?? '')} · `}{historyTime(row)}
+              </p>
+            </div>
+            {row.is_private && <PrivateMarker />}
+          </div>
+          {row.body && <details className="group/history-body text-sm">
+            <summary className="min-h-11 cursor-pointer list-none py-1">
+              <span className="line-clamp-2 whitespace-pre-wrap [overflow-wrap:anywhere] group-open/history-body:hidden">{row.body}</span>
+              <span className="text-xs font-semibold text-primary"><span className="group-open/history-body:hidden">Xem đầy đủ</span><span className="hidden group-open/history-body:inline">Thu gọn</span></span>
+            </summary>
+            <p className="whitespace-pre-wrap [overflow-wrap:anywhere]">{row.body}</p>
+          </details>}
+          <p className="text-xs text-muted-foreground">{historyStatus[row.status] ?? row.status}{row.handled_at ? ' · Đã xử lý' : ''}</p>
+          <div className="flex flex-wrap gap-2">
+            {fromNotification && <TrackerReminderRecord row={{ ...row, tracker_entry_action: entryAction }} />}
+            <Button data-testid="history-handle" size="lg" variant={row.handled_at ? 'ghost' : 'outline'}
+              disabled={!!row.handled_at || mark.isPending || prepare.isPending || commit.isPending}
+              onClick={() => mark.mutate({ occurrence_ref: row.occurrence_ref, source_ref: row.source_ref })}>
+              <Check aria-hidden="true"/>{pending ? 'Đang xác nhận…' : row.handled_at ? 'Đã xử lý' : 'Đánh dấu đã xử lý'}
+            </Button>
+            {row.can_open && <Button size="lg" variant="ghost" onClick={() => {
+                if (entryAction === 'enter_amount') onOpenTrackerEntry(row.source_ref.id, row.is_private);
+                else open(row);
+            }}><ExternalLink aria-hidden="true"/>{fromNotification ? 'Mở tracker' : 'Mở đối tượng'}</Button>}
+          </div>
+        </article>;
+    }
     return <section ref={rootRef} data-testid="reminder-history" className="min-w-0 space-y-4">
   <div className="space-y-1"><h3 data-history-heading tabIndex={-1} className="text-base font-bold">Lịch sử nhắc</h3><p className="text-xs text-muted-foreground">Gần nhất trước · Xử lý lần nhắc, không hoàn thành công việc.</p></div>
+  {notifiedOutsideList.length > 0 && <section data-testid="history-notification-region" aria-labelledby="history-notification-heading" className="space-y-2">
+    <h4 id="history-notification-heading" className="text-sm font-bold">Lời nhắc từ thông báo</h4>
+    <p className="text-sm text-muted-foreground">Các mục dưới đây chưa có trong kết quả đang hiển thị.</p>
+    {notifiedOutsideList.map(row => renderRow(row, false))}
+  </section>}
   <div className="grid min-w-0 grid-cols-2 items-center gap-2">
    <Select value={source} onValueChange={v => changeFilter(() => setSource(v))}><SelectTrigger className="col-span-2 min-h-11 w-full sm:col-span-1" aria-label="Nguồn lịch sử"><SelectValue /></SelectTrigger><SelectContent>{sources.map(([v, label]) => <SelectItem key={v} value={v}>{label}</SelectItem>)}</SelectContent></Select>
    <Select value={handled} onValueChange={v => changeFilter(() => setHandled(v))}><SelectTrigger className="min-h-11 w-full" aria-label="Trạng thái xử lý"><SelectValue /></SelectTrigger><SelectContent><SelectItem value="all">Tất cả xử lý</SelectItem><SelectItem value="unhandled">Chưa xử lý</SelectItem><SelectItem value="handled">Đã xử lý</SelectItem></SelectContent></Select>
@@ -144,19 +258,14 @@ export function ReminderHistory() {
   <div className="flex flex-wrap items-start justify-between gap-2">{rows.data?.pages[0].private_notice && <p className="flex min-h-11 items-center gap-1 text-xs text-muted-foreground"><LockKeyhole aria-hidden="true" className="size-4"/>Nhắc riêng tư được ẩn</p>}
   <details className="text-xs text-muted-foreground"><summary className="flex min-h-11 cursor-pointer items-center gap-2"><Info aria-hidden="true" className="size-4"/>Về lịch sử</summary><p className="max-w-sm pb-2">Chỉ gồm các lần nhắc còn bản ghi. Nội dung đối tượng là hiện tại; giờ gửi hoặc lịch sử cũ không được lưu sẽ không suy đoán.</p></details></div>
   {message && <p role="status" aria-live="polite" className="break-words text-sm">{message}</p>}
-  {rows.isPending ? <p role="status">Đang tải lịch sử…</p> : rows.isError ? <p role="alert">Chưa tải được lịch sử. Làm mới để thử lại.</p> : items.length === 0 ? <p className="text-sm text-muted-foreground">Chưa có lần nhắc phù hợp.</p> : null}
-  {[...groups].map(([day, dayRows]) => <section key={day} className="space-y-2" aria-label={historyDay(day)}><h4 className="border-b pb-2 text-sm font-bold">{historyDay(day)}</h4>{dayRows.map(row => {
-                const id = historyIdentity(row), pending = mark.isPending && mark.variables?.occurrence_ref.id === row.occurrence_ref.id;
-                return <article key={id} data-testid="history-row" data-occurrence={id} aria-busy={pending} tabIndex={-1} className="min-w-0 space-y-2 rounded-lg border p-3">
-   <div className="flex min-w-0 items-start gap-2">{selectionMode?<label className="flex min-h-11 min-w-11 items-center justify-center"><Checkbox aria-label={'Chọn ' + row.title} checked={selected.includes(id)} disabled={!!row.handled_at} onCheckedChange={v => { replayId.current = null; setSelected(s => v ? [...new Set([...s, id])] : s.filter(x => x !== id)); }}/></label>:null}<div className="min-w-0 flex-1"><p className="break-words font-semibold">{row.title}</p><p className="text-xs text-muted-foreground">{originLabel[row.origin]} · {historyTime(row)}</p></div>{row.is_private && <PrivateMarker />}</div>
-   {row.body?<details className="group/history-body text-sm"><summary className="min-h-11 cursor-pointer list-none py-1"><span className="line-clamp-2 whitespace-pre-wrap [overflow-wrap:anywhere] group-open/history-body:hidden">{row.body}</span><span className="text-xs font-semibold text-primary"><span className="group-open/history-body:hidden">Xem đầy đủ</span><span className="hidden group-open/history-body:inline">Thu gọn</span></span></summary><p className="whitespace-pre-wrap [overflow-wrap:anywhere]">{row.body}</p></details>:null}
-   <p className="text-xs text-muted-foreground">{historyStatus[row.status] ?? row.status}{row.handled_at ? ' · Đã xử lý' : ''}</p>
-   <div className="flex flex-wrap gap-2"><Button data-testid="history-handle" size="lg" variant={row.handled_at ? 'ghost' : 'outline'} disabled={!!row.handled_at || mark.isPending || prepare.isPending || commit.isPending} onClick={() => mark.mutate({occurrence_ref:row.occurrence_ref,source_ref:row.source_ref})}><Check aria-hidden="true"/>{pending ? 'Đang xác nhận…' : row.handled_at ? 'Đã xử lý' : 'Đánh dấu đã xử lý'}</Button>{row.can_open && <Button size="lg" variant="ghost" onClick={() => open(row)}><ExternalLink aria-hidden="true"/>Mở đối tượng</Button>}</div>
-  </article>;
-            })}</section>)}
+  {rows.isPending ? <p role="status">Đang tải lịch sử…</p> : rows.isError ? <p role="alert">Chưa tải được lịch sử. Làm mới để thử lại.</p> : groups.size === 0 ? <p className="text-sm text-muted-foreground">Chưa có lần nhắc phù hợp.</p> : null}
+  {[...groups].map(([day, dayRows]) => <section key={day} className="space-y-2" aria-label={historyDay(day)}>
+    <h4 className="border-b pb-2 text-sm font-bold">{historyDay(day)}</h4>
+    {dayRows.map(row => renderRow(row, true))}
+  </section>)}
   <div className="flex flex-wrap items-center gap-2">
    <Button data-testid="history-selection-toggle" size="lg" variant="outline" disabled={prepare.isPending||commit.isPending} aria-pressed={selectionMode} onClick={()=>{setSelectionMode(value=>!value);setSelected([]);setBatch(null);replayId.current=null}}>{selectionMode?'Huỷ chọn nhiều':'Chọn nhiều'}</Button>
-   {selectionMode?<><Button size="lg" variant="outline" disabled={!selected.length || prepare.isPending} onClick={() => prepare.mutate('selected')}>{prepare.isPending ? 'Đang đếm…' : 'Xử lý ' + selected.length + ' đã chọn'}</Button>
+   {selectionMode?<><Button size="lg" variant="outline" disabled={!selectedRows.length || prepare.isPending} onClick={() => prepare.mutate('selected')}>{prepare.isPending ? 'Đang đếm…' : 'Xử lý ' + selectedRows.length + ' đã chọn'}</Button>
    <Button data-testid="history-prepare-all" size="lg" variant="outline" disabled={prepare.isPending} onClick={() => prepare.mutate('all')}>{prepare.isPending ? 'Đang đếm…' : 'Xử lý tất cả theo bộ lọc'}</Button></>:null}
   </div>
   {rows.hasNextPage && <Button data-testid="history-more" size="lg" variant="outline" disabled={rows.isFetchingNextPage} onClick={() => void rows.fetchNextPage()}>{rows.isFetchingNextPage ? 'Đang tải…' : 'Xem thêm lịch sử'}</Button>}
@@ -166,4 +275,45 @@ export function ReminderHistory() {
     } }}><DialogContent showCloseButton={!bulkAwaitingAck} data-testid="history-bulk-confirm" className="max-h-[90dvh] overflow-y-auto overscroll-contain"><DialogHeader><DialogTitle>Xử lý {batch.selected_count} lần nhắc?</DialogTitle><DialogDescription>{batch.filter.selected_refs ? 'Các lần nhắc bạn đã chọn.' : 'Toàn bộ lần nhắc chưa xử lý theo bộ lọc này, kể cả phần chưa tải.'} Lần nhắc mới sau khi đếm sẽ không được thêm vào.</DialogDescription></DialogHeader><p className="break-words text-sm">Nguồn: {sources.find(x => x[0] === source)?.[1]} · Trạng thái gửi: {status === 'all' ? 'Tất cả' : historyStatus[status]} · {from || 'Không giới hạn đầu'} – {to || 'Không giới hạn cuối'}</p><p className="text-sm">Chốt lúc {new Intl.DateTimeFormat('vi-VN', { timeZone: 'Asia/Ho_Chi_Minh', dateStyle: 'short', timeStyle: 'medium' }).format(new Date(batch.cutoff))}. Xác nhận trong 15 phút.</p>{commit.isError && <p role="alert" className="text-sm break-words">{commit.error.message}</p>}<Button data-testid="history-bulk-commit" size="lg" disabled={commit.isPending || batch.selected_count === 0} onClick={() => commit.mutate({ id: batch.id, gate: gate.current, retryingUnknown: commit.error instanceof HistoryCommitUnknownError })}>{commit.isPending ? 'Đang xác nhận…' : 'Xác nhận xử lý ' + batch.selected_count}</Button><Button size="lg" variant="outline" disabled={bulkAwaitingAck} onClick={() => { setBatch(null); replayId.current = null; }}>Huỷ</Button></DialogContent></Dialog>}
   {opened && <ReminderSourceDialog kind={opened.source_kind as ReminderSource} sourceId={opened.source_ref.id} onClose={() => setOpened(null)}/>}
  </section>;
+}
+
+function TrackerReminderRecord({ row }: { row: HistoryRow }) {
+    const client = useQueryClient();
+    const intent = useRef<ReturnType<typeof newTrackerConfirmation> | null>(null);
+    const submitting = useRef(false);
+    const confirm = useMutation({
+        networkMode: 'always',
+        gcTime: 0,
+        mutationFn: async (confirmation: ReturnType<typeof newTrackerConfirmation>) => {
+            const atClick = getSnapshot().context;
+            await barrier('tracker:' + row.source_ref.id);
+            const current = getSnapshot().context;
+            if (atClick.principal !== current.principal ||
+                (row.is_private && (current.privateUntil !== atClick.privateUntil || current.privateUntil <= Date.now()))) {
+                throw new Error('Phạm vi đã đổi.');
+            }
+            await confirmTrackerReminder(row.occurrence_ref.id, confirmation, true);
+        },
+        onSuccess: () => {
+            void client.invalidateQueries({ queryKey: trackerNotificationKey });
+            void client.invalidateQueries({ queryKey: ['tracker'] });
+        },
+        onSettled: () => { submitting.current = false; },
+    });
+    if (row.tracker_entry_action === 'recorded' || confirm.isSuccess)
+        return <p role="status" className="self-center text-sm font-semibold">Đã ghi nhận</p>;
+    if (row.tracker_entry_action !== 'confirm') return null;
+    return <>
+        <Button data-testid="history-record-entry" size="lg" disabled={confirm.isPending} onClick={() => {
+            if (submitting.current) return;
+            submitting.current = true;
+            intent.current ??= newTrackerConfirmation();
+            confirm.mutate(intent.current);
+        }}>{confirm.isPending ? 'Đang ghi…' : 'Ghi nhận'}</Button>
+        {confirm.isError && <p role="alert" className="basis-full text-sm">
+            {confirm.error instanceof ApiError && confirm.error.status < 500
+                ? 'Chưa thể ghi nhận. Làm mới lời nhắc để xem trạng thái hiện tại.'
+                : 'Chưa xác nhận được kết quả. Bấm Ghi nhận để thử lại lần nhắc này.'}
+        </p>}
+    </>;
 }

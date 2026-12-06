@@ -1,3 +1,6 @@
+import { apiRequest } from '@/api';
+import { uuidv7 } from '@/lib/uuidv7';
+
 export type HistoryRow = {
     origin: string;
     source_kind: string;
@@ -20,7 +23,37 @@ export type HistoryRow = {
     is_private: boolean;
     can_open: boolean;
     can_handle: boolean;
+    tracker_entry_action?: 'recorded' | 'confirm' | 'enter_amount' | 'open_tracker';
 };
+export type TrackerNotificationResolution = {
+    legacy_confirm: boolean;
+    items: HistoryRow[];
+};
+export const trackerNotificationKey = ['reminders', 'tracker-notification'] as const;
+
+export function newTrackerConfirmation() {
+    return { entry_id: uuidv7(), occurred_at: new Date().toISOString() };
+}
+
+export async function confirmTrackerReminder(
+    dispatchId: string,
+    intent: ReturnType<typeof newTrackerConfirmation>,
+    explicit: boolean,
+) {
+    const result = await apiRequest<{ confirmed_entry_id: string; created: boolean }>(
+        '/api/reminder-dispatch/' + encodeURIComponent(dispatchId) + '/confirm',
+        {
+            method: 'POST',
+            cache: 'no-store',
+            body: JSON.stringify(explicit ? { ...intent, explicit_confirmation: 'history' } : intent),
+        },
+    );
+    if (typeof result?.confirmed_entry_id !== 'string' || typeof result.created !== 'boolean') {
+        throw new Error('Invalid tracker reminder acknowledgement');
+    }
+    return result.created;
+}
+
 export type HistoryPage = {
     items: HistoryRow[];
     next_cursor: string | null;

@@ -1,11 +1,10 @@
 import { OutboxPanel, OfflineCoverage } from '@/OutboxPanel'
 import { useOutbox } from '@/outbox/view'
 import { PwaUpdates } from '@/PwaUpdates'
-import { sessionRequest, logoutBoundary } from '@/outbox/core'
-import { ReminderConfirmScreen } from '@/ReminderConfirmScreen'
+import { sessionRequest, logoutBoundary, getSnapshot } from '@/outbox/core'
 import { useIsMutating, useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { RefreshCw } from 'lucide-react'
-import { useEffect, useRef, useState } from 'react'
+import { useEffect, useEffectEvent, useMemo, useRef, useState, type RefObject } from 'react'
 
 import { apiRequest, UnauthenticatedError } from '@/api'
 import { Button } from '@/components/ui/button'
@@ -38,6 +37,7 @@ import { MimiDock } from '@/MimiDock'
 import { isHomepage, type PublicAuthState } from '@/public-navigation'
 import { resolveMimiAttention } from '@/mimi-api'
 import { selectMimiConversation } from '@/mimi-selection'
+import { notificationTargetMessage, safeNotificationTarget, trackerNotificationTarget, type TrackerNotificationTarget } from '@/notification-target'
 
 type SessionResponse = PrivateSessionState & {
   email: string
@@ -46,6 +46,7 @@ type SessionResponse = PrivateSessionState & {
   mimi_available: boolean
   migarden_available?: boolean
 }
+type TrackerPush = { path: string; target: TrackerNotificationTarget }
 
 async function fetchSession(): Promise<SessionResponse> {
   return sessionRequest()
@@ -66,7 +67,15 @@ function todayLabel(): string {
   }).format(new Date())
 }
 
-function SignedIn({ session, onLogoutFailure }: { session: SessionResponse; onLogoutFailure: () => void }) {
+type SignedInProps = {
+  session: SessionResponse
+  onLogoutFailure: () => void
+  trackerPush: TrackerPush | null
+  onTrackerPush: (value: TrackerPush | null) => void
+  navigationCheckRef: RefObject<(() => boolean) | null>
+}
+
+function SignedIn({ session, onLogoutFailure, trackerPush, onTrackerPush, navigationCheckRef }: SignedInProps) {
   const outboxState = useOutbox()
   // Keep the existing stateful root tabs. miGarden and explicit Task have
   // their own targets so the signed-in default never swallows navigation.
@@ -75,7 +84,10 @@ function SignedIn({ session, onLogoutFailure }: { session: SessionResponse; onLo
   const gardenAvailable = session.migarden_available === true
   const gardenEntry = gardenAvailable && location === '/' && !hasAppHistory()
   useEffect(() => { if (gardenEntry) navigate('/migarden', { replace: true }) }, [gardenEntry])
-  const reminderDispatchKey = queryParams(location).get('dispatch') ?? ''
+  const urlNotification = useMemo(() => trackerNotificationTarget(location, window.location.origin), [location])
+  const notification = trackerPush?.target ?? urlNotification
+  const [unlockOpen, setUnlockOpen] = useState(false)
+  const [entryTarget, setEntryTarget] = useState<string | null>(null)
   const isTrackersRoute = location.startsWith('/trackers')
   const [activeScreen, setActiveScreen] = useState<
     'tasks' | 'notes' | 'calendar' | 'tracker' | 'mimi'
@@ -91,7 +103,7 @@ function SignedIn({ session, onLogoutFailure }: { session: SessionResponse; onLo
   useEffect(() => { if (attentionLink.data) selectMimiConversation(attentionLink.data.conversation_id) }, [attentionLink.data])
   const currentTab = isGardenRoute ? gardenAvailable ? 'migarden' : null
     : isMimiRoute ? 'mimi' : isTrackersRoute ? 'tracker' : path === '/tasks' ? 'tasks' : activeScreen
-  const selectedTab = path === '/subscription' || path === '/reminder-confirm' ? null : currentTab
+  const selectedTab = path === '/subscription' ? null : currentTab
   const mimiOpener = useRef<HTMLElement | null>(null)
   const mimiQuickAccess = useRef<HTMLButtonElement>(null)
   function openMimi() {
@@ -122,7 +134,7 @@ function SignedIn({ session, onLogoutFailure }: { session: SessionResponse; onLo
   const queryClient = useQueryClient()
   const savingGarden = useIsMutating({ mutationKey: gardenConfigMutation }) > 0
   function leave(action:()=>void) {
-    if(hasUnsavedFormChanges()||outboxState.admitting>0||queryClient.isMutating({ mutationKey: gardenConfigMutation })>0){
+    if(hasUnsavedFormChanges()||getSnapshot().admitting>0||queryClient.isMutating({ mutationKey: gardenConfigMutation })>0){
       setPendingNavigation(() => () => {
         if (isGardenRoute) setConfigVersion(version => version + 1)
         action()
@@ -130,6 +142,24 @@ function SignedIn({ session, onLogoutFailure }: { session: SessionResponse; onLo
       return
     }
     action()
+  }
+  useEffect(() => {
+    const mask = () => setEntryTarget(null)
+    window.addEventListener('microsched:visibility', mask)
+    return () => window.removeEventListener('microsched:visibility', mask)
+  }, [])
+  function closeNotification() {
+    onTrackerPush(null)
+    setUnlockOpen(false)
+    if (urlNotification) navigate(isTrackersRoute ? '/trackers' : '/', { replace: true })
+  }
+  function openTrackerEntry(id: string, isPrivate: boolean) {
+    leave(() => {
+      if (isPrivate && getSnapshot().context.privateUntil <= Date.now()) return
+      closeNotification()
+      setEntryTarget(id)
+      navigate('/trackers')
+    })
   }
   function selectTab(tab:AppScreen) {
     if (tab === 'migarden') {
@@ -160,7 +190,7 @@ function SignedIn({ session, onLogoutFailure }: { session: SessionResponse; onLo
   return (
     <div data-app-generation={import.meta.env.VITE_APP_GENERATION ?? 'v1'} className={cn('mimi-app-layout mx-auto grid w-full items-start gap-4',mimiDockOpen&&currentTab!=='mimi'?'mimi-app-with-dock max-w-[1920px]':currentTab==='mimi'?'max-w-[1920px]':currentTab==='calendar'&&location==='/'?'max-w-[1680px]':'max-w-[1440px]')} style={{'--mimi-dock-width':`${mimiDockWidth}px`} as import('react').CSSProperties}>
       <div className={cn('min-w-0 overflow-clip bg-background shadow-3 lg:rounded-xl',currentTab==='mimi'&&'mimi-app-workspace')}>
-        <OfflineCoverage/><PwaUpdates/>
+        <OfflineCoverage/><PwaUpdates navigationCheckRef={navigationCheckRef}/>
         {attentionLocator&&attentionLink.isError?<p role="alert" className="m-3 rounded-lg bg-warn-bg p-3 text-sm">Không mở được thông báo. Liên kết có thể không thuộc phiên này; chưa thực hiện thay đổi nào.</p>:null}
         {attentionLink.data?.expired?<p role="status" className="m-3 text-sm text-muted-foreground">Thông báo đã hết hạn; đang mở đúng hội thoại để đọc trạng thái hiện tại.</p>:null}
         <header data-testid="app-header" className={cn('sticky top-0 z-30 grid grid-cols-[auto_minmax(0,1fr)] items-center gap-2 border-b border-border/60 bg-background px-3 py-2 lg:grid-cols-[auto_minmax(0,1fr)_auto] lg:gap-4 lg:px-5',currentTab==='mimi'&&'mimi-app-header')}>
@@ -170,9 +200,11 @@ function SignedIn({ session, onLogoutFailure }: { session: SessionResponse; onLo
           </div>
           <DomainNavigation current={selectedTab} mimiAvailable={session.mimi_available} gardenAvailable={gardenAvailable} onSelect={selectTab}/>
           <div data-testid="app-header-actions" className="flex min-w-0 max-w-full flex-wrap items-center justify-end gap-1">
-            <ReminderCenter/>
+            <ReminderCenter notification={notification} onCloseNotification={closeNotification}
+              onRequestUnlock={setUnlockOpen} onOpenTrackerEntry={openTrackerEntry}/>
             <OutboxPanel compact/>
-            <PrivateGate session={session} compact manageOpen={pinManageOpen} onManageOpenChange={setPinManageOpen}/>
+            <PrivateGate session={session} compact manageOpen={pinManageOpen} onManageOpenChange={setPinManageOpen}
+              unlockOpen={unlockOpen} onUnlockOpenChange={setUnlockOpen}/>
             <ApplicationMenu current={selectedTab} gardenAvailable={gardenAvailable} mimiAvailable={session.mimi_available} onSelect={selectTab} onChat={openMimi} onPin={()=>setPinManageOpen(true)} onHome={()=>leave(()=>window.location.assign('/home'))} onSubscription={()=>leave(()=>navigate('/subscription'))} onLogout={()=>leave(()=>logout.mutate())} loggingOut={logout.isPending}/>
           </div>
         </header>
@@ -181,11 +213,12 @@ function SignedIn({ session, onLogoutFailure }: { session: SessionResponse; onLo
           <div id="app-domain-panel" role={selectedTab ? 'tabpanel' : undefined} aria-label={APP_SCREENS.find(({id}) => id===selectedTab)?.label}>
           {isGardenRoute
             ? gardenAvailable ? <MiGardenScreen location={location} leave={leave} configVersion={configVersion}/> : <p role="status">miGarden chưa bật.</p>
-            : location.startsWith('/subscription')?<SubscriptionScreen/>:location.startsWith('/reminder-confirm')?<ReminderConfirmScreen key={reminderDispatchKey}/>:<>
+            : location.startsWith('/subscription')?<SubscriptionScreen/>:<>
             {currentTab==='tasks'?<TasksScreen/>:null}
             {currentTab==='notes'?<NotesScreen/>:null}
             {currentTab==='calendar'?<CalendarScreen/>:null}
-            {currentTab==='tracker'?<TrackerScreen privateUnlocked={outboxState.context.privateUntil>0}/>:null}
+            {currentTab==='tracker'?<TrackerScreen privateUnlocked={outboxState.context.privateUntil>0}
+              captureTarget={entryTarget} onCaptureTargetClose={() => setEntryTarget(null)}/>:null}
             {currentTab==='mimi'&&session.mimi_available?<MimiControlCenter onOpenDomain={domain=>selectTab(domain)} configurationOpen={mimiConfigurationOpen} onConfigurationOpenChange={setMimiConfigurationOpen}/>:null}
           </>}
           </div>
@@ -204,6 +237,8 @@ function SignedIn({ session, onLogoutFailure }: { session: SessionResponse; onLo
 function App() {
   const outboxState = useOutbox()
   const [logoutUnconfirmed, setLogoutUnconfirmed] = useState(false)
+  const [trackerPush, setTrackerPush] = useState<TrackerPush | null>(null)
+  const navigationCheckRef = useRef<(() => boolean) | null>(null)
   const location = useLocation()
   const session = useQuery({
     queryKey: ['session'],
@@ -222,10 +257,49 @@ function App() {
     : loggedOut ? 'guest'
       : session.isError ? 'unknown'
         : session.data ? 'signed-in' : 'checking'
+  const publicScreen = isHomepage(location) || loggedOut
+  const receiveNotification = useEffectEvent((event: MessageEvent) => {
+    if (event.origin !== window.location.origin || event.data?.type !== notificationTargetMessage) return
+    const target = safeNotificationTarget(event.data.target, window.location.origin)
+    const reply = event.ports[0]
+    if (!target || !reply) return
+    const expiresAt = event.data.expiresAt
+    let accepted = false
+    if (Number.isFinite(expiresAt) && Date.now() < expiresAt) {
+      const trackerTarget = trackerNotificationTarget(target, window.location.origin)
+      // A History overlay keeps the mounted screens. Document replacement
+      // uses the same live boundary as an automatic PWA reload.
+      try {
+        if (trackerTarget) {
+          if (publicScreen && !loggedOut) navigate(target)
+          else setTrackerPush({ path: target, target: trackerTarget })
+          accepted = true
+        } else if (publicScreen) {
+          setTrackerPush(null)
+          navigate(target)
+          accepted = true
+        } else if (navigationCheckRef.current?.() && Date.now() < expiresAt) {
+          window.location.assign(target)
+          accepted = true
+        }
+      } catch {
+        // A failed navigation leaves the click available for a later retry.
+      }
+    }
+    reply.postMessage(accepted ? 'accepted' : 'deferred')
+    reply.close()
+  })
+  useEffect(() => {
+    const serviceWorker = navigator.serviceWorker
+    if (!serviceWorker) return
+    const onMessage = (event: MessageEvent) => receiveNotification(event)
+    serviceWorker.addEventListener('message', onMessage)
+    return () => serviceWorker.removeEventListener('message', onMessage)
+  }, [])
   // Public content does not mount protected screens. Explicit /home also stays
   // readable during a session/network check and when the Owner is signed in.
-  if (isHomepage(location) || loggedOut) {
-    return <>{logoutUnconfirmed ? <p role="alert" className="bg-warn-bg p-3 text-sm">Đã khóa nội dung cục bộ. Máy chủ chưa xác nhận đăng xuất; phiên đăng nhập có thể vẫn còn. Bạn có thể đăng nhập hoặc tải lại để kiểm tra.</p> : null}<HomePage auth={publicAuth} location={location} onRetry={() => void session.refetch()} /></>
+  if (publicScreen) {
+    return <>{logoutUnconfirmed ? <p role="alert" className="bg-warn-bg p-3 text-sm">Đã khóa nội dung cục bộ. Máy chủ chưa xác nhận đăng xuất; phiên đăng nhập có thể vẫn còn. Bạn có thể đăng nhập hoặc tải lại để kiểm tra.</p> : null}<HomePage auth={publicAuth} location={loggedOut && trackerPush ? trackerPush.path : location} onRetry={() => void session.refetch()} /></>
   }
 
   return (
@@ -272,7 +346,9 @@ function App() {
 
           {/* Guard on loggedOut too: stale data must never show beside the login screen. */}
           {logoutUnconfirmed ? <p role="alert" className="mb-3 rounded-lg bg-warn-bg p-3 text-sm">Lần đăng xuất trước chưa được máy chủ xác nhận. Phiên vừa đọc lại từ server là trạng thái hiện tại.</p> : null}
-          {session.data && !loggedOut && !session.isError ? <SignedIn key={outboxState.context.principal} session={session.data} onLogoutFailure={() => setLogoutUnconfirmed(true)} /> : null}
+          {session.data && !loggedOut && !session.isError ? <SignedIn key={outboxState.context.principal} session={session.data}
+            onLogoutFailure={() => setLogoutUnconfirmed(true)} trackerPush={trackerPush} onTrackerPush={setTrackerPush}
+            navigationCheckRef={navigationCheckRef} /> : null}
         </div>
         <Toaster />
       </main>

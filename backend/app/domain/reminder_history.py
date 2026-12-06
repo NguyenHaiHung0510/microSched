@@ -47,7 +47,8 @@ from app.domain.models import (
 from app.domain.notification_content import public_text
 from app.domain.one_shot import SOURCES, VN, source_open, source_title
 from app.domain.one_shot_delivery import build_one_shot_payload
-from app.domain.reading import can_see_private, readable
+from app.domain.reading import can_see_private, readable, standard_readable
+from app.domain.reminder import allows_legacy_confirmation, tracker_confirmation_enabled
 
 Origin = Literal["one_shot", "tracker_dispatch", "subscription_dispatch", "mimi_intent"]
 Source = Literal["task", "event", "tracker", "annotation", "subscription", "mimi"]
@@ -191,6 +192,33 @@ def _arm(origin, kind, row, source_id, at, on, basis, rank, *, state=None, accep
     )
 
 
+def _tracker_projection(auth, now, cutoff):
+    d, item, batch = ReminderDispatch, TrackerReminderBatchItem, TrackerReminderBatch
+    batch_at = func.timezone("Asia/Ho_Chi_Minh", batch.occurrence_on + batch.reminder_time)
+    q = _arm(
+        "tracker_dispatch",
+        "tracker",
+        d,
+        Tracker.id,
+        batch_at,
+        func.coalesce(batch.occurrence_on, d.dispatched_on),
+        case((batch.id.is_not(None), "batch_schedule"), else_="dispatch_day"),
+        2,
+    )
+    q = (
+        q.join(Tracker, (d.subject_type == "tracker") & (d.subject_id == Tracker.id))
+        .outerjoin(item, item.dispatch_id == d.id)
+        .outerjoin(batch, batch.id == item.batch_id)
+    )
+    q = readable(q, Tracker, auth)
+    return q.where(
+        d.created_at <= cutoff,
+        ((batch.id.is_(None) & (d.dispatched_on <= now.astimezone(VN).date())) | (batch_at <= now))
+        | (d.attempt_count > 0)
+        | (d.status != "pending"),
+    )
+
+
 def _projection(auth, now, cutoff):
     arms = []
     r = OneShotReminder
@@ -217,35 +245,8 @@ def _projection(auth, now, cutoff):
                 (r.due_at <= now) | (r.attempt_count > 0) | r.status.not_in(("pending", "sending")),
             )
         )
-    d, item, batch = ReminderDispatch, TrackerReminderBatchItem, TrackerReminderBatch
-    batch_at = func.timezone("Asia/Ho_Chi_Minh", batch.occurrence_on + batch.reminder_time)
-    q = _arm(
-        "tracker_dispatch",
-        "tracker",
-        d,
-        Tracker.id,
-        batch_at,
-        func.coalesce(batch.occurrence_on, d.dispatched_on),
-        case((batch.id.is_not(None), "batch_schedule"), else_="dispatch_day"),
-        2,
-    )
-    q = (
-        q.join(Tracker, (d.subject_type == "tracker") & (d.subject_id == Tracker.id))
-        .outerjoin(item, item.dispatch_id == d.id)
-        .outerjoin(batch, batch.id == item.batch_id)
-    )
-    q = readable(q, Tracker, auth)
-    arms.append(
-        q.where(
-            d.created_at <= cutoff,
-            (
-                (batch.id.is_(None) & (d.dispatched_on <= now.astimezone(VN).date()))
-                | (batch_at <= now)
-            )
-            | (d.attempt_count > 0)
-            | (d.status != "pending"),
-        )
-    )
+    arms.append(_tracker_projection(auth, now, cutoff))
+    d = ReminderDispatch
     q = _arm(
         "subscription_dispatch",
         "subscription",
@@ -321,7 +322,7 @@ def _projection(auth, now, cutoff):
     return union_all(*arms).subquery("occurrences")
 
 
-async def _hydrate(db, auth, rows):
+async def _hydrate(db, auth, rows, *, notification=False):
     sources = {}
     private_sources = {}
     for kind, model in [(k, v[0]) for k, v in SOURCES.items()] + [("subscription", Subscription)]:
@@ -500,6 +501,18 @@ async def _hydrate(db, auth, rows):
                     if row["time_basis"] == "batch_schedule"
                     else None,
                 )
+                if notification and kind == "tracker":
+                    if receipt.confirmed_entry_id is not None:
+                        action = "recorded"
+                    elif receipt.status in {"pending", "sent"} and tracker_confirmation_enabled(
+                        source
+                    ):
+                        action = "confirm"
+                    elif source.input_mode in {"money", "quantity"}:
+                        action = "enter_amount"
+                    else:
+                        action = "open_tracker"
+                    record["tracker_entry_action"] = action
             record.update(
                 attempt_count=receipt.attempt_count,
                 last_attempt_at=receipt.last_attempt_at,
@@ -509,8 +522,7 @@ async def _hydrate(db, auth, rows):
     return output
 
 
-def filtered_query(auth, filters: HistoryFilter, now, cutoff):
-    p = _projection(auth, now, cutoff)
+def _with_handled(p, auth):
     h = ReminderOccurrenceHandled
     match = (
         (p.c.origin == "one_shot") & (h.one_shot_id == p.c.receipt_id)
@@ -518,7 +530,12 @@ def filtered_query(auth, filters: HistoryFilter, now, cutoff):
         & (h.dispatch_id == p.c.receipt_id)
         | (p.c.origin == "mimi_intent") & (h.mimi_intent_id == p.c.receipt_id)
     )
-    q = select(p, h.handled_at).outerjoin(h, (h.owner_id == handled_owner_id(auth)) & match)
+    return select(p, h.handled_at).outerjoin(h, (h.owner_id == handled_owner_id(auth)) & match)
+
+
+def filtered_query(auth, filters: HistoryFilter, now, cutoff):
+    p = _projection(auth, now, cutoff)
+    q = _with_handled(p, auth)
     for name, value in [
         ("origin", filters.origin),
         ("source_kind", filters.source),
@@ -531,10 +548,52 @@ def filtered_query(auth, filters: HistoryFilter, now, cutoff):
     if filters.day_to:
         q = q.where(p.c.occurrence_on <= filters.day_to)
     if filters.handled != "all":
+        handled_at = ReminderOccurrenceHandled.handled_at
         q = q.where(
-            h.handled_at.is_not(None) if filters.handled == "handled" else h.handled_at.is_(None)
+            handled_at.is_not(None) if filters.handled == "handled" else handled_at.is_(None)
         )
     return p, q
+
+
+async def resolve_tracker_notification(
+    db,
+    auth,
+    kind: Literal["dispatch", "batch"],
+    locator: UUID,
+    *,
+    legacy=False,
+):
+    """Resolve exact tracker receipts in the History read scope, without a write."""
+    if legacy and kind == "dispatch":
+        public_dispatch = (
+            select(ReminderDispatch, Tracker)
+            .join(Tracker, ReminderDispatch.subject_id == Tracker.id)
+            .where(ReminderDispatch.id == locator, ReminderDispatch.subject_type == "tracker")
+        )
+        pair = (await db.execute(standard_readable(public_dispatch, Tracker))).one_or_none()
+        if pair is not None and allows_legacy_confirmation(*pair):
+            return {"legacy_confirm": True, "items": []}
+
+    # This is the generic private notification surface. Even a mixed batch
+    # exposes neither the public subset size nor any private membership while locked.
+    if not can_see_private(auth):
+        return {"legacy_confirm": False, "items": []}
+
+    now = datetime.now(UTC)
+    target = _tracker_projection(auth, now, now)
+    if kind == "batch":
+        target = target.where(
+            TrackerReminderBatchItem.batch_id == locator,
+            TrackerReminderBatchItem.state != "cancelled",
+        )
+    else:
+        target = target.where(ReminderDispatch.id == locator)
+    p = target.subquery()
+    rows = (await db.execute(_with_handled(p, auth).order_by(p.c.receipt_id))).mappings().all()
+    items = await _hydrate(db, auth, rows, notification=True)
+    if not can_see_private(auth):
+        return {"legacy_confirm": False, "items": []}
+    return {"legacy_confirm": False, "items": items}
 
 
 async def list_history(db, auth, filters: HistoryFilter, *, limit=50, cursor=None, now=None):

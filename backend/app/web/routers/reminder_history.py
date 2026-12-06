@@ -15,7 +15,14 @@ from app.domain.reminder_handled import (
     mark_handled,
     prepare_batch,
 )
-from app.domain.reminder_history import HistoryFilter, Origin, Source, Status, list_history
+from app.domain.reminder_history import (
+    HistoryFilter,
+    Origin,
+    Source,
+    Status,
+    list_history,
+    resolve_tracker_notification,
+)
 from app.web.acknowledgement import commit_before_ack
 from app.web.deps import get_session, require_session
 
@@ -51,6 +58,19 @@ async def listing(
         limit=limit,
         cursor=cursor,
     )
+
+
+@router.get("/tracker-notification/{kind}/{locator}")
+async def tracker_notification(
+    kind: Literal["dispatch", "batch"],
+    locator: UUID,
+    db: Annotated[AsyncSession, Depends(get_session)],
+    session: Annotated[AuthSession, Depends(require_session)],
+    response: Response,
+    legacy: bool = False,
+):
+    response.headers["Cache-Control"] = "no-store"
+    return await resolve_tracker_notification(db, session, kind, locator, legacy=legacy)
 
 
 @router.put("/{origin}/{receipt_id}/handled")

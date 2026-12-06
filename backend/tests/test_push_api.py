@@ -5,6 +5,7 @@ import base64
 import ipaddress
 import os
 import time
+from contextlib import suppress
 from datetime import UTC, date, datetime, timedelta, timezone
 from types import SimpleNamespace
 from uuid import UUID
@@ -12,6 +13,7 @@ from uuid import UUID
 import asyncpg
 import httpx
 import pytest
+from sqlalchemy import event
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 import app.domain.push as push_module
@@ -140,6 +142,32 @@ async def test_vapid_public_key_unauthenticated():
 
 
 @pytest.mark.anyio
+async def test_tracker_notification_and_confirm_require_authentication():
+    app = create_app()
+
+    async def request_session():
+        yield object()  # The auth guard must reject before the handler can query.
+
+    app.dependency_overrides[get_session] = request_session
+    dispatch_id = _uuid7()
+    read_path = f"/api/reminder-history/tracker-notification/dispatch/{dispatch_id}"
+    async with httpx.AsyncClient(
+        transport=httpx.ASGITransport(app=app), base_url="http://test"
+    ) as client:
+        read = await client.get(read_path)
+        write = await client.post(
+            f"/api/reminder-dispatch/{dispatch_id}/confirm",
+            json={
+                "entry_id": str(_uuid7()),
+                "occurred_at": datetime.now(UTC).isoformat(),
+                "explicit_confirmation": "history",
+            },
+        )
+    assert read.status_code == write.status_code == 401
+    assert read.headers["cache-control"] == write.headers["cache-control"] == "no-store"
+
+
+@pytest.mark.anyio
 async def test_confirm_router_passes_the_verified_auth_session(monkeypatch):
     """The confirmation service must receive the real session, never a fabricated gate."""
     auth = _auth(unlocked=True)
@@ -148,6 +176,7 @@ async def test_confirm_router_passes_the_verified_auth_session(monkeypatch):
 
     async def fake_confirm(*args, **kwargs):
         captured["auth"] = kwargs["auth"]
+        captured["explicit_confirmation"] = kwargs["explicit_confirmation"]
         return SimpleNamespace(id=entry_id), False
 
     app = create_app()
@@ -169,6 +198,17 @@ async def test_confirm_router_passes_the_verified_auth_session(monkeypatch):
             f"/api/reminder-dispatch/{_uuid7()}/confirm",
             json={"entry_id": str(entry_id), "occurred_at": datetime.now(UTC).isoformat()},
         )
+        assert captured["explicit_confirmation"] is False
+        explicit = await client.post(
+            f"/api/reminder-dispatch/{_uuid7()}/confirm",
+            json={
+                "entry_id": str(entry_id),
+                "occurred_at": datetime.now(UTC).isoformat(),
+                "explicit_confirmation": "history",
+            },
+        )
+        assert explicit.status_code == 200
+        assert captured["explicit_confirmation"] is True
 
     assert response.status_code == 200, response.text
     assert captured["auth"] is auth
@@ -437,6 +477,146 @@ def test_two_devices_confirm_same_dispatch_create_one_entry(pg_dsn: str):
 
 
 @pytest.mark.pg
+def test_concurrent_private_confirm_recovers_lost_committed_ack(pg_dsn: str):
+    """Two deliberate HTTP requests contend on real rows and the created ACK is lost."""
+
+    async def scenario():
+        client, engine = _make_client(pg_dsn, {"value": _auth(unlocked=True)})
+        tracker_ids, dispatch_ids = [], []
+        try:
+            async with client:
+                tracker = await _create_tracker(
+                    client,
+                    kind="health",
+                    input_mode="event",
+                    is_private=True,
+                )
+                tracker_id = UUID(tracker["id"])
+                tracker_ids.append(tracker_id)
+                dispatch_id = _uuid7()
+                dispatch_ids.append(dispatch_id)
+                url = f"/api/reminder-dispatch/{dispatch_id}/confirm"
+                occurred_at = datetime.now(UTC)
+                intent_a = {
+                    "entry_id": str(_uuid7()),
+                    "occurred_at": occurred_at.isoformat(),
+                    "explicit_confirmation": "history",
+                }
+                intent_b = {**intent_a, "entry_id": str(_uuid7())}
+                conn = await asyncpg.connect(pg_dsn)
+                try:
+                    await conn.execute(
+                        "INSERT INTO microsched.reminder_dispatch "
+                        "(id, subject_type, subject_id, dispatched_on, status, attempt_count, "
+                        "created_at) "
+                        "VALUES ($1, 'tracker', $2, $3, 'sent', 1, NOW())",
+                        dispatch_id,
+                        tracker_id,
+                        datetime.now(VN_TZ).date(),
+                    )
+                    legacy_body = {
+                        k: v for k, v in intent_a.items() if k != "explicit_confirmation"
+                    }
+                    automatic = await client.post(url, json=legacy_body)
+                    assert automatic.status_code == 404
+                    assert (
+                        await conn.fetchval(
+                            "SELECT count(*) FROM microsched.entry WHERE tracker_id = $1",
+                            tracker_id,
+                        )
+                        == 0
+                    )
+
+                    dropped = []
+
+                    async def lose_new_entry_reply(response):
+                        if response.request.url.path != url or response.status_code != 200:
+                            return
+                        await response.aread()
+                        if response.json()["created"]:
+                            dropped.append(response.json()["confirmed_entry_id"])
+                            raise httpx.ReadError(
+                                "synthetic lost committed ACK", request=response.request
+                            )
+
+                    client.event_hooks["response"].append(lose_new_entry_reply)
+                    waiting = set()
+                    both_waiting = asyncio.Event()
+
+                    @event.listens_for(engine.sync_engine, "before_cursor_execute")
+                    def observe_tracker_locks(connection, _cursor, statement, *_args):
+                        if "FROM microsched.tracker" in statement and "FOR UPDATE" in statement:
+                            waiting.add(connection)
+                            if len(waiting) == 2:
+                                both_waiting.set()
+
+                    async with conn.transaction():
+                        await conn.fetchval(
+                            "SELECT id FROM microsched.tracker WHERE id = $1 FOR UPDATE",
+                            tracker_id,
+                        )
+                        pending = asyncio.gather(
+                            client.post(url, json=intent_a),
+                            client.post(url, json=intent_b),
+                            return_exceptions=True,
+                        )
+                        # Hold the real tracker lock until both transactions reach it.
+                        with suppress(TimeoutError):
+                            await asyncio.wait_for(both_waiting.wait(), timeout=10)
+                        overlapped = both_waiting.is_set()
+                    responses = await asyncio.wait_for(pending, timeout=10)
+                    assert overlapped, "Both confirmation requests must contend on the tracker lock"
+                    responses_with_intent = list(zip(responses, (intent_a, intent_b), strict=True))
+                    missing_acks = [
+                        intent
+                        for response, intent in responses_with_intent
+                        if isinstance(response, httpx.ReadError)
+                    ]
+                    assert len(missing_acks) == 1
+                    original = missing_acks[0]
+                    entry_id = original["entry_id"]
+                    assert dropped == [entry_id]
+                    received = [
+                        response for response in responses if isinstance(response, httpx.Response)
+                    ]
+                    assert len(received) == 1
+                    assert received[0].status_code == 200
+                    expected = {"confirmed_entry_id": entry_id, "created": False}
+                    assert received[0].json() == expected
+
+                    durable_id = await conn.fetchval(
+                        "SELECT confirmed_entry_id FROM microsched.reminder_dispatch WHERE id = $1",
+                        dispatch_id,
+                    )
+                    assert str(durable_id) == entry_id
+                    durable_entries = await conn.fetch(
+                        "SELECT id, occurred_at FROM microsched.entry WHERE tracker_id = $1",
+                        tracker_id,
+                    )
+                    assert [dict(row) for row in durable_entries] == [
+                        {"id": UUID(entry_id), "occurred_at": occurred_at},
+                    ]
+                    replay = await client.post(url, json=original)
+                    assert replay.status_code == 200 and replay.json() == expected
+                    legacy = await client.post(url, json=legacy_body)
+                    assert legacy.status_code == 404 and entry_id not in legacy.text
+                    assert (
+                        await conn.fetchval(
+                            "SELECT count(*) FROM microsched.entry WHERE tracker_id = $1",
+                            tracker_id,
+                        )
+                        == 1
+                    )
+                finally:
+                    await conn.close()
+        finally:
+            await engine.dispose()
+            await _cleanup(pg_dsn, tracker_ids=tracker_ids, dispatch_ids=dispatch_ids)
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.pg
 def test_confirm_link_is_rejected_after_tracker_action_changes(pg_dsn: str):
     """A stale confirm URL cannot create an event after its action becomes open_tracker."""
 
@@ -499,8 +679,8 @@ def test_confirm_link_is_rejected_after_tracker_action_changes(pg_dsn: str):
 
 
 @pytest.mark.pg
-def test_private_dispatch_requires_unlock_then_accepts_same_body(pg_dsn: str):
-    """011b §6: locked private confirm writes nothing; same unlocked retry confirms once."""
+def test_private_dispatch_requires_unlock_and_deliberate_confirmation(pg_dsn: str):
+    """An old client cannot record before or after PIN; deliberate replay converges once."""
 
     async def scenario():
         auth = _auth(unlocked=True)
@@ -531,10 +711,17 @@ def test_private_dispatch_requires_unlock_then_accepts_same_body(pg_dsn: str):
                 await conn.close()
 
             body = {"entry_id": str(_uuid7()), "occurred_at": datetime.now(UTC).isoformat()}
+            explicit = {**body, "explicit_confirmation": "history"}
+            url = f"/api/reminder-dispatch/{dispatch_id}/confirm"
             auth.private_until = None
-            locked = await client.post(f"/api/reminder-dispatch/{dispatch_id}/confirm", json=body)
-            assert locked.status_code == 403, locked.text
-            assert locked.json()["detail"]["code"] == "PRIVATE_UNLOCK_REQUIRED"
+            missing = await client.post(f"/api/reminder-dispatch/{_uuid7()}/confirm", json=body)
+            for attempt in (body, explicit):
+                locked = await client.post(url, json=attempt)
+                assert locked.status_code == missing.status_code == 404
+                assert locked.json() == missing.json()
+            auth.private_until = datetime.now(UTC) + timedelta(minutes=15)
+            automatic = await client.post(url, json=body)
+            assert automatic.status_code == 404 and automatic.json() == missing.json()
 
             conn = await asyncpg.connect(pg_dsn)
             try:
@@ -549,13 +736,16 @@ def test_private_dispatch_requires_unlock_then_accepts_same_body(pg_dsn: str):
             finally:
                 await conn.close()
 
-            auth.private_until = datetime.now(UTC) + timedelta(minutes=15)
-            unlocked = await client.post(f"/api/reminder-dispatch/{dispatch_id}/confirm", json=body)
+            unlocked = await client.post(url, json=explicit)
             assert unlocked.status_code == 200, unlocked.text
             assert unlocked.json() == {
                 "confirmed_entry_id": body["entry_id"],
                 "created": True,
             }
+            replay = await client.post(url, json={**explicit, "entry_id": str(_uuid7())})
+            assert replay.json() == {"confirmed_entry_id": body["entry_id"], "created": False}
+            automatic = await client.post(url, json=body)
+            assert automatic.status_code == 404 and automatic.json() == missing.json()
 
             conn = await asyncpg.connect(pg_dsn)
             try:
@@ -579,8 +769,8 @@ def test_private_dispatch_requires_unlock_then_accepts_same_body(pg_dsn: str):
 
 
 @pytest.mark.pg
-def test_confirmed_dispatch_returns_its_soft_deleted_entry_before_tracker_lookup(pg_dsn: str):
-    """§3.6 fast path returns the original Entry after Entry and Tracker soft-delete."""
+def test_private_replay_hides_its_soft_deleted_entry_until_unlocked_and_explicit(pg_dsn: str):
+    """Replay still resolves the original Entry behind the same privacy gate."""
 
     async def scenario():
         auth_state = {"value": _auth(unlocked=True)}
@@ -629,10 +819,17 @@ def test_confirmed_dispatch_returns_its_soft_deleted_entry_before_tracker_lookup
                 await conn.close()
 
             auth_state["value"] = _auth(unlocked=False)
-            response = await client.post(
-                f"/api/reminder-dispatch/{dispatch_id}/confirm",
-                json={"entry_id": str(_uuid7()), "occurred_at": datetime.now(UTC).isoformat()},
-            )
+            url = f"/api/reminder-dispatch/{dispatch_id}/confirm"
+            body = {
+                "entry_id": str(_uuid7()),
+                "occurred_at": datetime.now(UTC).isoformat(),
+                "explicit_confirmation": "history",
+            }
+            locked = await client.post(url, json=body)
+            assert locked.status_code == 404
+            assert str(entry_id) not in locked.text
+            auth_state["value"] = _auth(unlocked=True)
+            response = await client.post(url, json=body)
             assert response.status_code == 200, response.text
             assert response.json() == {"confirmed_entry_id": str(entry_id), "created": False}
 

@@ -34,10 +34,15 @@ type TrackerCardProps = {
   /** input is the digit string for money/quantity trackers; undefined = event capture. */
   onCapture: (input?: string, fundingId?:string|null) => Promise<boolean>
   onBackdate: () => void
+  startWithAmount?: boolean
+  onCancelCapture?: () => void
 }
 
-export function TrackerCard({ tracker, publicDraft, onPublicDraftChange, locked, pending, onCapture, onBackdate }: TrackerCardProps) {
-  const [localInputOpen, setLocalInputOpen] = useState(false)
+export function TrackerCard({
+  tracker, publicDraft, onPublicDraftChange, locked, pending, onCapture, onBackdate,
+  startWithAmount = false, onCancelCapture,
+}: TrackerCardProps) {
+  const [localInputOpen, setLocalInputOpen] = useState(startWithAmount)
   const [localInput, setLocalInput] = useState('')
   const inputOpen = publicDraft?.inputOpen ?? localInputOpen
   const input = publicDraft?.input ?? localInput
@@ -163,6 +168,7 @@ export function TrackerCard({ tracker, publicDraft, onPublicDraftChange, locked,
               onClick={() => {
                 setInput('')
                 setInputOpen(false)
+                onCancelCapture?.()
               }}
             >
               Huỷ

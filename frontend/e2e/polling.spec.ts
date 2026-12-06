@@ -207,7 +207,7 @@ test('Calendar grid has no interval fanout after its initial fetches', async (
   expect(taskApi.count('GET', '/api/me')).toBe(0)
 })
 
-test('App and ReminderConfirm session observers have no interval', async (
+test('App session and legacy reminder locator observers have no interval', async (
   { page, taskApi },
   testInfo,
 ) => {
@@ -223,9 +223,15 @@ test('App and ReminderConfirm session observers have no interval', async (
   await page.route('**/api/reminder-dispatch/*/confirm', async (route) => {
     await route.abort('failed')
   })
+  let locatorReads = 0
+  await page.route('**/api/reminder-history/tracker-notification/dispatch/synthetic-polling?legacy=true', route => {
+    locatorReads++
+    return route.fulfill({ json: { legacy_confirm: true, items: [] } })
+  })
   await page.goto('/reminder-confirm?dispatch=synthetic-polling')
   await expect(page.getByTestId('reminder-confirm-retry')).toBeVisible()
   taskApi.resetCounts()
   await page.waitForTimeout(NO_POLL_PROBE_MS)
   expect(taskApi.count('GET', '/api/me')).toBe(0)
+  expect(locatorReads).toBe(1)
 })
