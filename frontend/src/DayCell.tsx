@@ -155,13 +155,17 @@ export function DayCell({
               <TaskChip key={task.id} task={task} day={day} onSelect={onSelect} onToggle={onToggleTask}
                 previewDisabled={previewDisabled} moveMessage={message} />
             ) : (
-              <span
+              <Button
+                type="button"
+                variant="ghost"
                 data-testid="calendar-day-chip-task"
                 data-task-id={task.id}
                 data-private={task.is_private ?? false}
                 key={task.id}
+                onClick={event => onSelect(day, event.currentTarget)}
+                aria-label={`Mở chi tiết ${task.title}`}
                 className={cn(
-                  'block min-w-0 rounded-sm border border-dashed border-input px-1 py-px text-xs font-semibold text-secondary-foreground',
+                  'pointer-events-auto block h-auto min-h-6 w-full min-w-0 rounded-sm border border-dashed border-input px-1 py-px text-left text-xs font-semibold text-secondary-foreground',
                   task.is_private && 'border-s-2 border-s-primary bg-brand-50',
                 )}
               >
@@ -170,7 +174,7 @@ export function DayCell({
                   {task.title}
                 </span>
                 {message ? <span role="status" className="block truncate">{message}</span> : null}
-              </span>
+              </Button>
             )
           })}
           {merged.overflow > 0 ? (

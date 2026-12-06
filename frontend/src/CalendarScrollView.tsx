@@ -227,7 +227,7 @@ export function CalendarScrollView({ viewSwitch }: { viewSwitch?: ReactNode }) {
   )
   const [visibleWeekKeys, setVisibleWeekKeys] = useState<string[]>([])
   const [centerWeekKey, setCenterWeekKey] = useState<string | null>(null)
-  const [dayOpener, setDayOpener] = useState<HTMLElement | null>(null)
+  const [dayOpener, setDayOpener] = useState<{ day: string; element: HTMLElement } | null>(null)
   const [selectedDay, setSelectedDay] = useState<string | null>(null)
   const [agendaTaskEdit, setAgendaTaskEdit] = useState<CalendarTask | null>(null)
   const [moveTarget, setMoveTarget] = useState<CalendarMoveTarget | null>(null)
@@ -248,7 +248,7 @@ export function CalendarScrollView({ viewSwitch }: { viewSwitch?: ReactNode }) {
   const agendaInputRef = useRef<HTMLInputElement>(null)
 
   function openDay(day: string, opener: HTMLElement) {
-    setDayOpener(opener)
+    setDayOpener({ day, element: opener })
     setSelectedDay(day)
   }
 
@@ -302,7 +302,7 @@ export function CalendarScrollView({ viewSwitch }: { viewSwitch?: ReactNode }) {
 
   const createQuickTask = useMutation({
     networkMode: 'always',
-    mutationFn: (variables: { title: string; due_on: string }) =>
+    mutationFn: (variables: { title: string; due_on: string; draftRevision: number }) =>
       taskRequest<CalendarTask>('/api/tasks', {
         method: 'POST',
         body: JSON.stringify({
@@ -316,7 +316,7 @@ export function CalendarScrollView({ viewSwitch }: { viewSwitch?: ReactNode }) {
         }),
       }),
     onSuccess: (_data, variables) => {
-      quickDraft.current?.clear()
+      quickDraft.current?.clearIfRevision(variables.draftRevision)
       refreshAll()
       toast.success(`Đã thêm task vào ${formatShortVietnamDate(variables.due_on)}`)
     },
@@ -352,7 +352,7 @@ export function CalendarScrollView({ viewSwitch }: { viewSwitch?: ReactNode }) {
 
   function handleDropTask(day: string, payload: CalendarDropPayload) {
     if (payload.kind === 'quick-new-task') {
-      createQuickTask.mutate({ title: payload.title, due_on: day })
+      createQuickTask.mutate({ title: payload.title, due_on: day, draftRevision: payload.draftRevision })
     } else if (payload.kind === 'reschedule-task') {
       const item = projectedCalendarTasks.find(task => task.id === payload.taskId && (!task.is_private || !privateLocked))
       if (item) void movement.move({ kind: 'task', item, grabbedDay: payload.fromDay }, day)
@@ -645,6 +645,7 @@ export function CalendarScrollView({ viewSwitch }: { viewSwitch?: ReactNode }) {
         data-testid="calendar-scroll-container"
         ref={containerRef}
         onScroll={handleScroll}
+        style={{ scrollPaddingTop: headerHeight }}
         className="relative h-[calc(100dvh-13rem)] min-h-80 min-w-0 overflow-y-auto rounded-lg bg-card [scrollbar-gutter:stable] lg:h-[calc(100dvh-8rem)]"
      >
        <div
@@ -719,7 +720,7 @@ export function CalendarScrollView({ viewSwitch }: { viewSwitch?: ReactNode }) {
             ref={quickDraft}
             visible={isDesktop && calendarMode === 'grid'}
             pending={createQuickTask.isPending}
-            onCreate={title => createQuickTask.mutate({ title, due_on: today })}
+            onCreate={(title, draftRevision) => createQuickTask.mutate({ title, due_on: today, draftRevision })}
           />
 
           {calendarMode === 'grid' ? (
@@ -1219,7 +1220,11 @@ export function CalendarScrollView({ viewSwitch }: { viewSwitch?: ReactNode }) {
         sourceById={sourceById}
         privateLocked={privateLocked}
         onRestoreFocus={() => {
-          if (dayOpener?.isConnected) dayOpener.focus({ preventScroll: true })
+          if (!dayOpener) return
+          const opener = dayOpener.element.isConnected ? dayOpener.element : containerRef.current?.querySelector<HTMLElement>(
+            `[data-day="${dayOpener.day}"] [data-testid="calendar-day-open"], [data-day="${dayOpener.day}"][data-testid="calendar-agenda-day-button"]`,
+          )
+          opener?.focus({ preventScroll: true })
         }}
         moveStatus={movement.status}
         onCheckMove={movement.check}

@@ -1,8 +1,7 @@
 import { ApiError, UnauthenticatedError, apiRequest } from '@/api'
 import { addVietnamDays } from '@/calendar-ui'
 import { vnDayKey, type CalendarTask, type DayAnnotation } from '@/calendar-scroll'
-import { barrier, getSnapshot, subscribe, unlocked } from '@/outbox/core'
-import { taskRequest } from '@/outbox/adapters'
+import { admitCalendarTaskSchedule, barrier, getSnapshot, subscribe, unlocked } from '@/outbox/core'
 import type { TaskSchedule } from '@/task-ui'
 
 export type CalendarMoveTarget =
@@ -10,12 +9,12 @@ export type CalendarMoveTarget =
   | { kind: 'annotation'; item: DayAnnotation; grabbedDay: string }
 
 type AnnotationDates = Pick<DayAnnotation, 'starts_on' | 'ends_on'>
-type MoveIdentity = { id: string; isPrivate: boolean; expectedUpdatedAt?: string | null }
+type MoveIdentity = { id: string; isPrivate: boolean; expectedUpdatedAt: string | null; label?: string }
 export type CalendarMoveOperation = MoveIdentity & (
   | { kind: 'task'; before: TaskSchedule; after: TaskSchedule; allowPublicOffline?: boolean }
   | { kind: 'annotation'; before: AnnotationDates; after: AnnotationDates }
 )
-export type CalendarMoveConfirmation = { updatedAt: string | null }
+export type CalendarMoveConfirmation = { updatedAt: string | null; undoEligible: boolean }
 
 export class CalendarMoveUnconfirmed extends Error {
   readonly waitForOutbox: boolean
@@ -67,7 +66,10 @@ function sameDates(a: AnnotationDates, b: AnnotationDates): boolean {
 }
 
 export function planCalendarMove(target: CalendarMoveTarget, day: string): CalendarMoveOperation {
-  const identity = { id: target.item.id, isPrivate: target.item.is_private }
+  const identity = {
+    id: target.item.id, isPrivate: target.item.is_private, expectedUpdatedAt: target.item.updated_at,
+    label: target.kind === 'task' ? target.item.title : target.item.label,
+  }
   if (target.kind === 'task') {
     return { ...identity, kind: 'task', before: taskSchedule(target.item), after: shiftedTaskSchedule(target.item, day) }
   }
@@ -120,10 +122,6 @@ function calendarTaskOutbox(id: string) {
   }
 }
 
-function sameRevision(operation: CalendarMoveOperation, row: { updated_at: string | null }): boolean {
-  return operation.expectedUpdatedAt === undefined || operation.expectedUpdatedAt === (row.updated_at ?? null)
-}
-
 export function taskMoveHasOutboxWork(id: string): boolean {
   const { rows, reconciling } = calendarTaskOutbox(id)
   return Boolean(rows.length || reconciling)
@@ -158,7 +156,7 @@ export function waitForCalendarTaskAck(id: string, isPrivate: boolean, principal
 
 async function readTask(operation: Extract<CalendarMoveOperation, { kind: 'task' }>, principal: string) {
   assertCalendarMoveAccess(operation.isPrivate, principal)
-  const row = await apiRequest<CalendarTask>(`/api/tasks/${operation.id}`)
+  const row = await apiRequest<CalendarTask>(`/api/tasks/${operation.id}`, { cache: 'no-store' })
   assertCalendarMoveAccess(operation.isPrivate, principal)
   return row
 }
@@ -166,7 +164,7 @@ async function readTask(operation: Extract<CalendarMoveOperation, { kind: 'task'
 async function readAnnotation(operation: Extract<CalendarMoveOperation, { kind: 'annotation' }>, day: string, principal: string) {
   assertCalendarMoveAccess(operation.isPrivate, principal)
   const params = new URLSearchParams({ from: day, to: day })
-  const { items } = await apiRequest<{ items: DayAnnotation[] }>(`/api/calendar/annotations?${params}`)
+  const { items } = await apiRequest<{ items: DayAnnotation[] }>(`/api/calendar/annotations?${params}`, { cache: 'no-store' })
   assertCalendarMoveAccess(operation.isPrivate, principal)
   return items.find(item => item.id === operation.id)
 }
@@ -201,49 +199,56 @@ export async function reconcileCalendarMove(operation: CalendarMoveOperation, pr
   }
 }
 
-export async function executeCalendarMove(operation: CalendarMoveOperation, principal: string): Promise<CalendarMoveConfirmation | undefined> {
+export async function executeCalendarMove(
+  operation: CalendarMoveOperation, principal: string, retryUnknownAnnotation = false,
+): Promise<CalendarMoveConfirmation> {
   const allowPublicOffline = operation.kind === 'task' && operation.allowPublicOffline
   assertCalendarMoveAccess(operation.isPrivate, principal, allowPublicOffline)
+  const payload = {
+    ...operation.after,
+    expected_schedule: {
+      ...operation.before, is_private: operation.isPrivate, updated_at: operation.expectedUpdatedAt,
+    },
+  }
   if (operation.kind === 'task') {
-    const path = `/api/tasks/${operation.id}`
     await barrier('task:' + operation.id)
-    const cachedPublic = navigator.onLine === false && allowPublicOffline === true && !operation.isPrivate
-    if (!cachedPublic) {
-      const row = await readTask(operation, principal)
-      if (row?.id !== operation.id || row.is_private !== operation.isPrivate ||
-        !sameSchedule(row, operation.before) || !sameRevision(operation, row))
-        throw Error('Lịch đã thay đổi. Mở lại việc trước khi chuyển ngày.')
-      await barrier('task:' + operation.id)
-    }
-    assertCalendarMoveAccess(operation.isPrivate, principal, cachedPublic)
-    await taskRequest(path, { method: 'PATCH', body: JSON.stringify(operation.after) })
-    if (cachedPublic) throw new CalendarMoveUnconfirmed(true)
+    assertCalendarMoveAccess(operation.isPrivate, principal, allowPublicOffline)
+    let acknowledgedAt: string | undefined
+    const release = await admitCalendarTaskSchedule(operation.id, payload, updatedAt => { acknowledgedAt = updatedAt })
     try {
-      await waitForCalendarTaskAck(operation.id, operation.isPrivate, principal)
-    } catch {
-      throw new CalendarMoveUnconfirmed(taskMoveHasOutboxWork(operation.id))
+      try {
+        await waitForCalendarTaskAck(operation.id, operation.isPrivate, principal)
+      } catch {
+        throw new CalendarMoveUnconfirmed(taskMoveHasOutboxWork(operation.id))
+      }
+      const updatedAt = await reconcileCalendarMove(operation, principal)
+      return { updatedAt, undoEligible: updatedAt !== null && acknowledgedAt === updatedAt }
+    } finally {
+      release()
     }
-    return { updatedAt: await reconcileCalendarMove(operation, principal) }
   }
 
-  const before = await readAnnotation(operation, operation.before.starts_on, principal)
-  if (!before || before.is_private !== operation.isPrivate ||
-    !sameDates(before, operation.before) || !sameRevision(operation, before))
-    throw Error('Dấu ngày đã thay đổi. Mở lại dấu ngày trước khi chuyển.')
+  if (retryUnknownAnnotation) {
+    try {
+      return { updatedAt: await reconcileCalendarMove(operation, principal), undoEligible: false }
+    } catch (error) {
+      if (!(error instanceof CalendarMoveUnconfirmed)) throw error
+    }
+  }
   try {
-    const row = await apiRequest<DayAnnotation>(`/api/calendar/annotations/${operation.id}`, {
-      method: 'PATCH', body: JSON.stringify(operation.after),
+    const row = await apiRequest<DayAnnotation>(`/api/calendar/annotations/${operation.id}/schedule`, {
+      method: 'PATCH', body: JSON.stringify(payload),
     })
     assertCalendarMoveAccess(operation.isPrivate, principal)
     if (row?.id === operation.id && row.is_private === operation.isPrivate && sameDates(row, operation.after)) {
-      const updatedAt = await reconcileCalendarMove(operation, principal)
-      return updatedAt === (row.updated_at ?? null) ? { updatedAt } : undefined
+      const updatedAt = row.updated_at ?? null
+      return { updatedAt, undoEligible: updatedAt !== null }
     }
   } catch (error) {
     if (error instanceof UnauthenticatedError || error instanceof ApiError && error.status === 401)
       throw new CalendarMoveUnconfirmed()
-    if (error instanceof ApiError && [400, 403, 404, 422].includes(error.status)) throw error
-    if (error instanceof CalendarMoveUnconfirmed) throw error
+    if (error instanceof ApiError && [400, 403, 404, 409, 422].includes(error.status) &&
+      !(retryUnknownAnnotation && error.status === 409)) throw error
   }
-  await reconcileCalendarMove(operation, principal)
+  return { updatedAt: await reconcileCalendarMove(operation, principal), undoEligible: false }
 }

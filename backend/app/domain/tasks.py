@@ -10,7 +10,7 @@ from typing import Annotated, Literal
 from uuid import UUID
 from zoneinfo import ZoneInfo
 
-from pydantic import BaseModel, Field, field_validator, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 from pydantic_core import PydanticCustomError
 from sqlalchemy import Date, and_, case, cast, false, func, literal, or_, select, text, true
 from sqlalchemy.dialects.postgresql import insert
@@ -232,6 +232,45 @@ class TaskUpdate(BaseModel):
         if value is not None and not value.strip():
             raise ValueError("title must not be blank")
         return value
+
+
+class TaskScheduleFields(BaseModel):
+    """Complete canonical schedule for a conditional Calendar write."""
+
+    model_config = ConfigDict(extra="forbid")
+    due_precision: TaskDuePrecision
+    due_on: date | None
+    due_at: datetime | None
+
+    @model_validator(mode="after")
+    def validate_schedule(self) -> "TaskScheduleFields":
+        _canonicalize_schedule(self, default_none=False)
+        if self.due_at is not None and self.due_at.utcoffset() is None:
+            raise _schedule_error("due_at must include a timezone offset")
+        return self
+
+
+class TaskScheduleExpectation(TaskScheduleFields):
+    is_private: bool = Field(strict=True)
+    updated_at: datetime | None
+
+    @field_validator("updated_at")
+    @classmethod
+    def require_offset(cls, value: datetime | None) -> datetime | None:
+        if value is not None and value.utcoffset() is None:
+            raise ValueError("updated_at must include a timezone offset")
+        return value
+
+
+class TaskSchedulePatch(TaskScheduleFields):
+    expected_schedule: TaskScheduleExpectation
+
+
+class TaskScheduleConflict(Exception):
+    """The visible Task no longer has the expected schedule or revision."""
+
+    def __init__(self, *, already_current: bool) -> None:
+        self.already_current = already_current
 
 
 class TaskRead(BaseModel):
@@ -736,7 +775,7 @@ class TaskStore:
     ) -> Task | None:
         stmt = readable(select(Task).where(Task.id == task_id), Task, auth)
         if for_update:
-            stmt = stmt.with_for_update()
+            stmt = stmt.with_for_update().execution_options(populate_existing=True)
         result = await db.execute(stmt)
         return result.scalar_one_or_none()
 
@@ -1091,14 +1130,36 @@ class TaskStore:
         auth: AuthSession,
         task_id: UUID,
         payload: TaskUpdate,
+        *,
+        expected_schedule: TaskScheduleExpectation | None = None,
     ) -> TaskRead | None:
         """Patch a task, preserving the trigger-required toggle ordering."""
         changes = payload.model_dump(exclude_unset=True)
         schedule_supplied = bool(payload.model_fields_set & _SCHEDULE_FIELDS)
         wants_toggle = "is_private" in changes
-        task = await self._parent(db, auth, task_id, for_update=wants_toggle or "status" in changes)
+        task = await self._parent(
+            db,
+            auth,
+            task_id,
+            for_update=expected_schedule is not None or wants_toggle or "status" in changes,
+        )
         if task is None:
             return None
+        if expected_schedule is not None:
+            current = _stored_schedule(task)
+            expected = (
+                expected_schedule.due_precision,
+                expected_schedule.due_on,
+                expected_schedule.due_at,
+            )
+            same_privacy = task.is_private == expected_schedule.is_private
+            if (
+                current != expected
+                or task.updated_at != expected_schedule.updated_at
+                or not same_privacy
+            ):
+                desired = (payload.due_precision, payload.due_on, payload.due_at)
+                raise TaskScheduleConflict(already_current=same_privacy and current == desired)
         items = await self._items(db, task_id, include_deleted=wants_toggle)
         target_private = changes.get("is_private", task.is_private)
         if target_private and not can_see_private(auth):
@@ -1154,6 +1215,8 @@ class TaskStore:
         else:
             _dual_write_stored_schedule(task)
         await db.flush()
+        if expected_schedule is not None:
+            await db.refresh(task, attribute_names=["updated_at"])
         return self._task_read(task, [item for item in items if item.deleted_at is None])
 
     async def soft_delete(self, db: AsyncSession, auth: AuthSession, task_id: UUID) -> bool:

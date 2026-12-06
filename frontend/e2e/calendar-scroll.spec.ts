@@ -280,26 +280,25 @@ test.describe('mobile (390x844, touch)', () => {
       due_on: moved.due_on,
       due_at: moved.due_at,
     }
-    const oldClock = new Intl.DateTimeFormat('en-GB', {
-      timeZone: 'Asia/Ho_Chi_Minh',
-      hour: '2-digit',
-      minute: '2-digit',
-      hourCycle: 'h23',
-    }).format(new Date(moved.due_at!))
+    const originalInstant = Date.parse(originalSchedule.due_at!)
+    const originalDay = new Date(originalInstant + VN_OFFSET_MS).toISOString().slice(0, 10)
+    const movedInstant = originalInstant + Date.parse(vnDay(0)) - Date.parse(originalDay)
 
     const todayCell = page.locator(
       `[data-testid="calendar-day-cell"][data-day="${vnDay(0)}"]`,
     )
-    await todayCell.tap()
+    await todayCell.getByTestId('calendar-day-open').tap({ position: { x: 8, y: 8 } })
     await page.getByTestId('calendar-day-move-task').tap()
     await expect(page.getByText('Dời việc sang ngày này').first()).toBeVisible()
     await page.getByRole('button', { name: /Việc trễ hạn thứ nhất/ }).tap()
+    await expect(page.getByRole('dialog')).toHaveCount(0)
+    await expect(todayCell.getByTestId('calendar-day-open')).toBeFocused()
 
     await expect(page.getByRole('button', { name: 'Hoàn tác' })).toBeVisible()
     await expect.poll(() => ({ ...moved, due_at: Date.parse(moved.due_at ?? '') })).toMatchObject({
       due_precision: 'datetime',
       due_on: null,
-      due_at: Date.parse(`${vnDay(0)}T${oldClock}:00+07:00`),
+      due_at: movedInstant,
     })
 
     await page.getByRole('button', { name: 'Hoàn tác' }).tap()

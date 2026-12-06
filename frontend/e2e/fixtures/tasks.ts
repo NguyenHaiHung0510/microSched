@@ -558,8 +558,8 @@ export const test = base.extend<{ taskApi: TaskApiState }>({
         return
       }
 
-      const taskMatch = path.match(/^\/api\/tasks\/([^/]+)$/)
-      if (taskMatch && method === 'GET') {
+      const taskMatch = path.match(/^\/api\/tasks\/([^/]+)(\/schedule)?$/)
+      if (taskMatch && !taskMatch[2] && method === 'GET') {
         const current = state.tasks.find(entry => entry.id === taskMatch[1])
         const unlocked = state.privateUntil && Date.parse(state.privateUntil) > state.privateNow()
         await route.fulfill(current && (!current.is_private || unlocked) ? jsonResponse(current) : {status:404})
@@ -567,11 +567,21 @@ export const test = base.extend<{ taskApi: TaskApiState }>({
       }
       if (taskMatch && method === 'PATCH') {
         const current = state.tasks.find((entry) => entry.id === taskMatch[1])
-        if (!current) {
+        if (!current || current.is_private && !(state.privateUntil && Date.parse(state.privateUntil) > state.privateNow())) {
           await route.fulfill({ status: 404 })
           return
         }
-        const payload = JSON.parse(request.postData() ?? '{}') as Partial<FixtureTask>
+        const { expected_schedule: expected, ...payload } = request.postDataJSON() as Partial<FixtureTask> & {
+          expected_schedule?: Pick<FixtureTask, 'due_precision' | 'due_on' | 'due_at' | 'is_private' | 'updated_at'>
+        }
+        if (taskMatch[2] && (!expected || expected.due_precision !== current.due_precision ||
+          expected.due_on !== current.due_on || expected.is_private !== current.is_private ||
+          expected.updated_at !== current.updated_at || (expected.due_at !== current.due_at &&
+            Date.parse(expected.due_at ?? '') !== Date.parse(current.due_at ?? '')))) {
+          await route.fulfill({ ...jsonResponse({ detail: 'Lịch đã thay đổi.' }, 409),
+            headers: { 'X-MicroSched-Error-Code': 'CALENDAR_SCHEDULE_CONFLICT' } })
+          return
+        }
         const hasSchedule = ['due_precision', 'due_on', 'due_at'].some((key) => Object.hasOwn(payload, key))
         Object.assign(
           current,
@@ -583,7 +593,7 @@ export const test = base.extend<{ taskApi: TaskApiState }>({
         return
       }
 
-      if (taskMatch && method === 'DELETE') {
+      if (taskMatch && !taskMatch[2] && method === 'DELETE') {
         state.tasks = state.tasks.filter((entry) => entry.id !== taskMatch[1])
         await route.fulfill({ status: 204 })
         return

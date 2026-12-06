@@ -475,7 +475,7 @@ export function DayDetailDialog({
   })
 
   function moveTask(task: CalendarTask) {
-    setMoveOpen(false)
+    closeDialog()
     void onMoveTask(task, day).catch(error => toast.error(importErrorMessage(error)))
   }
 
@@ -837,7 +837,11 @@ export function DayDetailDialog({
       </Dialog>
 
       <Dialog open={moveOpen} onOpenChange={setMoveOpen}>
-        <DialogContent className="max-h-[85vh] overflow-y-auto sm:max-w-lg">
+        <DialogContent className="max-h-[85vh] overflow-y-auto sm:max-w-lg"
+          onCloseAutoFocus={event => {
+            event.preventDefault()
+            if (open) document.querySelector<HTMLButtonElement>('[data-testid="calendar-day-move-task"]')?.focus({ preventScroll: true })
+          }}>
           <DialogHeader>
             <DialogTitle>Dời việc sang ngày này</DialogTitle>
             <DialogDescription>

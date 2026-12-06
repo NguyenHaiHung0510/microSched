@@ -6,24 +6,27 @@ import { startCalendarDrag } from '@/calendar-drag'
 import { Button } from '@/components/ui/button'
 import { Tooltip, TooltipContent, TooltipProvider, TooltipTrigger } from '@/components/ui/tooltip'
 
-export type CalendarQuickTaskDraft = { clear: () => void }
+export type CalendarQuickTaskDraft = { clearIfRevision: (revision: number) => void }
 
 export function CalendarQuickTaskBar({ ref, visible, pending, onCreate }: {
   ref: Ref<CalendarQuickTaskDraft>
   visible: boolean
   pending: boolean
-  onCreate: (title: string) => void
+  onCreate: (title: string, revision: number) => void
 }) {
-  const [draft, setDraft] = useState('')
-  const title = draft.trim()
-  useImperativeHandle(ref, () => ({ clear: () => setDraft('') }), [])
+  const [draft, setDraft] = useState({ value: '', revision: 0 })
+  const title = draft.value.trim()
+  useImperativeHandle(ref, () => ({
+    clearIfRevision: revision => setDraft(current =>
+      current.revision === revision ? { value: '', revision: revision + 1 } : current),
+  }), [])
   if (!visible) return null
 
   return (
     <form
       onSubmit={event => {
         event.preventDefault()
-        if (title && !pending) onCreate(title)
+        if (title && !pending) onCreate(title, draft.revision)
       }}
       data-testid="calendar-quick-task-bar"
       className="flex items-center gap-2"
@@ -35,8 +38,8 @@ export function CalendarQuickTaskBar({ ref, visible, pending, onCreate }: {
               <TaskTitleCombobox
                 data-testid="calendar-quick-task-input"
                 placeholder="Nhập task nhanh… kéo chip hoặc Enter để lưu vào Hôm nay"
-                value={draft}
-                onChange={setDraft}
+                value={draft.value}
+                onChange={value => setDraft(current => ({ value, revision: current.revision + 1 }))}
                 aria-label="Task mới cho Hôm nay"
                 className="h-8 text-xs"
               />
@@ -51,7 +54,7 @@ export function CalendarQuickTaskBar({ ref, visible, pending, onCreate }: {
         <div
           data-testid="calendar-quick-task-draggable"
           draggable
-          onDragStart={event => startCalendarDrag(event, { kind: 'quick-new-task', title })}
+          onDragStart={event => startCalendarDrag(event, { kind: 'quick-new-task', title, draftRevision: draft.revision })}
           className="flex cursor-grab items-center gap-1 rounded-md border border-dashed border-primary bg-accent px-2 py-1 text-xs font-bold text-accent-foreground active:cursor-grabbing"
         >
           <GripVertical aria-hidden="true" className="size-3.5" />

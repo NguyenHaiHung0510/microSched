@@ -26,6 +26,7 @@ const confirmed = new Map<string,Fields>()
 const cancelled = new Map<string,Command[]>()
 let admitting = 0
 const reconciling = new Map<string,Command[]>()
+const calendarScheduleAcks = new Map<string, (updatedAt: string) => void>()
 export const getSnapshot = () => snapshot
 export const subscribe = (fn:() => void) => { listeners.add(fn); return () => listeners.delete(fn) }
 export const unlocked = () => context.privateUntil > Date.now()
@@ -205,20 +206,34 @@ function createdEntities(row:Command):string[] {
   const body = JSON.parse(row.payload) as Fields
   return [row.entity,...(row.kind==='task.create'?body.item_ids as string[]:[])]
 }
-export async function admit(kind:Kind,entity:string,parent:string,body:Fields):Promise<Command> {
+export async function admitCalendarTaskSchedule(
+  taskId: string, body: Fields, acknowledged: (updatedAt: string) => void,
+): Promise<() => void> {
+  const id = uuidv7()
+  calendarScheduleAcks.set(id, acknowledged)
+  const release = () => { calendarScheduleAcks.delete(id) }
+  try {
+    await admit('task.schedule', taskId, taskId, body, id)
+    return release
+  } catch (error) {
+    release()
+    throw error
+  }
+}
+
+export async function admit(kind:Kind,entity:string,parent:string,body:Fields,id = uuidv7()):Promise<Command> {
   admitting++;publish({admitting})
-  try { return await admitIntent(kind,entity,parent,body) }
+  try { return await admitIntent(kind,entity,parent,body,id) }
   catch(error) { throw error instanceof ApiError ? error : new ApiError(0,error instanceof Error&&error.name==='Error'?error.message:'Chưa lưu được vào bộ nhớ cục bộ. Nội dung vẫn được giữ; hãy thử lại.') }
   finally { admitting--;publish({admitting}) }
 }
-async function admitIntent(kind:Kind,entity:string,parent:string,body:Fields):Promise<Command> {
+async function admitIntent(kind:Kind,entity:string,parent:string,body:Fields,id:string):Promise<Command> {
   if (authHeld || !context.principal || !Number.isFinite(context.expires) || context.expires<=Date.now()) throw new Error('Cần phiên đăng nhập đã xác minh; nội dung chưa lưu.')
   if (legacy) throw new Error('Hàng đợi cũ đang giữ. Giữ nội dung để kiểm tra; chưa lưu lệnh mới.')
   const owner = context.principal
   validatePayload(kind,entity,parent,body)
   const payload = canonical(body), digest = await hash(payload)
   const aggregate = kind.startsWith('entry.')?'tracker:'+parent:'task:'+parent
-  const id=uuidv7()
   const envelope_digest=await hash(canonical({version:1,id,principal:owner,kind,entity,parent,aggregate,payload}))
   let admitted:Command | undefined
   try {
@@ -236,7 +251,8 @@ async function admitIntent(kind:Kind,entity:string,parent:string,body:Fields):Pr
       if (fundingId && (!sourceTracker || sourceTracker.direction!=='in' || !source && !fundingCreator)) throw new Error('Chưa xác minh nguồn thu. Giữ nội dung và kết nối để chọn lại.')
       if (kind==='entry.delete' && all.some(r => fundingReference(r)===entity)) throw new Error('Khoản chi đang chờ còn gắn nguồn này. Đợi lưu hoặc bỏ liên kết trước khi xoá nguồn thu.')
       const remembered = kind.endsWith('.restore') ? cancelled.get(entity) : undefined
-      const requiresPrivate = remembered?.some(r => r.requires_private) ?? (Boolean(fundingId && sourceTracker?.is_private !== false) || body.is_private === true || (kind==='task.create' ? false : current?.is_private !== false &&
+      const privateSchedule = kind === 'task.schedule' && (body.expected_schedule as Fields).is_private === true
+      const requiresPrivate = remembered?.some(r => r.requires_private) ?? (Boolean(fundingId && sourceTracker?.is_private !== false) || privateSchedule || body.is_private === true || (kind==='task.create' ? false : current?.is_private !== false &&
         !all.some(r => r.kind==='task.create' && r.entity===parent && !r.requires_private)) ||
         all.some(r => r.aggregate===aggregate && r.requires_private))
       if (requiresPrivate && !unlocked()) throw new Error('Cần mở khoá riêng tư; nội dung chưa lưu.')
@@ -418,9 +434,29 @@ export async function flush():Promise<void> {
             reconciling.set(row.aggregate,[...(reconciling.get(row.aggregate)??[]),row]);publish()
           }
           await db.transaction('rw',db.rows,async () => { await removeAndSplice([row]) })
+          if (row.kind === 'task.schedule' && context.principal === owner && (!effectivePrivate(row) || unlocked())) {
+            const result = response as { id?: unknown; updated_at?: unknown } | null
+            if (result?.id === row.entity && typeof result.updated_at === 'string')
+              calendarScheduleAcks.get(row.id)?.(result.updated_at)
+          }
           await changed()
           void reconcile(row,response,owner,privateAllowed)
         } catch (error) {
+          if (row.kind === 'task.schedule' && error instanceof ApiError && error.status === 409 &&
+            error.headers.get('X-MicroSched-Error-Code') === 'CALENDAR_SCHEDULE_ALREADY_CURRENT') {
+            // A retry can find the intended schedule already in place. The
+            // Calendar reads canonical state without attributing an ACK.
+            await db.transaction('rw', db.rows, async () => { await removeAndSplice([row]) })
+            await changed()
+            void client?.invalidateQueries({ predicate: q => ['tasks', 'calendar'].includes(String(q.queryKey[0])) })
+            continue
+          }
+          if (row.kind === 'task.schedule' && error instanceof ApiError && error.status === 409 &&
+            error.headers.get('X-MicroSched-Error-Code') === 'CALENDAR_SCHEDULE_CONFLICT') {
+            await hold(row, 'Task đã thay đổi. Bỏ lệnh xung đột rồi mở lại Task để chọn ngày.', 'rejected')
+            await changed()
+            continue
+          }
           if (error instanceof ApiError && error.status===404 && TOMBSTONES[row.kind] &&
               error.headers.get('X-MicroSched-Error-Code')===TOMBSTONES[row.kind]) {
             await db.transaction('rw',db.rows,async () => { await removeAndSplice([row]) })

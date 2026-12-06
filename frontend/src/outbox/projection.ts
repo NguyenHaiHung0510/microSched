@@ -21,6 +21,9 @@ export function projectTasks<T>(baseline:T[],commands:Command[],status='all'):T[
     const task=rows.get(command.parent)
     if (!task) continue // Restore with no authorized baseline remains visibly pending.
     if (command.kind==='task.update') rows.set(id,{...task,...p,updated_at:command.created_at})
+    if (command.kind==='task.schedule' && command.state!=='rejected') rows.set(id,{
+      ...task, due_precision:p.due_precision, due_on:p.due_on, due_at:p.due_at,
+    })
     if (command.kind.startsWith('task_item.')) {
       const items=[...(task.items as Fields[]??[])], index=items.findIndex(i => i.id===id)
       if (command.kind==='task_item.delete') { if(index>=0)items.splice(index,1) }

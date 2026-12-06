@@ -21,6 +21,8 @@ from app.domain.tasks import (
     TaskItemUpdate,
     TaskListStatus,
     TaskRead,
+    TaskScheduleConflict,
+    TaskSchedulePatch,
     TaskStore,
     TaskTimeline,
     TaskTitleSuggestion,
@@ -180,6 +182,37 @@ async def update_task(
     """Patch one visible task."""
     try:
         task = await store.update(db, session, task_id, payload)
+    except PrivateWriteLocked as error:
+        raise _private_locked() from error
+    if task is None:
+        raise _not_found()
+    return task
+
+
+@router.patch("/tasks/{task_id}/schedule", response_model=TaskRead)
+async def update_task_schedule(
+    task_id: UUID, payload: TaskSchedulePatch, db: Database, session: CurrentSession
+) -> TaskRead:
+    """Move the visible Task only if its expected schedule still holds."""
+    try:
+        task = await store.update(
+            db,
+            session,
+            task_id,
+            TaskUpdate(**payload.model_dump(exclude={"expected_schedule"})),
+            expected_schedule=payload.expected_schedule,
+        )
+    except TaskScheduleConflict as error:
+        code = (
+            "CALENDAR_SCHEDULE_ALREADY_CURRENT"
+            if error.already_current
+            else "CALENDAR_SCHEDULE_CONFLICT"
+        )
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Lịch đã thay đổi. Mở lại việc trước khi chuyển ngày.",
+            headers={"X-MicroSched-Error-Code": code},
+        ) from error
     except PrivateWriteLocked as error:
         raise _private_locked() from error
     if task is None:

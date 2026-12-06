@@ -3,7 +3,7 @@
 from datetime import date, datetime
 from uuid import UUID
 
-from pydantic import BaseModel, Field, model_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 from sqlalchemy import delete, select
 from sqlalchemy.ext.asyncio import AsyncSession
 
@@ -75,6 +75,38 @@ class AnnotationUpdate(BaseModel):
         if "color" in self.model_fields_set:
             self.color = _clean_optional(self.color)
         return self
+
+
+class AnnotationDates(BaseModel):
+    model_config = ConfigDict(extra="forbid")
+    starts_on: date
+    ends_on: date
+
+    @model_validator(mode="after")
+    def validate_range(self) -> "AnnotationDates":
+        if self.ends_on < self.starts_on:
+            raise ValueError("ends_on must be on or after starts_on")
+        return self
+
+
+class AnnotationScheduleExpectation(AnnotationDates):
+    is_private: bool = Field(strict=True)
+    updated_at: datetime | None
+
+    @field_validator("updated_at")
+    @classmethod
+    def require_offset(cls, value: datetime | None) -> datetime | None:
+        if value is not None and value.utcoffset() is None:
+            raise ValueError("updated_at must include a timezone offset")
+        return value
+
+
+class AnnotationSchedulePatch(AnnotationDates):
+    expected_schedule: AnnotationScheduleExpectation
+
+
+class AnnotationScheduleConflict(Exception):
+    """The visible annotation no longer has the expected range or revision."""
 
 
 class AnnotationRead(BaseModel):
@@ -161,6 +193,8 @@ class AnnotationStore:
         auth: AuthSession,
         annotation_id: UUID,
         payload: AnnotationUpdate,
+        *,
+        expected_schedule: AnnotationScheduleExpectation | None = None,
     ) -> AnnotationRead:
         """Patch an annotation, validating the range on the merged values."""
         stmt = readable(
@@ -168,9 +202,17 @@ class AnnotationStore:
             DayAnnotation,
             auth,
         )
-        annotation = (await db.execute(stmt.with_for_update())).scalar_one_or_none()
+        statement = stmt.with_for_update().execution_options(populate_existing=True)
+        annotation = (await db.execute(statement)).scalar_one_or_none()
         if annotation is None:
             raise AnnotationNotFound
+        if expected_schedule is not None and (
+            annotation.starts_on != expected_schedule.starts_on
+            or annotation.ends_on != expected_schedule.ends_on
+            or annotation.updated_at != expected_schedule.updated_at
+            or annotation.is_private != expected_schedule.is_private
+        ):
+            raise AnnotationScheduleConflict
 
         changes = payload.model_dump(exclude_unset=True)
         starts_on = changes.get("starts_on", annotation.starts_on)
@@ -181,6 +223,8 @@ class AnnotationStore:
         for field, value in changes.items():
             setattr(annotation, field, value)
         await db.flush()
+        if expected_schedule is not None:
+            await db.refresh(annotation, attribute_names=["updated_at"])
         return self._read(annotation)
 
     async def delete(

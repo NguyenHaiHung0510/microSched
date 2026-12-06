@@ -32,9 +32,11 @@ import {
 } from '@/components/ui/dialog'
 import { FilePicker } from '@/components/ui/file-picker'
 import { CalendarScrollView } from '@/CalendarScrollView'
+import { useCalendarMove } from '@/use-calendar-move'
 import { CALENDAR_QUERY_OPTIONS } from '@/calendar-queries'
 import { subscribeCalendarTaskCommits } from '@/calendar-task-events'
 import { SourceForm } from '@/SourceForm'
+import { formatShortVietnamDate, vnDayKey } from '@/calendar-scroll'
 
 type SourceEnvelope = { items: CalendarSource[] }
 type EventEnvelope = { items: CalendarEvent[] }
@@ -44,6 +46,40 @@ type ConfirmState =
   | null
 
 const VIEW_KEY = 'microsched:calendar-view'
+
+function PendingCalendarMoves() {
+  const { pending, check, dismiss } = useCalendarMove()
+  if (!pending.length) return null
+  return (
+    <section aria-label="Chuyển ngày đang chờ" data-testid="calendar-move-recovery" data-update-dirty="true"
+      className="space-y-2 rounded-lg border bg-card p-3 text-sm">
+      <p className="font-bold">Chuyển ngày đang chờ</p>
+      <p className="text-xs text-muted-foreground">Các đích chưa gửi chỉ được giữ trong tab này.</p>
+      <ul className="space-y-2">
+        {pending.map(({ kind, id, label, destination, status, dismissible, blocked, queued, retryAnnotation }) => {
+          const target = 'starts_on' in destination
+            ? `${formatShortVietnamDate(destination.starts_on)} – ${formatShortVietnamDate(destination.ends_on)}`
+            : destination.due_on ? formatShortVietnamDate(destination.due_on)
+              : destination.due_at ? formatShortVietnamDate(vnDayKey(destination.due_at)) : 'Không có hạn'
+          return (
+            <li key={`${kind}:${id}`} className="flex flex-wrap items-center gap-2">
+              <span role="status" className="min-w-0 flex-1 text-xs [overflow-wrap:anywhere]">
+                {label ?? (kind === 'task' ? 'Task' : 'Dấu ngày')} · {target} · {status.message}
+              </span>
+              {status.canCheck ? <Button type="button" variant="outline" size="sm" onClick={() => check(kind, id, retryAnnotation)}>
+                {retryAnnotation ? 'Thử lại lần chuyển' : 'Kiểm tra lại'}
+              </Button> : null}
+              {dismissible ? <Button type="button" variant="ghost" size="sm" onClick={() => dismiss(kind, id)}>
+                {queued || blocked ? 'Bỏ đích chưa gửi' : 'Dừng theo dõi'}
+              </Button> : null}
+            </li>
+          )
+        })}
+      </ul>
+      <p className="text-xs text-muted-foreground">Lần chuyển đã gửi vẫn có thể hoàn tất sau khi dừng theo dõi.</p>
+    </section>
+  )
+}
 
 async function getSources(): Promise<SourceEnvelope> {
   return apiRequest<SourceEnvelope>('/api/calendar/sources')
@@ -395,6 +431,7 @@ export function CalendarScreen() {
 
   return (
     <div className="space-y-5">
+      <PendingCalendarMoves />
       {view === 'grid' ? <CalendarScrollView viewSwitch={viewSwitch} /> : (
         <div className="space-y-5">
           <div className="flex flex-wrap items-center justify-between gap-3">

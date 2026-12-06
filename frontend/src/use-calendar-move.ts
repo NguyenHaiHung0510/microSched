@@ -7,6 +7,7 @@ import {
   taskMoveHasOutboxWork, type CalendarMoveTarget,
 } from '@/calendar-move'
 import { createCalendarMoveQueue } from '@/calendar-move-queue'
+import { registerInSessionDraft } from '@/draft-baselines'
 import { getSnapshot, subscribe, unlocked } from '@/outbox/core'
 import { reminderKey } from '@/reminder-ui'
 
@@ -55,6 +56,15 @@ function queueFor(client: QueryClient) {
       }
     },
   })
+  let releaseDraft: (() => void) | undefined
+  queue.subscribe(() => {
+    if (queue.hasUnsaved()) {
+      releaseDraft ??= registerInSessionDraft()
+    } else {
+      releaseDraft?.()
+      releaseDraft = undefined
+    }
+  })
   queues.set(client, queue)
   return queue
 }
@@ -65,8 +75,9 @@ export function useCalendarMove() {
   return {
     status: queue.status,
     check: queue.check,
+    dismiss: queue.dismiss,
+    pending: queue.pending(),
     async move(target: CalendarMoveTarget, day: string, { allowPublicOffline = false } = {}) {
-      if (target.grabbedDay === day) return
       const principal = assertCalendarMoveAccess(target.item.is_private, undefined, allowPublicOffline)
       const operation = planCalendarMove(target, day)
       await queue.submit(operation.kind === 'task' && allowPublicOffline

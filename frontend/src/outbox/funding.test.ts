@@ -9,8 +9,8 @@ import { sanitizeSnapshot } from './public-cache'
 const source='019a0000-0000-7000-8000-000000000006'
 describe('funding compatibility/privacy boundaries',()=>{
  it('decodes all11 immutable old payload/digest/envelope bytes with no new null default',async()=>{
-   expect(KINDS).toHaveLength(11)
-   expect(legacyV1.map(r=>r.kind).sort()).toEqual([...KINDS].sort())
+   expect(legacyV1).toHaveLength(11)
+   expect(legacyV1.map(r=>r.kind).sort()).toEqual(KINDS.filter(kind=>kind!=='task.schedule').sort())
    for(const row of legacyV1){
      const before=JSON.stringify(row)
      const body=await decode(row as Command)

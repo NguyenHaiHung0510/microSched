@@ -2,7 +2,7 @@ import { useEffect } from 'react'
 import { useQueryClient } from '@tanstack/react-query'
 import { registerSW } from 'virtual:pwa-register'
 import { getSnapshot, subscribe } from '@/outbox/core'
-import { activeDraftBaselines, formValue, hasUnsavedFormChanges, pruneDraftBaselines } from '@/draft-baselines'
+import { activeDraftBaselines, formValue, hasInSessionDrafts, hasUnsavedFormChanges, pruneDraftBaselines } from '@/draft-baselines'
 import { hasMimiComposerDrafts } from '@/mimi-selection'
 import { hasUnsentSupplement } from '@/mimi-positive-supplement'
 import { hasUnsentRetainedMimiFeedback } from '@/mimi-feedback-state'
@@ -26,7 +26,7 @@ export function PwaUpdates() {
         return hasUnsentSupplement(query.state.data as Parameters<typeof hasUnsentSupplement>[0])
       })
       return safeAutomaticUpdate({
-        dirty: hasUnsavedFormChanges() || hasMimiComposerDrafts() || feedback || !!document.querySelector('[data-update-dirty="true"]'),
+        dirty: hasInSessionDrafts() || hasUnsavedFormChanges() || hasMimiComposerDrafts() || feedback,
         composing, mutating: client.isMutating() > 0 || !!document.querySelector('[data-update-busy="true"]'),
         admitting: state.admitting, storageReady: state.revision > 0 && !state.error,
         sending: state.rows.some(row => row.state === 'sending' || row.state === 'unknown'),
@@ -67,6 +67,7 @@ export function PwaUpdates() {
     document.addEventListener('compositionstart', startComposition, true)
     document.addEventListener('compositionend', endComposition, true)
     window.addEventListener('microsched:visibility', changed)
+    window.addEventListener('microsched:drafts-changed', schedule)
     window.addEventListener('mimi-composer-changed', changed)
     window.addEventListener('focus', changed)
     navigator.serviceWorker?.addEventListener('controllerchange', controlled)
@@ -86,6 +87,7 @@ export function PwaUpdates() {
       document.removeEventListener('compositionstart', startComposition, true)
       document.removeEventListener('compositionend', endComposition, true)
       window.removeEventListener('microsched:visibility', changed)
+      window.removeEventListener('microsched:drafts-changed', schedule)
       window.removeEventListener('mimi-composer-changed', changed)
       window.removeEventListener('focus', changed)
       navigator.serviceWorker?.removeEventListener('controllerchange', controlled)

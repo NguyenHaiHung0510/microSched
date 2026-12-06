@@ -7,7 +7,10 @@ const range = { id: '019a0e2e-0000-7000-8001-000000000099', starts_on: day.slice
   label: 'Dấu khoảng synthetic', note_md: null, color: 'rose', is_private: false, created_at: null, updated_at: null }
 
 async function calendar(page: Page) {
-  const state = { annotation: { ...range }, writes: 0, rejectNext: false }
+  const state = {
+    annotation: { ...range } as Omit<typeof range, 'updated_at'> & { updated_at: string | null },
+    writes: 0, rejectNext: false, loseNext: false,
+  }
   await page.route('**/api/calendar/**', async route => {
     const request = route.request(), path = new URL(request.url()).pathname
     if (path === '/api/calendar/sources') return route.fulfill({ json: { items: [] } })
@@ -18,10 +21,17 @@ async function calendar(page: Page) {
         ? [state.annotation] : []
       return route.fulfill({ json: { items } })
     }
-    if (path === '/api/calendar/annotations/' + range.id && request.method() === 'PATCH') {
+    if (path === '/api/calendar/annotations/' + range.id + '/schedule' && request.method() === 'PATCH') {
       state.writes++
+      if (state.loseNext) { state.loseNext = false; return route.abort('failed') }
       if (state.rejectNext) { state.rejectNext = false; return route.fulfill({ status: 422, json: { detail: 'Ngày chưa hợp lệ trong phép thử.' } }) }
-      state.annotation = { ...state.annotation, ...request.postDataJSON() }
+      const { expected_schedule: expected, starts_on, ends_on } = request.postDataJSON()
+      if (!expected || ['starts_on', 'ends_on', 'is_private', 'updated_at'].some(key =>
+        expected[key] !== state.annotation[key as keyof typeof state.annotation])) {
+        return route.fulfill({ status: 409, json: { detail: 'Dấu ngày đã thay đổi.' },
+          headers: { 'X-MicroSched-Error-Code': 'CALENDAR_SCHEDULE_CONFLICT' } })
+      }
+      state.annotation = { ...state.annotation, starts_on, ends_on, updated_at: new Date(Date.now() + state.writes).toISOString() }
       return route.fulfill({ json: state.annotation })
     }
     return route.fallback()
@@ -84,10 +94,10 @@ test('tap and keyboard move datetime Task and undo the full schedule', async ({ 
   await move.click()
   await expect(page.getByRole('dialog')).toHaveCount(1)
   const dialog = page.getByTestId('calendar-move-dialog')
-  const patchesBeforeCancel = taskApi.count('PATCH', '/api/tasks/' + task.id)
+  const patchesBeforeCancel = taskApi.count('PATCH', '/api/tasks/' + task.id + '/schedule')
   await dialog.getByRole('button', { name: 'Huỷ', exact: true }).click()
   await expect(dialog).toBeHidden()
-  expect(taskApi.count('PATCH', '/api/tasks/' + task.id)).toBe(patchesBeforeCancel)
+  expect(taskApi.count('PATCH', '/api/tasks/' + task.id + '/schedule')).toBe(patchesBeforeCancel)
   expect(task.due_at).toBe(original)
   await cell(page, day).click()
   await move.click()
@@ -127,7 +137,7 @@ test('middle-day range move keeps duration, canceled/empty input sends no reques
   const middle = day.slice(0, 8) + '27'
   const last = new Date(Date.UTC(Number(day.slice(0, 4)), Number(day.slice(5, 7)), 0)).toISOString().slice(0, 10)
   async function open() {
-    await cell(page, middle).click()
+    await cell(page, middle).getByTestId('calendar-day-open').click({ position: { x: 8, y: 8 } })
     await page.getByTestId('calendar-annotation-move').click()
     await expect(page.getByRole('dialog')).toHaveCount(1)
   }
@@ -157,7 +167,7 @@ test('middle-day range move keeps duration, canceled/empty input sends no reques
   expect(state.annotation.ends_on).toBe(range.ends_on)
 })
 
-test('toast close and swipe dismiss without Undo or covering Mimi', async ({ page, taskApi }) => {
+test('toast close and swipe dismiss without Undo or covering Mimi', async ({ page, taskApi, isMobile }) => {
   taskApi.tasks = []
   const signedIn = new Date().toISOString()
   await page.route('**/api/me', route => route.fulfill({ json: {
@@ -166,7 +176,7 @@ test('toast close and swipe dismiss without Undo or covering Mimi', async ({ pag
   } }))
   const state = await calendar(page)
   const middle = day.slice(0, 8) + '27'
-  await cell(page, middle).click({ position: { x: 8, y: 8 } })
+  await cell(page, middle).getByTestId('calendar-day-open').click({ position: { x: 8, y: 8 } })
   await page.getByTestId('calendar-annotation-move').click()
   const dialog = page.getByTestId('calendar-move-dialog')
   await dialog.getByLabel('Chuyển ngày đã chọn tới').fill(middle.slice(0, 8) + '25')
@@ -183,18 +193,60 @@ test('toast close and swipe dismiss without Undo or covering Mimi', async ({ pag
   expect(state.writes).toBe(1)
   expect(state.annotation.starts_on).toBe(middle.slice(0, 8) + '24')
 
-  await cell(page, middle.slice(0, 8) + '25').click({ position: { x: 8, y: 8 } })
+  await cell(page, middle.slice(0, 8) + '25').getByTestId('calendar-day-open').click({ position: { x: 8, y: 8 } })
   await page.getByTestId('calendar-annotation-move').click()
   await dialog.getByLabel('Chuyển ngày đã chọn tới').fill(middle)
   await dialog.getByRole('button', { name: 'Chuyển ngày', exact: true }).click()
   await expect(dialog).toBeHidden()
   await expect(notice.getByRole('button', { name: 'Hoàn tác' })).toBeVisible()
   const box = (await notice.boundingBox())!
-  await page.mouse.move(box.x + 20, box.y + box.height / 2)
-  await page.mouse.down()
-  await page.mouse.move(box.x + 100, box.y + box.height / 2, { steps: 8 })
-  await page.mouse.up()
+  const x = Math.round(box.x + 20), y = Math.round(box.y + box.height / 2)
+  if (isMobile) {
+    const touch = await page.context().newCDPSession(page)
+    await touch.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [{ x, y }] })
+    for (const dx of [12, 30, 60, 90]) {
+      await touch.send('Input.dispatchTouchEvent', { type: 'touchMove', touchPoints: [{ x: x + dx, y }] })
+    }
+    await touch.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] })
+    await touch.detach()
+  } else {
+    await page.mouse.move(x, y)
+    await page.mouse.down()
+    await page.mouse.move(x + 90, y, { steps: 8 })
+    await page.mouse.up()
+  }
   await expect(notice).toHaveCount(0)
   expect(state.writes).toBe(2)
   expect(state.annotation.starts_on).toBe(range.starts_on)
+})
+
+test('keeps an unsent follow-up across app navigation and recovers it after the first move', async ({ page, taskApi }) => {
+  taskApi.tasks = []
+  const state = await calendar(page)
+  const middle = day.slice(0, 8) + '27'
+  const submit = async (destination: string) => {
+    await cell(page, middle).getByTestId('calendar-day-open').click({ position: { x: 8, y: 8 } })
+    await page.getByTestId('calendar-annotation-move').click()
+    const dialog = page.getByTestId('calendar-move-dialog')
+    await dialog.getByLabel('Chuyển ngày đã chọn tới').fill(destination)
+    await dialog.getByRole('button', { name: 'Chuyển ngày', exact: true }).click()
+    await expect(dialog).toBeHidden()
+  }
+  state.loseNext = true
+  await submit(day.slice(0, 8) + '23')
+  await submit(day.slice(0, 8) + '25')
+  const recovery = page.getByTestId('calendar-move-recovery')
+  await expect(recovery).toContainText('có ngày chuyển tiếp chưa gửi')
+  expect(state.writes).toBe(1)
+  expect(await page.evaluate(() => window.dispatchEvent(new Event('beforeunload', { cancelable: true })))).toBe(false)
+  await page.getByRole('tab', { name: 'Task', exact: true }).click()
+  const leave = page.getByTestId('leave-draft-confirm')
+  await expect(leave).toBeVisible()
+  await leave.getByRole('button', { name: 'Rời bản nháp', exact: true }).click()
+  await expect(recovery).toHaveCount(0)
+  await page.getByRole('tab', { name: 'Lịch', exact: true }).click()
+  await recovery.getByRole('button', { name: 'Thử lại lần chuyển' }).click()
+  await expect.poll(() => state.annotation.starts_on).toBe(day.slice(0, 8) + '24')
+  await expect(recovery).toHaveCount(0)
+  expect(state.writes).toBe(3)
 })

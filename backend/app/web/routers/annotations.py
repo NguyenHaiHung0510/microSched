@@ -11,6 +11,8 @@ from app.domain.annotations import (
     AnnotationCreate,
     AnnotationNotFound,
     AnnotationRead,
+    AnnotationScheduleConflict,
+    AnnotationSchedulePatch,
     AnnotationStore,
     AnnotationUpdate,
 )
@@ -77,6 +79,29 @@ async def update_annotation(
             status_code=status.HTTP_422_UNPROCESSABLE_ENTITY,
             detail=str(error),
         ) from error
+
+
+@router.patch("/calendar/annotations/{annotation_id}/schedule", response_model=AnnotationRead)
+async def update_annotation_schedule(
+    annotation_id: UUID, payload: AnnotationSchedulePatch, db: Database, session: CurrentSession
+) -> AnnotationRead:
+    """Move the visible annotation only if its expected range still holds."""
+    try:
+        return await store.update(
+            db,
+            session,
+            annotation_id,
+            AnnotationUpdate(**payload.model_dump(exclude={"expected_schedule"})),
+            expected_schedule=payload.expected_schedule,
+        )
+    except AnnotationScheduleConflict as error:
+        raise HTTPException(
+            status_code=status.HTTP_409_CONFLICT,
+            detail="Dấu ngày đã thay đổi. Mở lại dấu ngày trước khi chuyển.",
+            headers={"X-MicroSched-Error-Code": "CALENDAR_SCHEDULE_CONFLICT"},
+        ) from error
+    except AnnotationNotFound as error:
+        raise _not_found() from error
 
 
 @router.delete(

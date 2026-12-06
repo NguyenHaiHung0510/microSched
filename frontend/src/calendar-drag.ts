@@ -1,7 +1,7 @@
 import type { DragEvent } from 'react'
 
 export type CalendarDropPayload =
-  | { kind: 'quick-new-task'; title: string }
+  | { kind: 'quick-new-task'; title: string; draftRevision: number }
   | { kind: 'reschedule-task'; taskId: string; fromDay: string }
   | { kind: 'move-annotation'; annotationId: string; fromDay: string }
 
@@ -20,8 +20,9 @@ export function isCalendarDrag(transfer: DataTransfer): boolean {
 export function readCalendarDrop(transfer: DataTransfer): CalendarDropPayload | null {
   try {
     const data = JSON.parse(transfer.getData(CALENDAR_DRAG_TYPE))
-    if (data?.kind === 'quick-new-task' && typeof data.title === 'string' && data.title.trim())
-      return { kind: data.kind, title: data.title }
+    if (data?.kind === 'quick-new-task' && typeof data.title === 'string' && data.title.trim() &&
+      Number.isSafeInteger(data.draftRevision) && data.draftRevision >= 0)
+      return { kind: data.kind, title: data.title, draftRevision: data.draftRevision }
     if (typeof data?.fromDay !== 'string') return null
     if (data.kind === 'reschedule-task' && typeof data.taskId === 'string')
       return { kind: data.kind, taskId: data.taskId, fromDay: data.fromDay }

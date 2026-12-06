@@ -4,7 +4,7 @@ import { createCalendarMoveQueue } from './calendar-move-queue'
 
 function task(id: string, before: string, after: string): CalendarMoveOperation {
   return {
-    kind: 'task', id, isPrivate: false,
+    kind: 'task', id, isPrivate: false, expectedUpdatedAt: null,
     before: { due_precision: 'date', due_on: `2026-12-${before}`, due_at: null },
     after: { due_precision: 'date', due_on: `2026-12-${after}`, due_at: null },
   }
@@ -13,8 +13,8 @@ function task(id: string, before: string, after: string): CalendarMoveOperation 
 function setup() {
   const access = { principal: 'synthetic', privateOpen: true }
   let environmentChanged = () => {}
-  const execute = vi.fn<(_operation: CalendarMoveOperation, _principal: string) => Promise<CalendarMoveConfirmation | undefined>>()
-    .mockResolvedValue({ updatedAt: null })
+  const execute = vi.fn<(_operation: CalendarMoveOperation, _principal: string) => Promise<CalendarMoveConfirmation>>()
+    .mockResolvedValue({ updatedAt: null, undoEligible: true })
   const verify = vi.fn<(_operation: CalendarMoveOperation, _principal: string) => Promise<string | null>>().mockResolvedValue(null)
   const saved = vi.fn<(_undo?: { run: () => void; release: () => void }) => void>()
   const hasOutboxWork = vi.fn(() => false)
@@ -58,7 +58,7 @@ it('accepts a different item during an unknown ACK and coalesces the same item u
 it('checks each unknown annotation without reissuing it or admitting a newer move too early', async () => {
   const { queue, execute, verify, saved } = setup()
   const first: CalendarMoveOperation = {
-    kind: 'annotation', id: 'range', isPrivate: false,
+    kind: 'annotation', id: 'range', isPrivate: false, expectedUpdatedAt: null,
     before: { starts_on: '2026-12-06', ends_on: '2026-12-08' },
     after: { starts_on: '2026-12-08', ends_on: '2026-12-10' },
   }
@@ -89,7 +89,7 @@ it('revokes the old Undo when a newer move starts, and reverses only the last co
   expect(saved).toHaveBeenLastCalledWith()
 })
 
-it('drops an unsent private move on lock while retaining the submitted position for authorized readback', async () => {
+it('purges the private in-session intent on lock and discards a late readback', async () => {
   const { queue, execute, verify, saved, access, hasOutboxWork, environmentChanged } = setup()
   const first = { ...task('private', '06', '07'), isPrivate: true }
   hasOutboxWork.mockReturnValue(true)
@@ -104,4 +104,35 @@ it('drops an unsent private move on lock while retaining the submitted position 
   await vi.waitFor(() => expect(queue.status('task', 'private')).toBeUndefined())
   expect(execute).toHaveBeenCalledTimes(1)
   expect(saved).not.toHaveBeenCalled()
+})
+
+it('cancels the queued destination when the latest choice is already in flight', async () => {
+  const { queue, execute, verify } = setup()
+  execute.mockRejectedValueOnce(new CalendarMoveUnconfirmed())
+  verify.mockRejectedValue(new CalendarMoveUnconfirmed())
+  await queue.submit(task('a', '06', '07'), 'synthetic')
+  await queue.submit(task('a', '06', '09'), 'synthetic')
+  await queue.submit(task('a', '07', '07'), 'synthetic')
+  expect(queue.pending()[0]).toMatchObject({ destination: { due_on: '2026-12-07' }, queued: false })
+  expect(queue.hasUnsaved()).toBe(true)
+  verify.mockResolvedValueOnce('2026-12-06T12:00:00Z')
+  queue.check('task', 'a')
+  await vi.waitFor(() => expect(queue.hasUnsaved()).toBe(false))
+  expect(execute).toHaveBeenCalledTimes(1)
+})
+
+it('retains a failed follow-up for retry and uses only the checked predecessor revision', async () => {
+  const { queue, execute, verify, failed } = setup()
+  const stamp = '2026-12-06T12:00:00Z'
+  execute.mockRejectedValueOnce(new CalendarMoveUnconfirmed())
+    .mockRejectedValueOnce(Error('Không lưu được cục bộ'))
+  verify.mockResolvedValueOnce(stamp)
+  await queue.submit(task('a', '06', '07'), 'synthetic')
+  await queue.submit(task('a', '07', '09'), 'synthetic')
+  await vi.waitFor(() => expect(failed).toHaveBeenCalled())
+  expect(queue.hasUnsaved()).toBe(true)
+  expect(queue.pending()[0]).toMatchObject({ blocked: true, destination: { due_on: '2026-12-09' } })
+  queue.check('task', 'a')
+  await vi.waitFor(() => expect(queue.hasUnsaved()).toBe(false))
+  expect(execute).toHaveBeenLastCalledWith({ ...task('a', '07', '09'), expectedUpdatedAt: stamp }, 'synthetic')
 })
