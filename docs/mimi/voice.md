@@ -121,9 +121,11 @@ làm rollback; sau mốc đó, xác nhận dựa trên receipt, hoặc báo cầ
 ACK không rõ. Tool ID replay/đã hủy không được dùng lại; mixed replay không làm
 phần còn lại trở thành yêu cầu mới. Không tự chạy lại một thao tác chưa rõ kết quả.
 
-Action tools dùng `BLOCKING`. Sau commit mới gửi `applied/undone` cùng receipt về
-browser và kết quả scalar với handle mờ về Gemini. `preview_required` ở tool response
-là preview đang chờ duyệt; browser giữ wire status `preview` để tương thích.
+Action tools dùng `BLOCKING`. Sau khi lưu preview hoặc commit, browser nhận
+`action_updated` ngay và đọc lại dữ liệu qua API. Browser giữ cue preview, áp dụng
+hoặc Undo khi upstream đang nối lại. Gửi kết quả scalar với handle mờ cho Gemini là
+bước riêng. `preview_required` ở tool response là preview đang chờ duyệt, với wire
+status `preview` ở browser.
 Confirm thủ công trong cùng cuộc gọi được đồng bộ sau khi đọc thấy receipt đã
 commit. HTTP Confirm đánh thức đúng bridge sau commit; watchdog hiện có vẫn là
 fallback. Khi bridge xác thực receipt, nó chặn output generation cũ, gửi event
@@ -146,6 +148,18 @@ Scalar status gửi thành công chỉ chứng minh transport write; nếu ACK k
 delivery là unknown và context mới có thể nhận lại cùng logical status. Không
 cam kết provider nhận exactly-once; domain mutation/receipt vẫn idempotent và
 không retry write.
+
+### Hàng đợi phát thành tiếng
+
+Browser phát PCM theo thứ tự, với khoảng 30 giây playback tối đa trong hàng đợi.
+Nếu audio đến quá nhanh, browser bỏ phần đang chờ của câu trả lời, hiện thông báo
+và bỏ qua PCM/caption đến sau của generation đó. Barge-in dừng playback ngay. Để
+mở lại playback, browser chờ `turn_complete` có `provider_boundary: true` hoặc
+`resumed` của transport đã nối lại. Bridge chỉ đánh dấu boundary sau terminal idle
+từ provider và sau các frame output đi kèm. Server mới báo hỗ trợ trong `ready`.
+Với server v2 cũ, barge-in vẫn dọn hàng đợi ngay. Sau khi hàng đợi quá tải, browser
+chờ reconnect vì `turn_complete` cũ cũng có thể là action settle.
+Audio đã xếp hàng của một lượt bình thường phát hết theo thứ tự khi đến boundary.
 
 ### Kết nối và context
 

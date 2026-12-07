@@ -9,17 +9,18 @@ from __future__ import annotations
 import copy
 import hashlib
 import json
-from datetime import UTC, datetime
-from typing import Any, Literal
+from datetime import UTC, date, datetime
+from typing import Annotated, Any, Literal
 from uuid import UUID, uuid7
 
 from fastapi import HTTPException
-from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, model_validator
+from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, TypeAdapter, model_validator
 from pydantic_core import PydanticCustomError
 from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import load_only
 
+from app.agent.display_time import vietnam_display_time
 from app.domain.models import AuthSession, OneShotReminder, Task, TaskItem
 from app.domain.one_shot import ACTIVE, ReminderWrite, resolve_due, save_reminder
 from app.domain.tasks import (
@@ -121,11 +122,6 @@ def _task_fields_json_schema(schema: dict[str, Any]) -> None:
     )
     schema["properties"]["due_precision"] = TypeAdapter(TaskDuePrecision).json_schema()
     schema["properties"]["pinned"] = {"type": "boolean"}
-    # Omission remains valid for undated creates and ordinary edits. Once any
-    # schedule member is supplied, advertise the same complete triad as validation.
-    schema["dependentRequired"] = {
-        key: sorted(SCHEDULE_FIELDS - {key}) for key in sorted(SCHEDULE_FIELDS)
-    }
     schema["allOf"] = [
         {
             "if": {
@@ -146,13 +142,24 @@ def _task_fields_json_schema(schema: dict[str, Any]) -> None:
 
 
 def _task_command_json_schema(schema: dict[str, Any]) -> None:
+    date_fields = {"due_on": {"type": "string", "format": "date"}}
+    time_fields = {"due_at": {"type": "string", "format": "date-time"}}
     schema["allOf"] = [
         {
             "if": {"properties": {"action": {"const": "create"}}, "required": ["action"]},
             "then": {
                 "required": ["fields"],
                 "properties": {
-                    "fields": {"required": ["title"]},
+                    "fields": {
+                        "required": ["title"],
+                        "not": {
+                            "anyOf": [
+                                {"required": ["due_precision"]},
+                                {"required": ["due_on", "due_at"]},
+                            ]
+                        },
+                        "properties": {**date_fields, **time_fields},
+                    },
                     "id": {"type": "null"},
                     "expected_collection_version": {"type": "null"},
                 },
@@ -162,6 +169,11 @@ def _task_command_json_schema(schema: dict[str, Any]) -> None:
                 "properties": {
                     "id": {"type": "string", "format": "uuid"},
                     "expected_collection_version": {"type": "integer", "minimum": 1},
+                    "fields": {
+                        "dependentRequired": {
+                            key: sorted(SCHEDULE_FIELDS - {key}) for key in sorted(SCHEDULE_FIELDS)
+                        }
+                    },
                 },
             },
         },
@@ -209,17 +221,32 @@ class TaskCommand(BaseModel):
         description=(
             "Only the listed collection Task fields are allowed. Omit is_private entirely, "
             "even false: STANDARD scope is server-owned. Checklist operations belong in "
-            "children, never fields.items. Omitted fields stay unspecified; scheduling "
-            "requires the complete due_precision/due_on/due_at triad."
+            "children, never fields.items. A create may supply due_on alone for a civil date "
+            "or due_at alone for an offset timestamp. Omit schedule for the command date. "
+            "Edits preserve omitted fields and require the full schedule triad for a change."
         ),
     )
     children: tuple[ChildCommand, ...] = Field(default_factory=tuple, max_length=200)
     reminder: ReminderCommand = Field(default_factory=ReminderCommand)
 
+    @property
+    def needs_command_date(self) -> bool:
+        # Both omission and the legacy none triad mean no supplied schedule.
+        return (
+            self.action == "create"
+            and self.fields.get("due_precision") in (None, "none")
+            and self.fields.get("due_on") is None
+            and self.fields.get("due_at") is None
+        )
+
     @model_validator(mode="after")
     def validate_shape(self):
         if set(self.fields) - TASK_FIELDS:
             raise ValueError("task_collection_field_not_authorized")
+        if self.action == "create" and (
+            self.id is not None or self.expected_collection_version is not None
+        ):
+            raise ValueError("task_create_identity_is_server_owned")
         if self.fields.keys() & SCHEDULE_FIELDS and not SCHEDULE_FIELDS <= self.fields.keys():
             raise PydanticCustomError(
                 "task_due_triad_must_be_complete",
@@ -231,8 +258,6 @@ class TaskCommand(BaseModel):
                 "task_pinned_requires_boolean", "task_pinned_requires_boolean"
             )
         if self.action == "create":
-            if self.id is not None or self.expected_collection_version is not None:
-                raise ValueError("task_create_identity_is_server_owned")
             TaskCreate.model_validate({k: v for k, v in self.fields.items() if k != "pinned"})
             if self.children and any(c.action != "append" for c in self.children):
                 raise ValueError("new_task_children_must_append")
@@ -253,13 +278,54 @@ class TaskCommand(BaseModel):
         return self
 
 
+def _expand_create_schedule(entry: Any) -> Any:
+    """Accept shorthand only at the proposal boundary, before canonical validation."""
+    if not isinstance(entry, dict) or entry.get("action") != "create":
+        return entry
+    fields = entry.get("fields")
+    if (
+        not isinstance(fields, dict)
+        or set(fields) - TASK_FIELDS
+        or entry.get("id") is not None
+        or entry.get("expected_collection_version") is not None
+    ):
+        return entry
+    supplied = fields.keys() & SCHEDULE_FIELDS
+    if supplied not in ({"due_on"}, {"due_at"}):
+        return entry
+    field = next(iter(supplied))
+    value = fields[field]
+    is_date = field == "due_on"
+    try:
+        valid = (
+            date.fromisoformat(value).isoformat() == value
+            if is_date
+            else datetime.fromisoformat(value).utcoffset() is not None
+        )
+    except TypeError, ValueError:
+        valid = False
+    if not valid:
+        raise PydanticCustomError("task_schedule_invalid", "task_schedule_invalid")
+    return {
+        **entry,
+        "fields": {
+            **fields,
+            "due_precision": "date" if is_date else "datetime",
+            "due_on": value if is_date else None,
+            "due_at": None if is_date else value,
+        },
+    }
+
+
 class CollectionCandidate(BaseModel):
     model_config = ConfigDict(extra="forbid", frozen=True)
     schema_version: Literal["mimi.task-collection-candidate.v1"] = (
         "mimi.task-collection-candidate.v1"
     )
     selection_id: UUID | None = None
-    entries: tuple[TaskCommand, ...] = Field(min_length=1, max_length=MAX_TARGETS)
+    entries: tuple[Annotated[TaskCommand, BeforeValidator(_expand_create_schedule)], ...] = Field(
+        min_length=1, max_length=MAX_TARGETS
+    )
 
     @model_validator(mode="after")
     def validate_bounds(self):
@@ -524,6 +590,7 @@ async def freeze_collection(
     candidate: CollectionCandidate,
     *,
     covered_versions: dict[UUID, int],
+    command_at: datetime | None = None,
     now: datetime | None = None,
 ) -> PreparedCollection:
     now = now or datetime.now(UTC)
@@ -547,6 +614,19 @@ async def freeze_collection(
                 conflict("task_collection_terminal_outcome_requires_task_screen")
             _require_status_write_allowed(task, command.fields.get("status", task.status))
             before = snapshot(task, children, active)
+        if command.needs_command_date:
+            # The date is frozen with the operation. Confirm and historical
+            # revalidation never derive a new schedule from their own clocks.
+            command = command.model_copy(
+                update={
+                    "fields": {
+                        **command.fields,
+                        "due_precision": "date",
+                        "due_on": vietnam_display_time(command_at or now).date().isoformat(),
+                        "due_at": None,
+                    }
+                }
+            )
         fields = proposed_fields(command, before)
         children_after = proposed_children(command, before, now)
         plans.append(

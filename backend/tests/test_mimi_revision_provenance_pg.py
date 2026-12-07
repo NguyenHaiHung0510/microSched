@@ -284,6 +284,10 @@ def test_prior_run_selection_cannot_authorize_revision_even_with_current_reads(
 def test_single_create_revision_rejects_collection_terminal_at_service_gate(
     pg_dsn, monkeypatch, live_double
 ):
+    # A single-create preview can predate the collection rollout.
+    monkeypatch.setenv("MIMI_COLLECTION_ENABLED", "0")
+    get_settings.cache_clear()
+
     async def scenario():
         engine = create_async_engine(async_postgres_url(pg_dsn))
         maker = async_sessionmaker(engine, expire_on_commit=False)
@@ -357,6 +361,8 @@ def test_single_create_revision_rejects_collection_terminal_at_service_gate(
                     original.operation_ciphertext,
                 )
                 oid = original.id
+                monkeypatch.setenv("MIMI_COLLECTION_ENABLED", "1")
+                get_settings.cache_clear()
                 generation = (await db.get(MimiConversation, cid)).generation
                 view = await service.send_message(
                     db,

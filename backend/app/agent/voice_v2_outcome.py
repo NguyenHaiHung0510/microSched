@@ -30,6 +30,11 @@ MESSAGES = {
 # either transport. A missing proposal field does not prove the caller omitted it.
 DETAILS = {
     "invalid_shape": ("clarify_plan_shape", "Chưa áp dụng: cấu trúc phương án chưa hợp lệ."),
+    "invalid_schedule": (
+        "clarify_schedule_after_fresh_speech",
+        "Chưa áp dụng vì lịch trong phương án chưa hợp lệ. "
+        "Có thể dùng ngày lệnh khi tạo việc không chỉ định lịch.",
+    ),
     "multiple_proposals": (
         "one_whole_plan_after_fresh_speech",
         "Chưa áp dụng: Mimi gửi nhiều phương án; cần một phương án cho cả nhóm.",

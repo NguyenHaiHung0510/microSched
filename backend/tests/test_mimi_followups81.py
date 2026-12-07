@@ -192,6 +192,7 @@ def test_c2_observed_manual_receipt_fences_render_waiting_on_source_lock(held):
         bridge = VoiceV2Bridge(browser, store)
         bridge.deadline = datetime.now(UTC) + timedelta(seconds=10)
         bridge.epoch, bridge.online, bridge.awaiting_manual = 1, True, True
+        bridge.ready = True
         if held == "browser":
             await bridge.browser_lock.acquire()
         sending = asyncio.create_task(
@@ -213,7 +214,7 @@ def test_c2_observed_manual_receipt_fences_render_waiting_on_source_lock(held):
         frames = list(browser.frames._queue)
         assert b"old-pcm" not in frames
         assert not any(isinstance(f, dict) and f.get("role") == "assistant" for f in frames)
-        assert any(f.get("type") == "interrupted" for f in browser.sent)
+        assert [f["type"] for f in browser.sent] == ["reconnecting", "action_updated"]
         assert bridge.pending_notice.receipt_id == "synthetic-receipt"
         assert not store.actions and bridge.refresh_context_history
         await bridge._manual_status()
@@ -429,6 +430,7 @@ def test_c6_interrupted_no_write_turn_resets_only_after_clean_terminal():
         bridge = VoiceV2Bridge(Browser(), Store())
         bridge.deadline = datetime.now(UTC) + timedelta(seconds=10)
         bridge.forwarded_ms = 200
+        bridge.ready = bridge.online = True
         await bridge._server_content(None, {"interrupted": True}, new_audio=True)
         assert bridge.epoch_ambiguous and not bridge.refresh_context_history
         with pytest.raises(VoiceContextChanged):
@@ -452,6 +454,7 @@ def test_c5_activity_precedes_plan_interpretation_without_caption_authority(stat
         bridge = VoiceV2Bridge(Browser(), Store())
         bridge.deadline = datetime.now(UTC) + timedelta(seconds=10)
         bridge.epoch, bridge.forwarded_ms = 1, 200
+        bridge.ready = bridge.online = True
         bridge.actions = {"fresh": ("task.collection_candidate.v1", {"entries": []})}
         bridge.action_wires = {"fresh": "task_collection_candidate_v1"}
         if state in {"silence", "cancelled"}:

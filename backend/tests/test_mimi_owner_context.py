@@ -33,6 +33,7 @@ from app.agent.owner_context import (
 )
 from app.agent.policy import MimiPolicy, checkpoint_policy_compatible, load_standard_policy
 from app.agent.route_config import DEEPSEEK_MODEL, bind_configuration, default_configuration
+from app.agent.tools import registry
 from app.agent.tools.registry import tools_for_settings
 from app.agent.voice_protocol import encoded, setup
 from app.agent.voice_v2_protocol import setup_v2
@@ -78,7 +79,7 @@ def context_for(settings=None, *, sensitivity=Sensitivity.STANDARD, user=None):
         lease_id=UUID(int=1),
         owner_id=UUID(int=2),
         run_id=UUID(int=3),
-        capabilities=tuple(t["function"]["name"] for t in tools_for_settings(settings)),
+        capabilities=tuple(t["function"]["name"] for t in registry.tools_for_settings(settings)),
         issued_at=NOW,
         deadline=NOW + timedelta(minutes=5),
         max_turns=4,
@@ -453,26 +454,189 @@ def test_prompt_revision_helper_tracks_memory_without_changing_base_compatibilit
 
 
 _PRE_R3_TASK_PROJECTION = ("id", "title", "status", "priority", "due_precision", "due_on", "due_at")
-_R3_TASK_QUERY_DESCRIPTION = (
-    "The due filters match deadlines; use Calendar reads for occupied days. "
-    "starts_on is the optional inclusive beginning of a scheduled range. "
-    "completed is Done. skipped, partial and unsatisfactory are distinct closed outcomes. "
+_PRE_B2_QUERY_DESCRIPTION = (
+    "Read a bounded page of authorized STANDARD Tasks. "
+    "For list/read-only requests, read and answer; do not propose mutations. "
+    "For restore, query filter.lifecycle=deleted to locate the intended target. "
+    "Use title_contains to locate a named Task and include id in the projection. "
+    "Use task.read_content.v1 for body/checklist. "
+    "Use the returned cursor unchanged with the same filter (including lifecycle), "
+    "projection, sort and limit until coverage is complete for this query. "
+    "Start a changed query with cursor:null. "
+    "Aliases/content may still be unread. "
+    "Task rows are not occurrence/event history; due dates are not completed_at."
+)
+_PRE_B2_COLLECTION_DESCRIPTION = (
+    "Propose one bounded STANDARD Task collection with complete requested changes "
+    "and derived effects. "
+    "Do not call for list/read-only requests without a requested change. "
+    "For title/date-only collection creates omit fields.body_md and children; "
+    "do not invent optional extras. "
+    "Preserve user-supplied or explicitly requested generated content, and content copied "
+    "from eligible STANDARD sources as requested. Edits/revisions preserve omitted content. "
+    "For N new Tasks submit ONE call with N action=create entries, selection_id=null, "
+    "no IDs/versions; server issues IDs. Include every requested Task. "
+    "Collection fields allow only title/body_md/status/priority/pinned and "
+    "due_precision/due_on/due_at. Never include is_private, even false, or id/items "
+    "inside fields; this differs from the single-create task object. "
+    "Use children for checklist operations. If scheduling, "
+    "supply all due_precision/due_on/due_at fields. Finish any reads/selection first in "
+    "separate read-only turns; never combine a candidate with any other tool call. "
+    "Existing targets require the actual selection_id returned by freeze_selection and "
+    "exact included target IDs/versions; revisions require fresh current-run reads/selection. "
+    "Restore requires an explicit deleted read and a current-run selection; use action=restore "
+    "with exact id/expected_collection_version, not create or deleted_at fields. "
+    "For a plain restore omit fields/children and leave reminder.action=keep. "
+    "Server validates/freezes; text plans never replace preview or execution receipt. "
+    "Never executes before explicit confirmation."
+)
+
+# Exact policy passages from the common ancestor before compact creates and exact-ID guidance.
+_PRE_FOLLOWUP_POLICY_SECTIONS = (
+    (
+        "For a new Task or group,",
+        "When revising collection scope,",
+        (
+            "For new Tasks, use one candidate-only turn. For two, four or more new Tasks, call "
+            'task.collection_candidate.v1 exactly ONCE with one action="create" entry per '
+            "requested Task. Pure-create needs selection_id=null and no existing Task IDs or "
+            "expected versions; the server issues new IDs. Never emit one single-create call per "
+            "Task, combine a candidate with reads or another candidate, drop requested Tasks, or "
+            "divide one requested batch into separate confirmations. Finish any necessary "
+            "reads/selection in earlier read-only turns. Preserve requested body and checklist "
+            "content as described below. Collection fields allow only "
+            "title/body_md/status/priority/pinned and due_precision/due_on/due_at. Omit is_private "
+            "entirely, even false, and never put id/items inside fields; the single-create task "
+            "object has a different schema. STANDARD scope is server-owned. Checklist operations "
+            "go in children (not fields.items). If scheduling, supply the full "
+            "due_precision/due_on/due_at triad with unused siblings null. One Task can use "
+            "task.create_candidate.v2 or a one-entry collection. Server rejection is not a "
+            "preview, selection or write receipt. Follow bounded correction feedback using "
+            "existing schemas and evidence; preserve the old preview until a valid replacement is "
+            "frozen.\n"
+            "\n"
+            "For existing Tasks, read actual data and freeze selection using exact IDs and "
+            "collection_version. Query relevant variants/aliases or read the whole corpus; "
+            "classify included/excluded/uncertain with reasons. An exhausted query cursor does not "
+            "prove complete intent coverage. Preserve alias/query/page/content obligations across "
+            "compaction and bounds. A Task mentioning an activity is not necessarily that "
+            "activity's session. Do not omit uncertain IDs or truncated content and claim all were "
+            "handled. Selection never modifies Tasks.\n"
+            "\n"
+            "For task.freeze_selection.v1, supply intent, variants_considered and members. Each "
+            "read ID needing classification has {id, classification, reason}; classification is "
+            "included/excluded/uncertain. IDs/versions must come from this run's actual read "
+            "receipts. Intent and variants_considered alone are insufficient. Use the actual "
+            "returned selection_id in task.collection_candidate.v1 with exactly the included "
+            "targets. Each revision requires fresh reads and a new matching frozen selection; an "
+            "old selection ID grants no write authority. If obligations remain, describe the "
+            "honest read subset or clarify rather than invent members.\n"
+            "\n"
+            "To restore a deleted Task, use an explicit filter.lifecycle=deleted read for the "
+            "intended target (filter.lifecycle=all is also valid when needed). From those "
+            "current-run read receipts, freeze a current-run selection and use its returned "
+            "selection_id. Submit action=restore with the exact selected id and "
+            "expected_collection_version in task.collection_candidate.v1. For a plain restore, "
+            "omit fields and children and leave reminder.action=keep. Preserve the Task "
+            "identity/content and child tombstones; let the server derive lifecycle effects. Do "
+            "not create a replacement Task, write deleted_at/is_private, guess IDs/versions or "
+            "reuse an old selection. If the intended target is ambiguous, clarify rather than "
+            "restore a different Task.\n"
+            "\n"
+        ),
+    ),
+    (
+        "Collection proposals must match the complete included-ID set",
+        "Each model turn may request",
+        (
+            "Collection proposals must match the complete included-ID set regardless of UI "
+            "page/filter. Preserve unspecified fields. Supply the entire "
+            "due_precision/due_on/due_at tuple. Edit/mark/soft-delete/restore checklist items by "
+            "exact child ID; reordering includes all active IDs. Absolute reminders retain their "
+            "time when only a deadline changes; relative reminders follow their anchor. Soft "
+            "deletion/completion cancels eligible schedules. Sending/unknown may block changes; "
+            "restoring never resends old schedules automatically. The server freezes effects and "
+            "CAS; never assign your own revision or authority.\n"
+            "\n"
+        ),
+    ),
+    (
+        "For an independent create, fields.title",
+        "SERVER-PROVIDED HISTORICAL OUTCOME",
+        (
+            "For an independent create whose facts are supplied, make the candidate directly "
+            "without query, aggregate or selection reads. Read only when the request depends on an "
+            "existing template, deduplication or another missing source fact. Do not add a "
+            "direction-approval step to a clear create request. An undated create is valid when "
+            "the user requested no date; do not demand one.\n"
+            "\n"
+            "For title/date-only requests, do not invent a description, checklist, priority, "
+            "pinned state or reminder. For title/date-only collection creates, omit fields.body_md "
+            "and children. For task.create_candidate.v2, include every required task field: use "
+            "body_md=null and items=[] when content is not requested; use the server authority's "
+            "reserved_task_id for id, status=open, priority=null unless requested, "
+            "is_private=false and the complete schema-valid due_precision/due_on/due_at triad. "
+            "Such empty or omitted optional content is not a missing fact and needs no "
+            "clarification. Preserve content supplied by the user, explicitly requested for "
+            "generation, or copied from an eligible STANDARD source for the requested copy. "
+            "Requests to generate a plan or checklist may include that requested content. For "
+            "edits and preview revisions, preserve existing content unless the user requests a "
+            "change.\n"
+            "\n"
+            "Before submitting, compare every requested item with its entry in order: exact count, "
+            "title, body, checklist and date. Seven items with seven corresponding dates require "
+            "seven entries carrying those dates in fields; putting a date only in the title or "
+            "prose does not schedule a Task. Never silently reduce seven to two or replace "
+            "requested civil dates with undated Tasks. This is a model completeness check, not "
+            "server proof of natural-language intent. If facts are materially missing or invalid, "
+            "clarify; do not fabricate them.\n"
+            "\n"
+            "Date-only example shape (illustration only; use the user's actual facts, never copy "
+            "these titles/dates):\n"
+            '{"selection_id":null,"entries":[{"action":"create","fields":{"title":"Example '
+            '1","due_precision":"date","due_on":"2028-02-26","due_at":null}},{"action":"create",'
+            '"fields":{"title":"Example 2","due_precision":"date","due_on":"2028-02-27",'
+            '"due_at":null}},{"action":"create","fields":{"title":"Example '
+            '3","due_precision":"date","due_on":"2028-02-28","due_at":null}},{"action":"create",'
+            '"fields":{"title":"Example 4","due_precision":"date","due_on":"2028-02-29",'
+            '"due_at":null}},{"action":"create","fields":{"title":"Example '
+            '5","due_precision":"date","due_on":"2028-03-01","due_at":null}},{"action":"create",'
+            '"fields":{"title":"Example 6","due_precision":"date","due_on":"2028-03-02",'
+            '"due_at":null}},{"action":"create","fields":{"title":"Example '
+            '7","due_precision":"date","due_on":"2028-03-03","due_at":null}}]}\n'
+            "\n"
+            "For a civil date, use due_precision=date, due_on=YYYY-MM-DD and due_at=null; never "
+            "invent midnight or another time. For an instant use due_precision=datetime, "
+            "due_on=null and a timezone-aware due_at. Explicit none uses two null siblings. Omit "
+            "the whole triad to preserve an existing schedule when editing. An impossible calendar "
+            "date must be corrected from actual supplied facts or clarified, never silently "
+            "clamped. Follow the server's typed field paths; changing prose without repairing the "
+            "same invalid shape is not progress. Remaining allowances include the current model "
+            "turn and are shared with reads/corrections; do not claim a fresh budget after a "
+            "rejection.\n"
+            "\n"
+        ),
+    ),
 )
 
 
-def _pre_r3_tools(tools):
-    """Reverse only the R3 read contract changes, preserving tool order and other schemas."""
+def _pre_b2_tools(tools):
+    """Replay the historical read/write declarations against the frozen wire hashes."""
     previous = []
     filter_tools = {"task.query.v1", "task.aggregate.v1"}
     projection_tools = {"task.query.v1", "task.inspect_batch.v1"}
     for tool in tools:
         name = tool["function"]["name"]
-        if name in filter_tools | projection_tools:
+        if name == registry.UNDO_CANDIDATE_TOOL:
+            continue
+        if name in filter_tools | projection_tools | {"task.collection_candidate.v1"}:
             tool = deepcopy(tool)
             function = tool["function"]
-            properties = function["parameters"]["properties"]
+            parameters = function["parameters"]
+            properties = parameters["properties"]
             if name in filter_tools:
-                status = properties["filter"]["properties"]["status"]
+                filters = properties["filter"]["properties"]
+                status = filters["status"]
                 assert status["enum"] == [
                     "open",
                     "completed",
@@ -482,6 +646,9 @@ def _pre_r3_tools(tools):
                     None,
                 ]
                 status["enum"] = ["open", "completed", None]
+                filters["title_contains"]["description"] = (
+                    "One literal case-insensitive substring; not regex or OR."
+                )
             if name in projection_tools:
                 projection = properties["projection"]
                 fields = projection["items"]["enum"]
@@ -493,10 +660,27 @@ def _pre_r3_tools(tools):
                 projection["items"]["enum"] = prior_fields
                 projection["maxItems"] = len(prior_fields)
             if name == "task.query.v1":
-                assert function["description"].count(_R3_TASK_QUERY_DESCRIPTION) == 1
-                function["description"] = function["description"].replace(
-                    _R3_TASK_QUERY_DESCRIPTION, "", 1
+                function["description"] = _PRE_B2_QUERY_DESCRIPTION
+                parameters["required"].insert(2, "sort")
+                properties["sort"] = {"const": "updated_desc"}
+                properties["cursor"]["description"] = (
+                    "Opaque cursor bound to the exact filter, projection, sort and limit. "
+                    "Copy it unchanged for the same query; use null for a fresh/changed query."
                 )
+            if name == "task.collection_candidate.v1":
+                function["description"] = _PRE_B2_COLLECTION_DESCRIPTION
+                entry = properties["entries"]["items"]
+                fields = entry["properties"]["fields"]
+                fields["description"] = (
+                    "Only the listed collection Task fields are allowed. Omit is_private entirely, "
+                    "even false: STANDARD scope is server-owned. Checklist operations belong in "
+                    "children, never fields.items. Omitted fields stay unspecified; scheduling "
+                    "requires the complete due_precision/due_on/due_at triad."
+                )
+                create_or_existing = entry["allOf"][0]
+                create_or_existing["then"]["properties"]["fields"] = {"required": ["title"]}
+                existing_fields = create_or_existing["else"]["properties"].pop("fields")
+                fields["dependentRequired"] = existing_fields["dependentRequired"]
         previous.append(tool)
     return tuple(previous)
 
@@ -512,6 +696,11 @@ def _pre_b2_policy(*, collection_enabled, calendar_enabled=False):
         assert text.endswith(_CALENDAR_FACTS_POLICY)
         text = text.removesuffix(_CALENDAR_FACTS_POLICY)
     if collection_enabled:
+        for start, end, previous in _PRE_FOLLOWUP_POLICY_SECTIONS:
+            head, found_start, remainder = text.partition(start)
+            _, found_end, tail = remainder.partition(end)
+            assert found_start and found_end
+            text = head + previous + end + tail
         head, separator, tail = text.partition("\n### Undo in this Chat\n")
         _, end, suffix = tail.partition("\n## Evidence gaps and limits")
         assert separator and end
@@ -520,6 +709,10 @@ def _pre_b2_policy(*, collection_enabled, calendar_enabled=False):
     if collection_enabled and not calendar_enabled:
         assert old_digest == "5aebb79b0c2ad563c0ae05a08deac6f2c34f7673d538be8cb1ddee42ed4cf846"
     return MimiPolicy(policy_id=current.policy_id, sha256=old_digest, text=text)
+
+
+def _tools_with_legacy_create(settings, **_options):
+    return tools_for_settings(settings, include_legacy_create=True)
 
 
 @pytest.mark.parametrize(
@@ -531,9 +724,9 @@ def _pre_b2_policy(*, collection_enabled, calendar_enabled=False):
 )
 def test_no_memory_keeps_the_current_policy_prompt_epoch(monkeypatch, collection, legacy_revision):
     from app.agent import observations, policy
-    from app.agent.tools import registry
 
     settings = settings_for(None, mimi_collection_enabled=collection)
+    current_policy_sha256 = load_standard_policy(collection_enabled=collection).sha256
     current_tools_sha256 = registry.registry_hash(registry.tools_for_settings(settings))
     signatures = []
 
@@ -545,24 +738,24 @@ def test_no_memory_keeps_the_current_policy_prompt_epoch(monkeypatch, collection
     monkeypatch.setattr(observations, "json", SimpleNamespace(dumps=capture_signature))
     current = context_revision(settings, 7, CHECKPOINT_ID)
     with monkeypatch.context() as previous:
-        previous.setattr(registry, "TOOLS", _pre_r3_tools(registry.TOOLS))
-        before_r3 = context_revision(settings, 7, CHECKPOINT_ID)
+        previous.setattr(registry, "TOOLS", _pre_b2_tools(registry.TOOLS))
+        previous.setattr(registry, "tools_for_settings", _tools_with_legacy_create)
         previous.setattr(policy, "load_standard_policy", _pre_b2_policy)
         before_b2 = context_revision(settings, 7, CHECKPOINT_ID)
 
-    current_signature, pre_r3_signature, pre_b2_signature = signatures
+    current_signature, pre_b2_signature = signatures
     assert before_b2 == legacy_revision
-    assert (before_r3 != legacy_revision) == collection  # Existing Chat Undo policy revision.
-    assert pre_r3_signature == {
+    assert (current_policy_sha256 != pre_b2_signature["policy_sha256"]) == collection
+    assert current_tools_sha256 != pre_b2_signature["tool_registry_sha256"]
+    expected_signature = {
         **pre_b2_signature,
-        "policy_sha256": load_standard_policy(collection_enabled=collection).sha256,
+        "policy_sha256": current_policy_sha256,
+        "tool_registry_sha256": current_tools_sha256,
     }
-    assert current_tools_sha256 != pre_r3_signature["tool_registry_sha256"]
-    expected_signature = {**pre_r3_signature, "tool_registry_sha256": current_tools_sha256}
     assert current_signature == expected_signature
     assert {"system_prefix_sha256", "owner_memory"}.isdisjoint(current_signature)
     expected = hashlib.sha256(json.dumps(expected_signature, sort_keys=True).encode()).hexdigest()
-    assert current == expected and current != before_r3
+    assert current == expected and current != legacy_revision
 
     for absent in (None, "", " \r\n\t"):
         selected = settings_for(absent, mimi_collection_enabled=collection)
@@ -698,7 +891,6 @@ def test_memory_off_wire_matches_current_policy_and_preserves_historical_evidenc
     monkeypatch, collection, calendar, memory
 ):
     from app.agent import context_builder, openrouter
-    from app.agent.tools import registry
     from app.agent.tools.registry import UNDO_CANDIDATE_TOOL
 
     class FrozenDateTime(datetime):
@@ -742,11 +934,10 @@ def test_memory_off_wire_matches_current_policy_and_preserves_historical_evidenc
         "task.aggregate.v1",
         "task.inspect_batch.v1",
         "task.read_content.v1",
-        "task.create_candidate.v2",
         *(
             ["task.freeze_selection.v1", "task.collection_candidate.v1", UNDO_CANDIDATE_TOOL]
             if collection
-            else []
+            else ["task.create_candidate.v2"]
         ),
         *(["calendar.read.v1", "calendar.inspect.v1"] if calendar else []),
     ]
@@ -797,12 +988,14 @@ def test_memory_off_wire_matches_current_policy_and_preserves_historical_evidenc
             values["projection"] = _PRE_R3_TASK_PROJECTION
         return SourceManifest(**values)
 
+    prior = PRE_B2_OFF_FIXTURES[f"collection={collection},calendar={calendar}"]
     with monkeypatch.context() as historical:
-        tools = _pre_r3_tools(
-            t for t in registry.TOOLS if t["function"]["name"] != UNDO_CANDIDATE_TOOL
-        )
+        tools = _pre_b2_tools(registry.TOOLS)
         historical.setattr(registry, "TOOLS", tools)
+        historical.setattr(registry, "tools_for_settings", _tools_with_legacy_create)
         historical.setattr(openrouter, "TOOLS", tools)
+        historical.setattr(openrouter, "tools_for_settings", _tools_with_legacy_create)
+        historical.setattr(context_builder, "tools_for_settings", _tools_with_legacy_create)
         historical.setattr(context_builder, "vietnam_display_time", lambda instant: instant)
         historical.setattr(context_builder, "load_standard_policy", _pre_b2_policy)
         historical.setattr(context_builder, "SourceManifest", historical_source)
@@ -822,7 +1015,12 @@ def test_memory_off_wire_matches_current_policy_and_preserves_historical_evidenc
                 prior_messages, agent_contract=True, calendar_enabled=calendar
             ),
             "bound": prior.manifest.budget.serialized_input_upper_bound,
-        } == PRE_B2_OFF_FIXTURES[f"collection={collection},calendar={calendar}"]
+        } == prior
+
+    # Historical receipts keep their exact provenance. Current wire contracts
+    # advance their hashes while retaining the eligible checkpoint above.
+    assert envelope.manifest.sha256() != prior["manifest_sha256"]
+    assert projection["request_fingerprint"] != prior["request_sha256"]
 
 
 @pytest.mark.parametrize("collection", [False, True])

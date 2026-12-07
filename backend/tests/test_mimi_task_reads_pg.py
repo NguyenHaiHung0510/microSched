@@ -11,6 +11,7 @@ from pydantic import ValidationError
 from sqlalchemy import delete, text
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
+from app.agent.selection import SelectionCandidate, bind_selection, covered_versions
 from app.agent.tools.registry import execute_read_tool
 from app.agent.tools.task_reads import (
     TaskAggregate,
@@ -51,6 +52,8 @@ def test_task_read_schema_rejects_invalid_bounds_before_database_access() -> Non
         TaskFilter(due_from=date(2026, 9, 23), due_through=date(2026, 9, 22))
     with pytest.raises(ValidationError):
         TaskQuery(projection=("id", "id"))
+    with pytest.raises(ValidationError):
+        TaskQuery(sort="due_asc")
 
 
 def test_task_reads_exclude_private_deleted_and_report_page_coverage(pg_dsn) -> None:
@@ -69,16 +72,41 @@ def test_task_reads_exclude_private_deleted_and_report_page_coverage(pg_dsn) -> 
                 owned_ids = [row.id for row in [*rows, hidden, deleted_row]]
                 await db.commit()
 
-            request = TaskQuery(filter=TaskFilter(title_contains=prefix), limit=50)
             async with maker() as db:
-                first = await query_tasks(db, request)
+                legacy = {"filter": {"title_contains": prefix}, "limit": 50, "sort": "updated_desc"}
+                first = await execute_read_tool(db, "task.query.v1", legacy)
                 assert first["count"] == 50
                 assert first["coverage"] == "partial"
                 assert first["next_cursor"]
                 assert all(row["title"].startswith(prefix) for row in first["rows"])
-                second = await query_tasks(
-                    db, request.model_copy(update={"cursor": first["next_cursor"]})
+                continuation = {
+                    "filter": legacy["filter"],
+                    "limit": 50,
+                    "cursor": first["next_cursor"],
+                }
+                second = await execute_read_tool(db, "task.query.v1", continuation)
+                selection = bind_selection(
+                    SelectionCandidate(
+                        intent="Mark synthetic matches",
+                        variants_considered=(prefix,),
+                        members=tuple(
+                            {"id": r["id"], "classification": "included", "reason": "Matches"}
+                            for r in first["rows"] + second["rows"]
+                        ),
+                    ),
+                    [
+                        {
+                            "event_id": str(uuid4()),
+                            "tool": "task.query.v1",
+                            "arguments": arguments,
+                            "result": result,
+                        }
+                        for arguments, result in ((legacy, first), (continuation, second))
+                    ],
                 )
+                assert selection["semantic_complete"] and len(selection["queries"]) == 1
+                assert selection["queries"][0]["sort"] == "updated_desc"
+                assert len(covered_versions(selection, [t.id for t in rows])) == 51
                 assert second["count"] == 1
                 assert second["coverage"] == "complete"
                 assert second["next_cursor"] is None
@@ -110,6 +138,7 @@ def test_task_reads_exclude_private_deleted_and_report_page_coverage(pg_dsn) -> 
                 assert [item["id"] for item in inspected["rows"]] == [str(rows[0].id)]
                 assert inspected["missing_ids"] == [str(hidden.id), str(deleted_row.id)]
 
+                request = TaskQuery.model_validate(legacy)
                 with pytest.raises(ValueError, match="invalid_task_query_cursor"):
                     await query_tasks(db, request.model_copy(update={"cursor": "not-a-cursor"}))
                 forged = first["next_cursor"].split(".", 1)[0]
@@ -164,9 +193,12 @@ def test_task_due_filter_uses_owner_calendar_day(pg_dsn) -> None:
                 calendar_day = Task(
                     title=f"{prefix}-date", due_precision="date", due_on=date(2026, 9, 22)
                 )
-                db.add_all([before_midnight, after_midnight, calendar_day])
+                legacy = Task(title=f"{prefix}-legacy", due_precision="none")
+                db.add_all([before_midnight, after_midnight, calendar_day, legacy])
                 await db.flush()
-                owned_ids = [row.id for row in (before_midnight, after_midnight, calendar_day)]
+                owned_ids = [
+                    row.id for row in (before_midnight, after_midnight, calendar_day, legacy)
+                ]
                 await db.commit()
             async with maker() as db:
                 result = await query_tasks(
@@ -192,6 +224,12 @@ def test_task_due_filter_uses_owner_calendar_day(pg_dsn) -> None:
                 assert before["id"] == str(before_midnight.id)
                 civil = by_title[calendar_day.title]
                 assert civil["due_on"] == "2026-09-22" and civil["due_at"] is None
+                widened = await execute_read_tool(
+                    db, "task.query.v1", {"filter": {"title_contains": legacy.title}}
+                )
+                assert [(row["id"], row["due_on"], row["due_at"]) for row in widened["rows"]] == [
+                    (str(legacy.id), None, None)
+                ]
                 inspected = await inspect_tasks(
                     db,
                     TaskInspectBatch(

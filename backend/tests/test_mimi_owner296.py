@@ -279,12 +279,7 @@ def assert_collection_wire_schema(wire):
     assert fields["properties"]["due_precision"]["enum"] == ["none", "date", "datetime"]
     assert fields["properties"]["pinned"]["type"] == "boolean"
     assert "is_private" in tool["description"] and "even false" in tool["description"]
-    single_tool = next(
-        t["function"] for t in wire["tools"] if t["function"]["name"] == CREATE_CANDIDATE_TOOL
-    )
-    assert single_tool["parameters"]["properties"]["task"]["properties"]["is_private"] == {
-        "const": False
-    }
+    assert all(t["function"]["name"] != CREATE_CANDIDATE_TOOL for t in wire["tools"])
 
 
 def test_native_collection_wire_schema_lists_only_authorized_collection_fields():

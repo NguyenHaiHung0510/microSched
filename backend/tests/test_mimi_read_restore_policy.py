@@ -36,11 +36,11 @@ def test_list_request_wires_read_answer_guidance_without_forcing_a_candidate():
     )
     tools = {t["function"]["name"]: t["function"] for t in request["tools"]}
     assert "For list/read-only requests, read and answer" in tools["task.query.v1"]["description"]
-    for name in (CREATE_CANDIDATE_TOOL, COLLECTION_CANDIDATE_TOOL):
-        assert (
-            "Do not call for list/read-only requests without a requested change"
-            in (tools[name]["description"])
-        )
+    assert CREATE_CANDIDATE_TOOL not in tools
+    assert (
+        "Do not call for list/read-only requests without a requested change"
+        in tools[COLLECTION_CANDIDATE_TOOL]["description"]
+    )
     args = TaskQuery().model_dump(mode="json")
     read = parse_agent_completion(payload([call("task.query.v1", args)])).outcome
     assert isinstance(read, ToolRequests) and read.requests[0].arguments == args
@@ -52,8 +52,8 @@ def test_list_request_wires_read_answer_guidance_without_forcing_a_candidate():
 def test_restore_workflow_reaches_request_with_existing_exact_identity_schema():
     request = request_for("Khôi phục Task vừa xóa.")
     system = request["messages"][0]["content"]
-    assert "To restore a deleted Task, use an explicit filter.lifecycle=deleted read" in system
-    assert "freeze a current-run selection" in system
+    assert "freshly read that tombstone with filter.lifecycle=deleted" in system
+    assert "Freeze a current-run selection" in system
     assert "action=restore with the exact selected id and expected_collection_version" in system
     tool = next(
         t["function"]

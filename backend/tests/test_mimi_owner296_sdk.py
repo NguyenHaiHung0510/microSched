@@ -7,12 +7,11 @@ import json
 import httpx2
 import pytest
 from test_mimi_openai_sdk import _settings
-from test_mimi_owner296 import assert_collection_wire_schema, call, collection, payload, single
+from test_mimi_owner296 import assert_collection_wire_schema, call, collection, payload
 
 from app.agent import openai_sdk
 from app.agent.openrouter import CandidateContractError
 from app.agent.task_collection import COLLECTION_CANDIDATE_TOOL
-from app.agent.tools.registry import CREATE_CANDIDATE_TOOL
 
 
 def response(wire, calls, *, sequence=1, cost=0.001):
@@ -62,11 +61,10 @@ def response(wire, calls, *, sequence=1, cost=0.001):
 
 
 @pytest.mark.parametrize("streaming", [False, True])
-@pytest.mark.parametrize("count", [0, 1, 2, 4])
-def test_native_sdk_full_single_or_collection_terminal(streaming, count):
+@pytest.mark.parametrize("count", [1, 2, 4])
+def test_native_sdk_full_collection_terminal(streaming, count):
     async def scenario():
-        expected = single() if count == 0 else collection(count)
-        name = CREATE_CANDIDATE_TOOL if count == 0 else COLLECTION_CANDIDATE_TOOL
+        expected = collection(count)
         wires = []
 
         async def handler(request):
@@ -74,7 +72,7 @@ def test_native_sdk_full_single_or_collection_terminal(streaming, count):
             wires.append(wire)
             assert_collection_wire_schema(wire)
             assert wire["provider"]["zdr"] and wire["provider"]["data_collection"] == "deny"
-            return response(wire, [call(name, expected)])
+            return response(wire, [call(COLLECTION_CANDIDATE_TOOL, expected)])
 
         async with httpx2.AsyncClient(transport=httpx2.MockTransport(handler)) as client:
             fn = openai_sdk.complete_stream if streaming else openai_sdk.complete
@@ -85,10 +83,7 @@ def test_native_sdk_full_single_or_collection_terminal(streaming, count):
                 agent_contract=True,
             )
         assert len(wires) == 1 and result.usage["cost"] == 0.001
-        if count:
-            assert len(result.outcome.arguments["entries"]) == count
-        else:
-            assert result.outcome.arguments["title"] == expected["task"]["title"]
+        assert len(result.outcome.arguments["entries"]) == count
 
     asyncio.run(scenario())
 

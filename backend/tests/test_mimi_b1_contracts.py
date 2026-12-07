@@ -100,6 +100,7 @@ def test_read_audio_after_native_resume_needs_no_write_authority():
         browser, store = Browser(), Store()
         bridge = VoiceV2Bridge(browser, store)
         bridge.deadline = datetime.now(UTC) + timedelta(seconds=5)
+        bridge.ready = bridge.online = True
         bridge.native = True
         bridge.speech.floor_ms = 200
         await bridge._server_content(
@@ -177,8 +178,9 @@ def test_receiving_new_input_during_commit_revokes_previous_action(monkeypatch, 
         allowed = []
         bridge = VoiceV2Bridge(browser, store)
         bridge.deadline = datetime.now(UTC) + timedelta(seconds=5)
+        bridge.ready = bridge.online = True
         bridge.forwarded_ms = 200
-        bridge.signal.record(PCM)
+        bridge.signal.record(PCM, datetime.now(UTC))
         bridge.input_text = "Tạo việc A."
         bridge.speech.activity({"type": "ACTIVITY_START", "audioOffset": "0.01s"}, 200)
         bridge.speech.activity({"type": "ACTIVITY_END", "audioOffset": "0.15s"}, 200)
@@ -186,7 +188,7 @@ def test_receiving_new_input_during_commit_revokes_previous_action(monkeypatch, 
         bridge.actions = {"action": ("task.collection_candidate.v1", {"entries": []})}
         bridge.action_wires = {"action": "task_collection_candidate_v1"}
 
-        async def delayed(*args):
+        async def delayed(*args, command_at):
             is_active = args[-1]
             entered.set()
             await release.wait()
@@ -231,17 +233,18 @@ def test_ambiguous_commit_never_sends_applied_false_or_success_response():
     async def run():
         bridge = VoiceV2Bridge(Browser(), Store())
         bridge.deadline = datetime.now(UTC) + timedelta(seconds=5)
+        bridge.ready = bridge.online = True
         bridge.input_text = "Tạo việc A."
         bridge.epoch = 1
         bridge.forwarded_ms = 200
-        bridge.signal.record(PCM)
+        bridge.signal.record(PCM, datetime.now(UTC))
         bridge.speech.activity({"type": "ACTIVITY_START", "audioOffset": "0.01s"}, 200)
         bridge.speech.activity({"type": "ACTIVITY_END", "audioOffset": "0.15s"}, 200)
         bridge.actions = {"uncertain": ("task.collection_candidate.v1", {})}
         bridge.action_wires = {"uncertain": "task_collection_candidate_v1"}
         bridge.provider_turn_complete = True
 
-        async def unknown(*args):
+        async def unknown(*args, command_at):
             return VoiceActionOutcome("unknown", "voice_result_ambiguous")
 
         bridge.store.act = unknown

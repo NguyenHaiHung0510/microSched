@@ -22,6 +22,8 @@ from app.agent.tools.calendar_reads import (
 from app.agent.tools.task_content import TaskContentRead, read_task_content
 from app.agent.tools.task_reads import (
     _FIELDS,
+    MAX_BATCH,
+    MAX_PAGE,
     TaskAggregate,
     TaskInspectBatch,
     TaskQuery,
@@ -76,7 +78,7 @@ _FILTER = {
             "type": ["string", "null"],
             "minLength": 2,
             "maxLength": 120,
-            "description": "One literal case-insensitive substring; not regex or OR.",
+            "description": "One literal case-insensitive substring of 2–120 characters, or null.",
         },
     },
 }
@@ -142,10 +144,14 @@ TOOLS: tuple[dict[str, Any], ...] = (
         "Read a bounded page of authorized STANDARD Tasks. "
         "For list/read-only requests, read and answer; do not propose mutations. "
         "For restore, query filter.lifecycle=deleted to locate the intended target. "
-        "Use title_contains to locate a named Task and include id in the projection. "
+        "For a named Task with no verified ID, use a meaningful title substring and start "
+        "around the referenced day or command date (about 7 days before through 14 after). "
+        "If no match, broaden or clear both date bounds to include older or undated Tasks. "
+        "If distinct candidates still fit, clarify which one. "
+        "For a verified active ID, prefer a fresh task.inspect_batch.v1 read. "
         "Use task.read_content.v1 for body/checklist. "
         "Use the returned cursor unchanged with the same filter (including lifecycle), "
-        "projection, sort and limit until coverage is complete for this query. "
+        "projection and limit until coverage is complete for this query. "
         "Start a changed query with cursor:null. "
         "Aliases/content may still be unread. "
         "The due filters match deadlines; use Calendar reads for occupied days. "
@@ -155,17 +161,16 @@ TOOLS: tuple[dict[str, Any], ...] = (
         {
             "type": "object",
             "additionalProperties": False,
-            "required": ["filter", "projection", "sort", "limit", "cursor"],
+            "required": ["filter", "projection", "limit", "cursor"],
             "properties": {
                 "filter": _FILTER,
                 "projection": _PROJECTION,
-                "sort": {"const": "updated_desc"},
-                "limit": {"type": "integer", "minimum": 1, "maximum": 50},
+                "limit": {"type": "integer", "minimum": 1, "maximum": MAX_PAGE},
                 "cursor": {
                     "type": ["string", "null"],
                     "maxLength": 1000,
                     "description": (
-                        "Opaque cursor bound to the exact filter, projection, sort and limit. "
+                        "Opaque cursor bound to the exact filter, projection and limit. "
                         "Copy it unchanged for the same query; use null for a fresh/changed query."
                     ),
                 },
@@ -200,7 +205,7 @@ TOOLS: tuple[dict[str, Any], ...] = (
                 "ids": {
                     "type": "array",
                     "minItems": 1,
-                    "maxItems": 50,
+                    "maxItems": MAX_BATCH,
                     "items": {"type": "string", "format": "uuid"},
                 },
                 "projection": _PROJECTION,
@@ -294,6 +299,11 @@ TOOLS += (
         "Propose one bounded STANDARD Task collection with complete requested changes "
         "and derived effects. "
         "Do not call for list/read-only requests without a requested change. "
+        "For each create, fields.title is enough. When no schedule was stated, omit it: "
+        "the server uses the Vietnam command date. For an explicit civil date use "
+        "fields.due_on alone (YYYY-MM-DD); for an exact time use fields.due_at alone with "
+        "a timezone offset. Only if the caller clearly records already-done work, set "
+        "fields.status=completed in that same create. Default status is open. "
         "For title/date-only collection creates omit fields.body_md and children; "
         "do not invent optional extras. "
         "Preserve user-supplied or explicitly requested generated content, and content copied "
@@ -302,9 +312,10 @@ TOOLS += (
         "no IDs/versions; server issues IDs. Include every requested Task. "
         "Collection fields allow only title/body_md/status/priority/pinned and "
         "due_precision/due_on/due_at. Never include is_private, even false, or id/items "
-        "inside fields; this differs from the single-create task object. "
-        "Use children for checklist operations. If scheduling, "
-        "supply all due_precision/due_on/due_at fields. Finish any reads/selection first in "
+        "inside fields. Use children for checklist operations. On edit omit the schedule "
+        "to preserve it or supply the full due_precision/due_on/due_at triad to change "
+        "or clear it. "
+        "Finish any reads/selection first in "
         "separate read-only turns; never combine a candidate with any other tool call. "
         "Existing targets require the actual selection_id returned by freeze_selection and "
         "exact included target IDs/versions; revisions require fresh current-run reads/selection. "
@@ -372,11 +383,18 @@ CALENDAR_TOOLS = (
 )
 
 
-def tools_for_settings(settings, *, include_chat_undo: bool = False):
+def tools_for_settings(
+    settings, *, include_chat_undo: bool = False, include_legacy_create: bool = False
+):
     tools = tuple(
         t
         for t in TOOLS
         if (include_chat_undo or t["function"]["name"] != UNDO_CANDIDATE_TOOL)
+        and (
+            not settings.mimi_collection_enabled
+            or include_legacy_create
+            or t["function"]["name"] != CREATE_CANDIDATE_TOOL
+        )
         and (
             settings.mimi_collection_enabled
             or t["function"]["name"]
@@ -395,6 +413,52 @@ def registry_hash(tools):
 REGISTRY_SHA256 = hashlib.sha256(
     json.dumps(TOOLS, ensure_ascii=False, sort_keys=True, separators=(",", ":")).encode()
 ).hexdigest()
+
+
+def read_argument_guidance(name: str, error: ValidationError) -> str:
+    """Safe repair guidance from the fixed contract, never from supplied values."""
+    if name == "task.query.v1":
+        locations = {item["loc"][:2] for item in error.errors(include_input=False)}
+        hints = []
+        if ("sort",) in locations:
+            hints.append("Omit sort; the server supplies the order.")
+        if ("filter", "title_contains") in locations:
+            hints.append("Use one literal title substring of 2–120 characters, or null.")
+        if (
+            ("filter", "due_from") in locations
+            or ("filter", "due_through") in locations
+            or ("filter",) in locations
+        ):
+            hints.append("Use Vietnam dates YYYY-MM-DD or null, with due_from <= due_through.")
+        if ("limit",) in locations:
+            hints.append(f"Set limit to an integer from 1 to {MAX_PAGE}.")
+        if ("cursor",) in locations:
+            hints.append("Use the returned cursor unchanged, or null for a new query.")
+        if hints:
+            return " ".join(hints)
+    return {
+        "task.query.v1": (
+            "Use only declared fields, an allowed lifecycle/status/priority, "
+            "and a nonempty projection of distinct allowed fields. Omit sort."
+        ),
+        "task.aggregate.v1": (
+            "Use the declared filter and group_by: status, priority or due_precision."
+        ),
+        "task.inspect_batch.v1": (
+            f"Use 1–{MAX_BATCH} distinct proven Task UUIDs and distinct allowed projection fields."
+        ),
+        "task.read_content.v1": (
+            "Use one proven Task UUID and valid page offsets/limits. For a continuation, "
+            "copy the returned offsets and source version."
+        ),
+        SELECTION_TOOL: "Supply intent, variants_considered and members from actual read receipts.",
+    }.get(name, "Use only the declared argument fields and values.")
+
+
+class TaskReadArgumentsInvalid(ValueError):
+    def __init__(self, name: str, error: ValidationError):
+        super().__init__("mimi_tool_arguments_invalid")
+        self.guidance = read_argument_guidance(name, error)
 
 
 def validate_read_arguments(name: str, arguments: dict[str, Any]) -> None:
@@ -442,7 +506,7 @@ async def execute_read_tool(
                         "code": "invalid_task_query_cursor",
                         "message": (
                             "No Task data was read. Reuse the exact returned cursor with the "
-                            "same filter (including lifecycle), projection, sort and limit, "
+                            "same filter (including lifecycle), projection and limit, "
                             "or start a fresh query with cursor:null. This error proves no "
                             "count, absence or completeness. Existing run budgets still apply."
                         ),
@@ -456,4 +520,4 @@ async def execute_read_tool(
             return await read_task_content(db, TaskContentRead.model_validate(arguments))
         return await inspect_tasks(db, TaskInspectBatch.model_validate(arguments))
     except ValidationError as error:
-        raise ValueError("mimi_tool_arguments_invalid") from error
+        raise TaskReadArgumentsInvalid(name, error) from error

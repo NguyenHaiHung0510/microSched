@@ -22,6 +22,7 @@ from app.domain.tasks import TaskReadStatus, task_closed_at, task_read_status, t
 
 MAX_PAGE = 50
 MAX_BATCH = 50
+TASK_QUERY_SORT = "updated_desc"
 _FIELDS = (
     "id",
     "title",
@@ -61,7 +62,8 @@ class TaskQuery(BaseModel):
 
     filter: TaskFilter = Field(default_factory=TaskFilter)
     projection: tuple[Literal[*_FIELDS], ...] = ("id", "title", "status", "due_on", "due_at")
-    sort: Literal["updated_desc"] = "updated_desc"
+    # Retain the old wire value in validation and cursor hashing.
+    sort: Literal["updated_desc"] = TASK_QUERY_SORT
     limit: int = Field(default=20, ge=1, le=MAX_PAGE)
     cursor: str | None = Field(default=None, max_length=1000)
 

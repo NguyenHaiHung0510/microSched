@@ -15,6 +15,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from app.agent import crypto
 from app.agent.models import MimiEvent, MimiRun
 from app.agent.task_collection import canonical, digest
+from app.agent.tools.task_reads import TASK_QUERY_SORT
 
 SELECTION_TOOL = "task.freeze_selection.v1"
 
@@ -155,12 +156,15 @@ def bind_selection(candidate: SelectionCandidate, receipts: list[dict]) -> dict[
                 receipt["tool"], receipt.get("arguments", {}), row
             )
         if receipt["tool"] == "task.query.v1":
-            args = receipt["arguments"]
+            # A legacy page with explicit sort and a new continuation that
+            # uses the default satisfy the same query obligation.
+            args = {"sort": TASK_QUERY_SORT, **receipt["arguments"]}
             key = digest({k: v for k, v in args.items() if k != "cursor"})
             q = queries.setdefault(
                 key,
                 {
                     "filter": args.get("filter", {}),
+                    "sort": args["sort"],
                     "pages": [],
                     "open_cursors": set(),
                     "first_page": False,

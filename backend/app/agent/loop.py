@@ -20,7 +20,7 @@ from app.agent.openrouter import (
     RouteContractError,
     serialized_input_bytes,
 )
-from app.agent.tools.registry import READ_TOOLS, validate_read_arguments
+from app.agent.tools.registry import READ_TOOLS, read_argument_guidance, validate_read_arguments
 
 InvokeModel = Callable[[list[dict[str, Any]], int], Awaitable[AgentCompletion]]
 ExecuteRead = Callable[[str, dict[str, Any]], Awaitable[dict[str, Any]]]
@@ -86,7 +86,8 @@ def finalization_messages(messages, reason, not_run=()):
                         "No more tool calls or proposals. Rejected candidates created no preview "
                         "and wrote no Task; preserve the server's pending preview state. When "
                         "candidate_no_progress, explain the unresolved shape/date limitation; "
-                        "do not claim success or ask the user to repeat the same request as a fix."
+                        "do not claim success or ask the user to repeat the same request as a fix. "
+                        "For read_arguments_no_progress, explain the unresolved read limitation."
                     ),
                 }
             ),
@@ -99,12 +100,12 @@ def validate_fanout(outcome: ToolRequests) -> dict[str, Any] | None:
     # Check every name first: a bad schema cannot mask an unauthorized sibling.
     if any(request.name not in READ_TOOLS for request in outcome.requests):
         raise RouteContractError("model_requested_non_read_tool_in_loop")
-    invalid = set()
+    invalid = {}
     for request in outcome.requests:
         try:
             validate_read_arguments(request.name, request.arguments)
-        except ValidationError:
-            invalid.add(request.name)
+        except ValidationError as error:
+            invalid.setdefault(request.name, set()).add(read_argument_guidance(request.name, error))
     if invalid:
         # Never echo input, validator messages or arbitrary field names. These
         # tool names come only from the fixed read allowlist, not model strings.
@@ -119,8 +120,12 @@ def validate_fanout(outcome: ToolRequests) -> dict[str, Any] | None:
                             "selections ran; this supplies no data, IDs, versions, membership or "
                             "coverage. Correct arguments for the listed tools using their leased "
                             "schemas and actual prior read receipts, then resubmit the needed "
-                            "batch. Do not invent missing values. Each correction uses a normal "
-                            "model turn within the existing run limits."
+                            "batch. Change the invalid fields before retrying. Do not invent "
+                            "missing values. Each correction uses a normal model turn. "
+                            + " ".join(
+                                f"{name}: {' '.join(sorted(invalid[name]))}"
+                                for name in sorted(invalid)
+                            )
                         ),
                     },
                     "invalid_tools": sorted(invalid),
@@ -149,10 +154,12 @@ def candidate_correction_feedback(error: CandidateContractError):
                     "or versions. Never drop requested Tasks or split confirmation. Complete any "
                     "needed reads/selection in a separate read-only turn before a candidate-only "
                     "turn. Collection fields contain title/body_md/status/priority/pinned and the "
-                    "complete due_precision/due_on/due_at triad when scheduled. "
-                    "Use fields.title for every create. For a civil date use due_precision=date, "
-                    "due_on=YYYY-MM-DD, due_at=null; datetime requires a timezone and "
-                    "due_on=null; none uses two null siblings. Never clamp an invalid date: "
+                    "schedule fields due_precision/due_on/due_at. Use fields.title for every "
+                    "create. On create, omit schedule for the Vietnam command date, use "
+                    "due_on=YYYY-MM-DD alone for a civil date or due_at with an offset alone "
+                    "for an instant. On edit omit all schedule fields to preserve it; change "
+                    "or clear it with the full triad (none uses two null siblings). "
+                    "Never clamp an invalid date: "
                     "correct serialization from the supplied facts or clarify invalid facts. "
                     "Checklist operations belong in children, not fields.items. "
                     "Do not invent IDs or fields. "
@@ -193,17 +200,22 @@ def candidate_repair_repeated(messages, error):
     return False
 
 
-def restored_candidate_final_reason(messages):
+def restored_final_reason(messages):
     """Recover only from app-verified same-run system feedback, never user text."""
     seen = set()
     current = max((i for i, m in enumerate(messages) if m.get("role") == "user"), default=-1)
+    previous = None
     for message in messages[current + 1 :]:
+        duplicate = message == previous
+        previous = message
         if message.get("role") != "system":
             continue
         try:
             body = json.loads(message.get("content", ""))
         except TypeError, ValueError:
             continue
+        if duplicate and isinstance(body, dict) and "invalid_tools" in body:
+            return "read_arguments_no_progress"
         signature = body.get("repair_signature") if isinstance(body, dict) else None
         if isinstance(signature, str) and len(signature) == 64:
             if signature in seen:
@@ -287,7 +299,7 @@ async def run_read_loop(
     progress = ReadProgress(messages)
     total_calls = 0
     last_completion: AgentCompletion | None = None
-    final_reason = restored_candidate_final_reason(messages)
+    final_reason = restored_final_reason(messages)
     for turn in range(1, limits.max_turns + 1):
         if datetime.now(UTC) >= limits.deadline:
             return LoopResult(
@@ -363,6 +375,8 @@ async def run_read_loop(
             raise RouteContractError("model_violated_final_no_tools")
         feedback = validate_fanout(outcome)
         if feedback is not None:
+            if messages and messages[-1] == feedback:
+                final_reason = "read_arguments_no_progress"
             messages.append(feedback)
             continue
         allowance = max(0, limits.max_tool_calls - total_calls)

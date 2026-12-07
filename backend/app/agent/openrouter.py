@@ -497,7 +497,13 @@ def build_request(
         []
         if summary_mode
         else (
-            list(tools_for_settings(route, include_chat_undo=True))
+            list(
+                tools_for_settings(
+                    route,
+                    include_chat_undo=True,
+                    include_legacy_create=force_task_tool and not route.mimi_revision_collection,
+                )
+            )
             if agent_contract
             else [TASK_CREATE_TOOL]
         )
