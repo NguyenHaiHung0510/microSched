@@ -1,5 +1,5 @@
 import path from 'node:path'
-import { expect, test } from './fixtures/tasks'
+import { expect, test, type TaskApiState } from './fixtures/tasks'
 import type { Locator, Page, Request } from '@playwright/test'
 
 const today = (offset = 0) => new Date(Date.now() + 7 * 3_600_000 + offset * 86_400_000).toISOString().slice(0, 10)
@@ -28,10 +28,13 @@ test.beforeEach(async ({ page, taskApi }) => {
   taskApi.tasks.push({ ...taskApi.tasks[0], id: '019a0e2e-0000-7000-8006-000000000099',
     title: 'PRIVATE SYNTHETIC SENTINEL', is_private: true })
   taskApi.privateUntil = new Date(Date.now() + 600_000).toISOString()
+  // The suggestion cache keys on signed_in_at. Keep one session across /api/me refreshes.
+  const expiresAt = new Date(Date.now() + 86_400_000).toISOString()
   await page.route('**/api/me', route => route.fulfill({ json: {
     email: 'qa@example.test', signed_in_at: '2026-11-16T00:00:00Z',
-    expires_at: new Date(Date.now() + 86_400_000).toISOString(), private_until: taskApi.privateUntil,
+    expires_at: expiresAt, private_until: taskApi.privateUntil,
     private_locked_until: null, pin_is_set: true, pin_is_bootstrap: false, mimi_available: false,
+    task_contract_version: 2, task_outcomes_enabled: taskApi.taskOutcomesEnabled,
   } }))
   for (const pattern of ['**/api/calendar/**', '**/api/reminders/**', '**/api/reminders?**', '**/api/reminder-history**', '**/api/settings**'])
     await page.route(pattern, route => route.fulfill({ json: { items: [] } }))
@@ -333,8 +336,9 @@ async function ackPanel(page: Page, info: import('@playwright/test').TestInfo, s
   await page.screenshot({ path: info.outputPath('reconciliation-settled.png') })
 }
 
-async function moveTwice(page: Page, taskId: string) {
+async function moveTwice(page: Page, taskApi: TaskApiState, taskId: string) {
   for (let offset = 1; offset <= 2; offset++) {
+    const before = { ...taskApi.tasks.find(task => task.id === taskId)! }
     await page.locator(`[data-testid="calendar-day-cell"][data-day="${today(offset - 1)}"]`).first().click()
     const row = page.getByTestId('calendar-day-dialog').locator(`[data-task-id="${taskId}"]`)
     await row.getByTestId('calendar-task-move').click()
@@ -343,6 +347,18 @@ async function moveTwice(page: Page, taskId: string) {
     await move.getByLabel('Ngày mới').press('Enter')
     await expect(move).toBeHidden({ timeout: 5_000 })
     await expect.poll(() => pendingRows(page)).toBe(0)
+    expect(taskApi.count('PATCH', `/api/tasks/${taskId}/schedule`)).toBe(offset)
+    expect(taskApi.taskScheduleAttempts[offset - 1]).toMatchObject({
+      expected_version: before.version,
+      expected_schedule: {
+        starts_on: null, due_precision: 'date', due_on: today(offset - 1), due_at: null,
+        is_private: false, updated_at: before.updated_at,
+      },
+      starts_on: null, due_precision: 'date', due_on: today(offset), due_at: null,
+    })
+    expect(taskApi.tasks.find(task => task.id === taskId)).toMatchObject({
+      version: before.version + 1, starts_on: null, due_on: today(offset),
+    })
   }
 }
 
@@ -352,10 +368,13 @@ for (const mode of ['ok', '503', 'held', 'timeout'] as const) {
     test.setTimeout(mode === 'timeout' ? 40_000 : 30_000)
     const source = optionalSource(page, mode)
     await source.ready
-    let releaseAck!: () => void
-    const ack = new Promise<void>(resolve => { releaseAck = resolve })
-    await page.route('**/api/tasks', async route => {
-      if (route.request().method() === 'POST') await ack
+    const ack = deferred()
+    let createRequest: Request | undefined
+    await page.route(url => url.pathname === '/api/tasks', async route => {
+      if (route.request().method() === 'POST') {
+        createRequest = route.request()
+        await ack.wait
+      }
       return route.fallback()
     })
     try {
@@ -366,22 +385,32 @@ for (const mode of ['ok', '503', 'held', 'timeout'] as const) {
       await input.fill('B3-1 synthetic created task')
       await expect.poll(source.reads).toBe(1)
       await input.press('Enter')
+      await expect.poll(() => createRequest?.postDataJSON()).toMatchObject({
+        title: 'B3-1 synthetic created task', due_on: today(), is_private: false,
+      })
+      await expect.poll(() => pendingRows(page)).toBe(1)
+      expect(taskApi.count('POST', '/api/tasks')).toBe(0)
       await expect(page.getByTestId('outbox-trigger')).toBeVisible()
       await page.getByTestId('outbox-trigger').click()
-      releaseAck()
-      await expect.poll(() => taskApi.tasks.some(row => row.title === 'B3-1 synthetic created task')).toBe(true)
+      const createAck = page.waitForResponse(response => response.request() === createRequest && response.status() === 201)
+      ack.release()
+      const saved = await (await createAck).json()
       const created = taskApi.tasks.find(row => row.title === 'B3-1 synthetic created task')!
-      await ackPanel(page, info, () => ({ id: created.id, title: created.title }), async () => {
+      expect(saved).toMatchObject({
+        id: created.id, version: 1, starts_on: null, due_on: today(), is_private: false,
+      })
+      await ackPanel(page, info, () => ({ id: created.id, title: created.title, version: created.version }), async () => {
         await expect(page.getByTestId('outbox-panel').getByText('Đang đối chiếu dữ liệu vừa gửi…', { exact: true })).toHaveCount(0)
       })
       await page.keyboard.press('Escape')
       if (mode === 'timeout') await expect.poll(() => source.failures.some(age => age >= 19_000), { timeout: 25_000 }).toBe(true)
       if (info.project.name === 'mobile') await page.getByTestId('calendar-mode-toggle-grid').click()
-      await moveTwice(page, created.id)
+      await moveTwice(page, taskApi, created.id)
       expect(created.due_on).toBe(today(2))
+      expect(taskApi.count('POST', '/api/tasks')).toBe(1)
       expect(taskApi.tasks.filter(row => row.id === created.id)).toHaveLength(1)
       await page.screenshot({ path: info.outputPath('second-move-ack.png') })
-    } finally { releaseAck?.(); source.release() }
+    } finally { ack.release(); source.release() }
   })
 }
 
@@ -440,39 +469,75 @@ for (const mode of ['ok', '503', 'held'] as const) {
 }
 
 test('B3-1 required canonical failure retains reconciliation barrier', async ({ page, taskApi }, info) => {
-  await page.goto('/')
-  await page.getByRole('tab', { name: 'Lịch', exact: true }).click()
-  if (info.project.name === 'mobile') await page.getByTestId('calendar-mode-toggle-agenda').click()
-  const input = page.getByTestId(info.project.name === 'mobile' ? 'calendar-agenda-quick-task-input' : 'calendar-quick-task-input')
-  let releaseAck!: () => void
-  const ack = new Promise<void>(resolve => { releaseAck = resolve })
+  const task = taskApi.tasks[0]
+  const item = { id: '019a0e2e-0000-7000-8006-000000000100', content: 'Synthetic checklist item', is_completed: false, position: 0 }
+  task.items = [item]
+  const taskPath = `/api/tasks/${task.id}`
+  const deletePath = `${taskPath}/items/${item.id}`
+  const ack = deferred()
+  let deleteRequest: Request | undefined
   let canonicalFails = false
-  await page.route('**/api/tasks?**', route => canonicalFails
-    ? route.fulfill({ status: 503, json: { detail: 'Synthetic required read unavailable' } }) : route.fallback())
-  await page.route('**/api/tasks', async route => {
-    if (route.request().method() === 'POST') { await ack; canonicalFails = true }
+  const isCanonicalPath = (pathname: string) =>
+    pathname === '/api/tasks' || pathname === '/api/tasks/timeline' || pathname === taskPath
+  await page.route(url => isCanonicalPath(url.pathname), route =>
+    canonicalFails && route.request().method() === 'GET'
+      ? route.fulfill({ status: 503, json: { detail: 'Synthetic required read unavailable' } }) : route.fallback())
+  await page.route(url => url.pathname === deletePath, async route => {
+    if (route.request().method() === 'DELETE') {
+      deleteRequest = route.request()
+      await ack.wait
+      canonicalFails = true
+    }
     return route.fallback()
   })
   try {
-    await input.fill('B3-1 canonical guarded task')
-    await input.press('Enter')
+    // Checklist DELETE returns a real 204. A create returns the full canonical Task.
+    await page.goto('/')
+    await page.getByRole('tab', { name: 'Lịch', exact: true }).click()
+    const cell = page.locator(`[data-testid="calendar-day-cell"][data-day="${today()}"]`).first()
+    const day = page.getByTestId('calendar-day-dialog')
+    const row = day.locator(`[data-task-id="${task.id}"]`)
+    await cell.click()
+    await row.getByTestId('calendar-day-task-edit-trigger').click()
+    const editor = page.getByRole('dialog', { name: `Sửa · ${task.title}`, exact: true })
+    await editor.getByTestId('task-item-delete').click()
+    const confirm = page.getByTestId('task-child-delete-confirm')
+    await confirm.getByTestId('task-child-delete-commit').click()
+    await expect(confirm).toBeHidden()
+    await expect.poll(() => deleteRequest?.method()).toBe('DELETE')
+    await expect.poll(() => pendingRows(page)).toBe(1)
+    expect(task.items).toEqual([item])
+    await page.keyboard.press('Escape')
+    await expect(editor).toBeHidden()
+    if (await day.isVisible()) {
+      await page.keyboard.press('Escape')
+      await expect(day).toBeHidden()
+    }
     await page.getByTestId('outbox-trigger').click()
-    releaseAck()
-    await expect.poll(() => taskApi.tasks.some(row => row.title === 'B3-1 canonical guarded task')).toBe(true)
-    await ackPanel(page, info, () => ({ canonicalFails }), async () => {
+    const deleteAck = page.waitForResponse(response => response.request() === deleteRequest && response.status() === 204)
+    const canonicalFailure = page.waitForResponse(response => {
+      const url = new URL(response.url())
+      return isCanonicalPath(url.pathname) && url.searchParams.get('task_contract') === '2' &&
+        response.request().method() === 'GET' && response.status() === 503
+    })
+    ack.release()
+    await Promise.all([deleteAck, canonicalFailure])
+    expect(task.items).toHaveLength(0)
+    await ackPanel(page, info, () => ({ canonicalFails, deleted: task.items.length === 0 }), async () => {
       await expect(page.getByTestId('outbox-panel').getByText('Đang đối chiếu dữ liệu vừa gửi…', { exact: true })).toBeVisible()
     })
     await page.keyboard.press('Escape')
-    if (info.project.name === 'mobile') await page.getByTestId('calendar-mode-toggle-grid').click()
-    const created = taskApi.tasks.find(row => row.title === 'B3-1 canonical guarded task')!
-    await page.locator(`[data-testid="calendar-day-cell"][data-day="${today()}"]`).first().click()
-    await page.getByTestId('calendar-day-dialog').locator(`[data-task-id="${created.id}"]`).getByTestId('calendar-task-move').click()
+    await cell.click()
+    await row.getByTestId('calendar-task-move').click()
     const move = page.getByTestId('calendar-move-dialog')
     await move.getByLabel('Ngày mới').fill(today(1))
     await move.getByLabel('Ngày mới').press('Enter')
     await expect(move.getByTestId('calendar-move-error')).toContainText('thay đổi đang chờ')
-    expect(created.due_on).toBe(today())
-  } finally { canonicalFails = false; releaseAck?.() }
+    expect(taskApi.count('DELETE', deletePath)).toBe(1)
+    expect(taskApi.count('PATCH', `${taskPath}/schedule`)).toBe(0)
+    expect(await pendingRows(page)).toBe(0)
+    expect(task.due_on).toBe(today())
+  } finally { canonicalFails = false; ack.release() }
 })
 
 
@@ -522,6 +587,7 @@ function deferred() {
 for (const cache of ['initial', 'cached'] as const) {
   test(`B3 stale source race: ${cache} GET sampled before Private cannot offer its title after ACK`, async ({ page, taskApi }, info) => {
     const task = taskApi.tasks[0]
+    const version = task.version
     const taskPath = `/api/tasks/${task.id}`
     const oldSource = deferred()
     const newSource = deferred()
@@ -570,17 +636,23 @@ for (const cache of ['initial', 'cached'] as const) {
       const dialog = page.getByTestId('task-detail-dialog')
       await dialog.getByRole('checkbox', { name: 'Riêng tư', exact: true }).check()
       await dialog.getByRole('button', { name: 'Lưu thay đổi', exact: true }).click()
-      await expect.poll(() => privatePatch?.postDataJSON()).toMatchObject({ is_private: true })
+      await expect.poll(() => privatePatch?.postDataJSON()).toMatchObject({ is_private: true, expected_version: version })
+      expect(privatePatch?.headers()['x-microsched-outbox-protocol']).toBe('2')
       await expect.poll(() => pendingRows(page)).toBe(1)
       expect(task.is_private).toBe(false)
       if (await dialog.isVisible()) await page.keyboard.press('Escape')
       await page.getByTestId('outbox-trigger').click({ timeout: 5000 })
 
       const ack = page.waitForResponse(response => response.request() === privatePatch && response.ok())
-      const canonical = page.waitForResponse(response => task.is_private && response.ok() &&
-        response.request().method() === 'GET' && new URL(response.url()).pathname === '/api/tasks/timeline')
+      const canonical = page.waitForResponse(response => {
+        const url = new URL(response.url())
+        return task.is_private && response.ok() && response.request().method() === 'GET' &&
+          url.pathname === '/api/tasks/timeline' && url.searchParams.get('task_contract') === '2'
+      })
       write.release()
-      expect(await (await ack).json()).toMatchObject({ id: task.id, is_private: true })
+      expect(await (await ack).json()).toMatchObject({
+        id: task.id, is_private: true, version: version + 1, starts_on: null,
+      })
       await canonical
       await ackPanel(page, info, () => ({ privateAck: task.is_private, staleGets: staleRequests.size }), async () => {
         await expect(page.getByTestId('outbox-panel').getByText('Đang đối chiếu dữ liệu vừa gửi…', { exact: true })).toHaveCount(0)

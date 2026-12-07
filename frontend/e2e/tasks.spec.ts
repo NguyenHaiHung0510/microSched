@@ -224,7 +224,7 @@ test('full create form defaults to today and requires an explicit time for datet
   const dialog = page.getByTestId('task-create-dialog')
   await expect(dialog).toBeVisible()
   const scheduleSelect = dialog.getByLabel('Kiểu lịch')
-  const dateInput = dialog.getByLabel('Ngày')
+  const dateInput = dialog.getByLabel('Ngày', { exact: true })
   await expect(scheduleSelect).toContainText('Ngày')
   await expect(dateInput).toHaveValue(todayInVietnam())
   await expect(dialog.getByLabel('Giờ')).toHaveCount(0)
