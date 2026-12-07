@@ -251,10 +251,10 @@ test('N02 Config guarded subtab/topnav/logo, native Back preserves same-page dra
   await expect(time).toHaveValue('08:00')
 })
 
-test('N02 Overview retains History entry and web freshness does not certify stale ESP', async ({ page }) => {
+test('N02 Overview retains History entry and shows no live badge for a stale ESP', async ({ page }) => {
   const cell = await fixture(page)
   await page.goto('/migarden')
-  await expect(page.getByTestId('app-live-status')).toHaveText('Web · live and fresh')
+  await expect(page.getByText('live and fresh')).toHaveCount(0)
   await expect(page.getByTestId('garden-now')).toContainText('Báo cáo quá cũ')
   await expect(page.getByRole('button', { name: 'Tưới ngay' })).toBeDisabled()
   await page.getByTestId('garden-recent').getByRole('button', { name: 'Xem lịch sử' }).click()

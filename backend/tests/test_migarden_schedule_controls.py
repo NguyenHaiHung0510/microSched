@@ -1,17 +1,22 @@
 """Schedule adapter contracts with no PostgreSQL or socket dependency."""
 
 import asyncio
+from copy import deepcopy
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
 import httpx
 import pytest
-from fastapi import FastAPI
+from fastapi import APIRouter, Depends, FastAPI
 from pydantic import TypeAdapter, ValidationError
 
+from app.core.sessions import SESSION_COOKIE_NAME
+from app.domain.migarden import configuration, queries
 from app.domain.migarden import exchange as engine
+from app.domain.migarden.configuration import ConfigView
 from app.domain.migarden.credentials import digest
+from app.domain.migarden.overview import block_end, overview_opportunities
 from app.domain.migarden.schedule_authoring import ReservationEdit, ScheduleEdit, edit_reservations
 from app.domain.migarden.schedule_controls import (
     ScheduleReading,
@@ -24,12 +29,18 @@ from app.domain.migarden.storage import Rejected, StoredConfig
 from app.domain.migarden.wire import (
     BINDING,
     SCHEDULE_EXTENSION,
+    Block,
     ControlMinute,
     ExchangeEnvelope,
     ExchangeOut,
     Report,
+    Reservation,
+    Schedule,
+    Snapshot,
 )
+from app.web import deps
 from app.web.routers import migarden_device as route
+from app.web.routers import migarden_human as human
 
 NOW = datetime(2026, 12, 6, 18, tzinfo=UTC)  # Monday 01:00 Hanoi
 HEADER = "X-MiGarden-Schedule-Extension"
@@ -76,10 +87,12 @@ def zone_for(wire):
         boot_id=wire["boot_id"],
         stop_target_boot_id=wire["boot_id"],
         control_epoch=wire["control_epoch"],
+        stop_target_epoch=wire["control_epoch"],
         applied_ref=wire["snapshot"]["applied_config_ref"],
         snapshot_received_at=at,
         last_observed_at=at,
         report_reconciliation=None,
+        unidentified_execution=False,
         desired_ref="plan-2",
     )
 
@@ -293,6 +306,352 @@ def test_legacy_transport_holds_whole_extension_while_still_delivering_stop(monk
             "schedule_controls",
         }
         assert "label" not in wire_bundle["schedule_controls"]["blocks"][0]
+
+    asyncio.run(check())
+
+
+def test_fb02_overview_separate_earliest_reservations_and_three_local_days():
+    applied = bundle()
+    schedule = Schedule.model_validate(
+        {
+            **applied.schedule.model_dump(),
+            "effective_until": NOW + timedelta(days=2, hours=21),  # Wednesday 22:00 local
+            "recurrence": {"kind": "interval", "anchor_at": NOW, "interval_minutes": 60},
+        }
+    )
+    reservations = [
+        Reservation(reservation_id=day, at=NOW + timedelta(days=day), duration_seconds=45)
+        for day in range(8, 0, -1)
+    ]
+    controls = applied.schedule_controls.model_copy(update={"reservations": reservations})
+    applied = applied.model_copy(update={"schedule": schedule, "schedule_controls": controls})
+    decided = {(1, NOW + timedelta(days=1))}
+    legacy = upcoming(applied, NOW, decided=decided)
+    assert len(legacy) == 6 and {slot.source for slot in legacy} == {"schedule"}
+
+    overview = overview_opportunities(applied, NOW, decided)
+    assert [slot.reservation_id for slot in overview.reservations] == [2, 3, 4, 5, 6]
+    assert [slot.reason for slot in overview.reservations] == [
+        "RECURRING_PRIORITY",
+        None,
+        None,
+        None,
+        None,
+    ]
+    assert [(day.first.at, day.count, day.blocked_count) for day in overview.recurring] == [
+        (NOW + timedelta(hours=1), 22, 4),
+        (NOW + timedelta(hours=23), 24, 0),
+        (NOW + timedelta(days=1, hours=23), 22, 0),
+    ]
+    assert overview.recurring[0].first.block_ends_at == NOW + timedelta(hours=5)
+    assert overview.recurring[0].blocked_ranges == [(0, 4)]
+
+
+def test_fb02_calendar_horizon_rolls_to_tomorrow_without_skipping_empty_days():
+    applied = bundle()
+    today = overview_opportunities(applied, NOW - timedelta(seconds=1), set())
+    tomorrow = overview_opportunities(applied, NOW, set())
+    assert [day.first.at for day in today.recurring] == [NOW + timedelta(days=i) for i in range(3)]
+    assert [day.first.at for day in tomorrow.recurring] == [
+        NOW + timedelta(days=i) for i in range(1, 4)
+    ]
+    weekly = Schedule.model_validate(
+        {
+            **applied.schedule.model_dump(),
+            "recurrence": {"kind": "weekly", "days_of_week": [3, 5], "at_local_time": "01:00"},
+        }
+    )
+    result = overview_opportunities(applied.model_copy(update={"schedule": weekly}), NOW, set())
+    assert [day.first.at for day in result.recurring] == [NOW + timedelta(days=2)]
+
+
+def test_fb02_pending_config_keeps_the_applied_projection_and_legacy_rows(monkeypatch):
+    applied = bundle()
+    desired_schedule = Schedule.model_validate(
+        {
+            **applied.schedule.model_dump(),
+            "recurrence": {"kind": "daily", "at_local_time": "23:00"},
+        }
+    )
+    desired = applied.model_copy(
+        update={"config_ref": "waiting-for-esp", "schedule": desired_schedule}
+    )
+    outcomes = AsyncMock(
+        return_value=[
+            configuration.ReservationOutcome(
+                reservation_id=19, scheduled_at=NOW, result="skipped", reason="CLOCK_JUMP"
+            )
+        ]
+    )
+    monkeypatch.setattr(configuration, "reservation_outcomes", outcomes)
+    view = ConfigView(applied=applied, desired=desired, application_status="pending")
+    monkeypatch.setattr(configuration, "_read_config", AsyncMock(return_value=view))
+
+    now = NOW - timedelta(seconds=1)
+    response = asyncio.run(configuration.read_config(None, None, now))
+    assert response.schedule_projection.saved.config_ref == desired.config_ref
+    assert response.schedule_projection.last_confirmed.config_ref == applied.config_ref
+    assert response.overview_opportunities.recurring[0].first.at == NOW
+    assert [row.reservation_id for row in response.overview_opportunities.reservations] == [20]
+    assert response.applied_opportunities == upcoming(applied, now, decided={(19, NOW)})
+    outcomes.assert_awaited_once_with(None, (desired, applied))
+
+
+def test_fb02_block_chain_handles_overlap_adjacency_year_boundary_and_indefinite_weekly():
+    applied = bundle()
+    blocks = TypeAdapter(list[Block]).validate_python(
+        [
+            {
+                "kind": "weekly",
+                "block_id": 1,
+                "days_of_week": [4],
+                "start_local_time": "23:00",
+                "duration_minutes": 60,
+            },
+            {
+                "kind": "once",
+                "block_id": 2,
+                "start_at": "2026-12-31T17:00:00Z",
+                "end_at": "2026-12-31T18:30:00Z",
+            },
+            {
+                "kind": "weekly",
+                "block_id": 3,
+                "days_of_week": [5],
+                "start_local_time": "01:00",
+                "duration_minutes": 60,
+            },
+            {
+                "kind": "once",
+                "block_id": 4,
+                "start_at": "2026-12-31T19:01:00Z",
+                "end_at": "2026-12-31T20:00:00Z",
+            },
+        ]
+    )
+    controls = applied.schedule_controls.model_copy(update={"blocks": blocks})
+    applied = applied.model_copy(update={"schedule_controls": controls})
+    start = datetime(2026, 12, 31, 16, 59, 59, tzinfo=UTC)
+    end = datetime(2026, 12, 31, 19, tzinfo=UTC)
+    assert block_end(applied, start) == end
+    assert block_end(applied, end) is None
+    infinite = blocks[0].model_copy(update={"duration_minutes": 10080})
+    applied = applied.model_copy(
+        update={"schedule_controls": controls.model_copy(update={"blocks": [infinite]})}
+    )
+    assert block_at(applied, start) is not None
+    assert block_end(applied, start) is None
+
+
+def test_fb02_state_uses_applied_block_and_omits_uncertain_end(monkeypatch):
+    applied = bundle()
+    saved = applied.model_copy(
+        update={"config_ref": "saved-unconfirmed", "schedule_controls": None}
+    )
+    cfg = ConfigView(applied=applied, desired=saved, application_status="pending")
+    wire = packet(ref=applied.config_ref, block={"config_ref": applied.config_ref, "block_id": 2})
+    zone = zone_for(wire)
+    zone.snapshot = wire["snapshot"]
+    zone.last_seen_at = NOW
+    monkeypatch.setattr(queries, "read_config", AsyncMock(return_value=cfg))
+    monkeypatch.setattr(
+        queries, "start_block_reason", AsyncMock(return_value="BLOCK_WINDOW_ACTIVE")
+    )
+    monkeypatch.setattr(queries, "latest", AsyncMock(return_value=None))
+    monkeypatch.setattr(queries, "latest_health", AsyncMock(return_value=None))
+    rollout = ScheduleRollout(ScheduleRuntime(), None, False, False)
+
+    result = asyncio.run(queries.state(None, zone, NOW, rollout))
+    assert result.config.application_status == "pending"
+    assert result.active_block_ends_at == NOW + timedelta(hours=5)
+    assert result.stop_available
+
+    zone.snapshot = {**zone.snapshot, "applied_config_ref": saved.config_ref}
+    result = asyncio.run(queries.state(None, zone, NOW, rollout))
+    assert result.start_block_reason == "BLOCK_WINDOW_ACTIVE"
+    assert "active_block_ends_at" not in result.model_dump()
+    zone.snapshot = wire["snapshot"]
+    result = asyncio.run(queries.state(None, zone, NOW + timedelta(seconds=46), rollout))
+    assert "active_block_ends_at" not in result.model_dump()
+
+
+def test_fb02_buttons_follow_only_committed_advancing_authenticated_snapshots(monkeypatch):
+    async def check():
+        app = FastAPI()
+        app.include_router(route.router)
+        protected = APIRouter(prefix="/api", dependencies=[Depends(deps.require_session)])
+        protected.include_router(human.router)
+        app.include_router(protected)
+        app.dependency_overrides[route.require_enabled] = lambda: None
+        app.dependency_overrides[deps.get_session_store] = lambda: SimpleNamespace(
+            load_valid=AsyncMock(return_value=SimpleNamespace(id="fixture-owner"))
+        )
+        initial = packet()
+        durable = zone_for(initial)
+        durable.snapshot = Snapshot.model_validate(initial["snapshot"]).model_dump(mode="json")
+        durable.last_seen_at = NOW
+        durable.desired_ref = durable.applied_ref
+        current, now, fail_commit = durable, NOW, False
+
+        async def transaction(_request):
+            nonlocal current
+            current = deepcopy(durable)
+            before = getattr(app.state, "migarden_button_reading", None)
+            yield SimpleNamespace(info={}, flush=AsyncMock(), add=lambda record: None)
+            assert getattr(app.state, "migarden_button_reading", None) is before
+            if fail_commit:
+                raise RuntimeError("synthetic failed commit")
+            durable.__dict__.update(vars(current))
+
+        async def read_session():
+            yield None
+
+        app.dependency_overrides[deps.get_session] = read_session
+        monkeypatch.setattr(route, "get_session", transaction)
+        monkeypatch.setattr(route, "read_zone", AsyncMock(side_effect=lambda db: current))
+        monkeypatch.setattr(route, "lock_zone", AsyncMock(side_effect=lambda db: current))
+        monkeypatch.setattr(route, "get_settings", lambda: SimpleNamespace(is_production=False))
+        monkeypatch.setattr(route, "now_utc", lambda: now)
+        monkeypatch.setattr(
+            route, "hint_idle", AsyncMock(side_effect=lambda req, db, env, result, z: result)
+        )
+        monkeypatch.setattr(
+            engine, "ingest_reports", AsyncMock(return_value=(["ack-fixture"], [], []))
+        )
+        stopping = SimpleNamespace(
+            status="stop_requested", boot_id="boot-1", request_id="stop-fixture", confirmed_at=NOW
+        )
+        monkeypatch.setattr(engine, "latest", AsyncMock(return_value=stopping))
+        monkeypatch.setattr(engine, "waiting_start", AsyncMock(return_value=None))
+        monkeypatch.setattr(engine, "observe_active", AsyncMock())
+        monkeypatch.setattr(
+            engine,
+            "boot_seen",
+            AsyncMock(side_effect=lambda db, boot: boot if boot == "boot-1" else None),
+        )
+        monkeypatch.setattr(human, "read_zone", AsyncMock(return_value=durable))
+        monkeypatch.setattr(human, "now_utc", lambda: now)
+        monkeypatch.setattr(
+            human,
+            "schedule_rollout",
+            lambda request: ScheduleRollout(ScheduleRuntime(), None, False, False),
+        )
+        applied = bundle().model_copy(
+            update={"config_ref": durable.applied_ref, "schedule_controls": None}
+        )
+        monkeypatch.setattr(
+            queries, "read_config", AsyncMock(return_value=ConfigView(applied=applied))
+        )
+        monkeypatch.setattr(queries, "start_block_reason", AsyncMock(return_value="stop_pending"))
+        monkeypatch.setattr(queries, "latest", AsyncMock(return_value=None))
+        monkeypatch.setattr(queries, "latest_health", AsyncMock(return_value=None))
+
+        async with httpx.AsyncClient(
+            transport=httpx.ASGITransport(app=app, raise_app_exceptions=False),
+            base_url="http://fixture.test",
+        ) as client:
+            url = "/api/migarden/device/exchange"
+            auth = ("Authorization", "Bearer " + TOKEN)
+            header = "X-MiGarden-Button-State"
+            owner_headers = {"Cookie": f"{SESSION_COOKIE_NAME}=fixture-session"}
+
+            async def state():
+                response = await client.get("/api/migarden/state", headers=owner_headers)
+                response.raise_for_status()
+                return response.json()
+
+            assert (await client.get("/api/migarden/state", headers=[auth])).status_code == 401
+            baseline = await client.post(url, json=initial, headers=[auth])
+            assert baseline.json()["stops"][0]["request_id"] == stopping.request_id
+            assert baseline.json()["acked_event_ids"] == ["ack-fixture"]
+            control = {key: value for key, value in baseline.json().items() if key != "server_time"}
+            assert "button_state" not in await state()
+
+            for mask in range(4):
+                now += timedelta(seconds=1)
+                wire = packet(now)
+                sent = await client.post(url, json=wire, headers=[auth, (header, f"v1-{mask}")])
+                sent.raise_for_status()
+                assert {
+                    key: value for key, value in sent.json().items() if key != "server_time"
+                } == control
+                view = await state()
+                assert view["button_state"] == {
+                    "green_pressed": bool(mask & 1),
+                    "red_pressed": bool(mask & 2),
+                    "snapshot_received_at": view["snapshot_received_at"],
+                    "observed_at": view["snapshot"]["observed_at"],
+                }
+
+            accepted = (await state())["button_state"]
+            now += timedelta(seconds=1)
+            await client.post(url, json=wire, headers=[auth, (header, "v1-0")])
+            assert (await state())["button_state"] == accepted
+            old = packet(NOW)
+            await client.post(url, json=old, headers=[auth, (header, "v1-1")])
+            assert (await state())["button_state"] == accepted
+            bad_auth = await client.post(
+                url,
+                json=packet(now),
+                headers=[("Authorization", "Bearer " + "t" * 43), (header, "v1-0")],
+            )
+            assert bad_auth.status_code == 401
+            assert (await state())["button_state"] == accepted
+            fail_commit = True
+            failed = await client.post(url, json=packet(now), headers=[auth, (header, "v1-0")])
+            assert failed.status_code == 500
+            fail_commit = False
+            assert (await state())["button_state"] == accepted
+
+            for headers in [
+                [],
+                [(header, "v1-4")],
+                [(header, "v1-1, v1-2")],
+                [(header, "v1-2")] * 2,
+            ]:
+                now += timedelta(seconds=1)
+                okay = await client.post(url, json=packet(now), headers=[auth, *headers])
+                assert {
+                    key: value for key, value in okay.json().items() if key != "server_time"
+                } == control
+                assert "button_state" not in await state()
+
+            now += timedelta(seconds=1)
+            wire = packet(now)
+            await client.post(url, json=wire, headers=[auth, (header, "v1-1")])
+            assert (await state())["button_state"]["green_pressed"] is True
+            now += timedelta(seconds=44)
+            await client.post(url, json=wire, headers=[auth, (header, "v1-0")])
+            assert (await state())["button_state"]["green_pressed"] is True
+            now += timedelta(seconds=1)
+            assert "button_state" not in await state()
+
+            now += timedelta(seconds=1)
+            await client.post(url, json=packet(now), headers=[auth, (header, "v1-1")])
+            assert "button_state" in await state()
+            new_boot = packet(now + timedelta(seconds=1), boot="boot-2")
+            new_boot["snapshot"].update(observed_at=None, time_quality="unknown")
+            now += timedelta(seconds=1)
+            await client.post(url, json=new_boot, headers=[auth, (header, "v1-3")])
+            assert "button_state" not in await state()
+
+            now += timedelta(seconds=1)
+            await client.post(
+                url, json=packet(now, boot="boot-2"), headers=[auth, (header, "v1-2")]
+            )
+            assert (await state())["button_state"]["red_pressed"] is True
+            accepted_snapshot = durable.snapshot
+            durable.snapshot = {**accepted_snapshot, "observed_at": NOW.isoformat()}
+            assert "button_state" not in await state()
+            durable.snapshot = accepted_snapshot
+            durable.stop_target_epoch += 1
+            assert "button_state" not in await state()
+            durable.stop_target_epoch = durable.control_epoch
+            durable.revoked_at = now
+            assert "button_state" not in await state()
+            durable.revoked_at = None
+            del app.state.migarden_button_reading
+            assert "button_state" not in await state()
 
     asyncio.run(check())
 

@@ -7,6 +7,7 @@ from fastapi import APIRouter, Depends, HTTPException, Request
 from fastapi.responses import JSONResponse
 
 from app.core.settings import get_settings
+from app.domain.migarden.buttons import ButtonReading
 from app.domain.migarden.credentials import TOKEN, allows, digest
 from app.domain.migarden.exchange import exchange
 from app.domain.migarden.health import ingest_health
@@ -21,6 +22,7 @@ from app.web.migarden_schedule import schedule_runtime
 BODY_LIMIT = 24_576
 BURST = 24
 PER_SECOND = 8
+BUTTON_MASKS = {"v1-0": 0, "v1-1": 1, "v1-2": 2, "v1-3": 3}
 
 router = APIRouter(
     prefix="/api/migarden/device",
@@ -76,6 +78,7 @@ async def device_exchange(request: Request):
             # wait transient until the next bounded authoritative lookup.
             raise HTTPException(503, "Exchange retry", headers={"Retry-After": "5"})
     authenticated = False
+    buttons = None
     try:
         production = get_settings().is_production
         async with asynccontextmanager(get_session)(request) as db:
@@ -96,9 +99,28 @@ async def device_exchange(request: Request):
                 await ingest_health(db, envelope, zone, now)
             result = await hint_idle(request, db, envelope, result, zone)
             terminal = bool(db.info.get("migarden_new_terminal"))
+            header = request.headers.getlist("x-migarden-button-state")
+            mask = BUTTON_MASKS.get(header[0]) if len(header) == 1 else None
+            if (
+                mask is not None
+                and schedule_reading is not None
+                and schedule_reading.advancing
+                and schedule_reading.matches(zone)
+                and zone.stop_target_epoch == schedule_reading.control_epoch
+                and zone.report_reconciliation is None
+            ):
+                buttons = ButtonReading(schedule_reading, mask)
         # The outer commit above must finish before ACK, negotiation or gate state.
         if schedule_reading is not None:
             schedule_runtime(request).committed(schedule_reading, offered=schedule_offered)
+        if buttons is not None:
+            previous = getattr(request.app.state, "migarden_button_reading", None)
+            # A late completion must not replace a newer committed sample.
+            if previous is None or (buttons.evidence.received_at, buttons.evidence.observed_at) > (
+                previous.evidence.received_at,
+                previous.evidence.observed_at,
+            ):
+                request.app.state.migarden_button_reading = buttons
         if negotiated and result.retry_after_seconds == 30:
             quiet.failed()
         elif negotiated:

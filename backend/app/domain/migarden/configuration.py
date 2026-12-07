@@ -10,6 +10,7 @@ from sqlalchemy import select
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.domain.migarden.models import ConfigRecord, ReportRecord, ZoneState
+from app.domain.migarden.overview import OverviewOpportunities, overview_opportunities
 from app.domain.migarden.schedule import Forecast, forecast
 from app.domain.migarden.schedule_authoring import ScheduleEdit, already_moved, apply_edits
 from app.domain.migarden.schedule_controls import (
@@ -55,6 +56,7 @@ class ConfigView(WireModel):
     reason: str | None = None
     schedule_projection: ScheduleProjection | None = None
     applied_opportunities: list[Opportunity] | None = Field(default=None, exclude_if=omit_none)
+    overview_opportunities: OverviewOpportunities | None = Field(default=None, exclude_if=omit_none)
     reservation_previews: list[Opportunity] | None = Field(default=None, exclude_if=omit_none)
     reservation_outcomes: list[ReservationOutcome] | None = Field(
         default=None, exclude_if=omit_none
@@ -101,15 +103,8 @@ async def read_config(
     saved, confirmed = forecast(view.desired, now), forecast(view.applied, now)
     extended = any(bundle and bundle.schedule_controls for bundle in (view.desired, view.applied))
     outcomes = await reservation_outcomes(db, (view.desired, view.applied)) if extended else None
-    opportunities = (
-        upcoming(
-            view.applied,
-            now,
-            decided={(item.reservation_id, item.scheduled_at) for item in outcomes or []},
-        )
-        if extended
-        else None
-    )
+    decided = {(item.reservation_id, item.scheduled_at) for item in outcomes or []}
+    opportunities = upcoming(view.applied, now, decided=decided) if extended else None
     previews = None
     if view.applied and view.desired and view.desired.schedule_controls:
         previews = [
@@ -136,6 +131,7 @@ async def read_config(
         update={
             "schedule_projection": projection,
             "applied_opportunities": opportunities,
+            "overview_opportunities": overview_opportunities(view.applied, now, decided),
             "reservation_previews": previews,
             "reservation_outcomes": outcomes,
         }

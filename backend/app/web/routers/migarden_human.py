@@ -53,6 +53,11 @@ async def state(request: Request, db: Database) -> StateView:
         # Publish the routing hint before awaiting the other projection reads.
         gate(request).remember_zone(zone)
     result = await query_state(db, zone, now, schedule_rollout(request))
+    buttons = getattr(request.app.state, "migarden_button_reading", None)
+    if result.connection == "fresh" and buttons is not None:
+        sample = buttons.visible(zone, result.snapshot, now)
+        if sample is not None:
+            result = result.model_copy(update={"button_state": sample})
     if visible:
         mark_present(request, read_presence_seconds(request))
     return result

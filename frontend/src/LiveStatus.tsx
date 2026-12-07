@@ -26,13 +26,13 @@ export function LiveStatus({ tab }: { tab: 'tasks' | 'notes' | 'tracker' }) {
   return <FreshnessBadge serialized={serialized} />
 }
 
-export function PrimaryLiveStatus({ query }: { query: { status: string; dataUpdatedAt: number; fetchStatus: string } }) {
-  return <FreshnessBadge garden serialized={JSON.stringify([{
+export function PrimaryLiveStatus({ query, hideLive }: { query: { status: string; dataUpdatedAt: number; fetchStatus: string }; hideLive?: boolean }) {
+  return <FreshnessBadge garden hideLive={hideLive} serialized={JSON.stringify([{
     status: query.status, updatedAt: query.dataUpdatedAt, paused: query.fetchStatus === 'paused',
   }])} />
 }
 
-function FreshnessBadge({ serialized, garden = false }: { serialized: string; garden?: boolean }) {
+function FreshnessBadge({ serialized, garden = false, hideLive = false }: { serialized: string; garden?: boolean; hideLive?: boolean }) {
   const human = useHumanActive()
   const active = !garden || human
   const online = useSyncExternalStore(onlineManager.subscribe, () => onlineManager.isOnline())
@@ -53,6 +53,7 @@ function FreshnessBadge({ serialized, garden = false }: { serialized: string; ga
     return () => { window.clearTimeout(timer); window.clearTimeout(expiry) }
   }, [serialized, visible, active])
   const state = !active && online ? 'paused' : freshnessState(JSON.parse(serialized) as FreshQuery[], now, online, visible)
+  if (hideLive && state === 'live') return null
   return (
     <span data-testid="app-live-status" data-state={state} role="status"
       title={garden ? 'Độ mới dữ liệu web, không phải trạng thái ESP32' : undefined}

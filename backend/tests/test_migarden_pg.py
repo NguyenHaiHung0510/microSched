@@ -9,6 +9,8 @@ from types import SimpleNamespace
 import asyncpg
 import httpx
 import pytest
+from sqlalchemy import event
+from sqlalchemy.engine import Engine
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 
 from app.core.database_urls import async_postgres_url
@@ -192,6 +194,75 @@ def run_cell(pg_dsn, monkeypatch):
         return asyncio.run(run(case, raise_app_exceptions=raise_app_exceptions))
 
     return execute
+
+
+def test_pg_fb02_buttons_match_durable_snapshot_without_extra_sql(run_cell, record_property):
+    async def case(cell, admin, _):
+        ref = await cell.configured()
+        header = "X-MiGarden-Button-State"
+        calls = []
+
+        def observe_sql(_conn, _cursor, statement, _params, _context, _many):
+            calls.append(statement)
+
+        async def state_receipt():
+            calls.clear()
+            event.listen(Engine, "before_cursor_execute", observe_sql)
+            try:
+                response = await cell.human.get(ROOT + "/state")
+                assert response.status_code == 200, response.text
+                return response, tuple(calls)
+            finally:
+                event.remove(Engine, "before_cursor_execute", observe_sql)
+
+        legacy, legacy_sql = await state_receipt()
+        assert "button_state" not in legacy.json()
+        assert legacy.headers["cache-control"] == "no-store"
+        denied = await cell.device.get(ROOT + "/state")
+        assert denied.status_code == 401 and "button_state" not in denied.json()
+
+        for mask in range(4):
+            cell.tick()
+            cell.device.headers[header] = f"v1-{mask}"
+            delivered = await cell.device_post(ref=ref)
+            assert delivered.status_code == 200
+            assert "button_state" not in delivered.json()
+            response, sql = await state_receipt()
+            assert sql == legacy_sql
+            state = response.json()
+            assert state["button_state"] == {
+                "green_pressed": bool(mask & 1),
+                "red_pressed": bool(mask & 2),
+                "observed_at": state["snapshot"]["observed_at"],
+                "snapshot_received_at": state["snapshot_received_at"],
+            }
+        record_property("state_sql_statements_legacy_and_buttons", len(legacy_sql))
+        record_property("state_bytes_legacy_firmware", len(legacy.content))
+        record_property("state_bytes_with_buttons", len(response.content))
+
+        before = state["button_state"]
+        cell.tick()
+        cell.device.headers[header] = "v1-0"
+        replay = await cell.device_post(ref=ref, observed_at=before["observed_at"])
+        assert replay.status_code == 200 and (await cell.state())["button_state"] == before
+        del cell.device.headers[header]
+        stop = await cell.stop()
+        assert stop.status_code == 200
+        fresh_without_buttons = await cell.device_post(ref=ref)
+        assert fresh_without_buttons.json()["stops"][0]["request_id"] == stop.json()["request_id"]
+        assert "button_state" not in await cell.state()
+
+        cell.tick()
+        cell.device.headers[header] = "v1-1"
+        first = await cell.device_post(ref=ref, boot="boot-2")
+        assert first.status_code == 200
+        assert (await cell.state())["button_state"]["green_pressed"] is True
+        await admin.execute(
+            "UPDATE microsched.migarden_zone SET revoked_at = NOW() WHERE zone_id = 'zone-a'"
+        )
+        assert "button_state" not in await cell.state()
+
+    run_cell(case)
 
 
 def test_pg_owner_cas_applied_and_immutable_role(run_cell):

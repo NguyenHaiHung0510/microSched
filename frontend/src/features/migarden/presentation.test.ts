@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import type { Command, GardenState, HistoryItem } from './api'
-import { displayedSession, fromLocal, localInput, reconcileRecent, uptimeLabel } from './presentation'
+import { blockEndLabel, displayedSession, freshButtonState, fromLocal, localInput, reconcileRecent, uptimeLabel } from './presentation'
 import { durationSeconds, intervalMinutes, MAX_INTERVAL_MINUTES } from './timeInput'
 
 describe('N01 display boundaries', () => {
@@ -58,4 +58,25 @@ describe('miGarden human time units', () => {
   it.each([[59, 'Dưới 1 phút'], [60, '1 phút'], [3599, '59 phút'], [3600, '1 giờ'], [86_399, '23 giờ'], [86_400, '1 ngày'], [710_040, '8 ngày']])(
     'floors %d seconds of uptime to %s', (seconds, label) => expect(uptimeLabel(seconds)).toBe(label),
   )
+})
+
+describe('FB02 display evidence', () => {
+  it('uses a fixed Hanoi day/month and adds the year only across a local-year boundary', () => {
+    const end = '2026-12-31T17:20:00Z'
+    expect(blockEndLabel(end, Date.parse('2026-12-31T16:59:00Z'))).toBe('00:20 · 01/01/2027')
+    expect(blockEndLabel(end, Date.parse('2026-12-31T17:00:00Z'))).toBe('00:20 · 01/01')
+  })
+
+  it('requires the matching snapshot and stops showing buttons at the earlier sample deadline', () => {
+    const observed_at = '2026-12-07T00:00:00Z'
+    const snapshot_received_at = '2026-12-07T00:00:04Z'
+    const button_state = { green_pressed: false, red_pressed: true, observed_at, snapshot_received_at }
+    const state = { connection: 'fresh', snapshot: { observed_at, time_quality: 'holdover' },
+      snapshot_received_at, button_state } as GardenState
+    const sampleTime = Date.parse(observed_at)
+    expect(freshButtonState(state, sampleTime + 14_999)).toEqual(button_state)
+    expect(freshButtonState(state, sampleTime + 15_000)).toBeNull()
+    expect(freshButtonState({ ...state, snapshot_received_at: observed_at }, sampleTime + 4000)).toBeNull()
+    expect(freshButtonState({ ...state, button_state: undefined }, sampleTime + 4000)).toBeNull()
+  })
 })

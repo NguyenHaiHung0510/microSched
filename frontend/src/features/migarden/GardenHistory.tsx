@@ -142,6 +142,7 @@ export function GardenRecent({ onNavigate, onVersion, currentRequests }: {
     ...gardenOptions, refetchInterval: historyPoll,
   })
   const items = reconcileRecent(query.data?.items ?? [], currentRequests)
+    .slice(0, 4)
   const detail = items.find(item => item.id === selected?.id) ?? selected
   return <Card data-testid="garden-recent" className="min-w-0">
     <CardHeader className="flex flex-wrap items-center justify-between gap-2">
@@ -166,7 +167,7 @@ export function GardenRecent({ onNavigate, onVersion, currentRequests }: {
                 {[
                   item.source ? sources[item.source] : 'Chưa rõ nguồn',
                   item.result && (statusLabels[item.result] ?? item.result),
-                  item.reason === 'BLOCK_WINDOW_ACTIVE' ? explainReason(item.reason, item.block) : null,
+                  item.reason === 'BLOCK_WINDOW_ACTIVE' ? 'Khoảng chặn tưới' : null,
                   item.duration_seconds !== null ? duration(item.duration_seconds) : item.kind === 'session_ended' ? 'Không đủ dữ liệu thời lượng' : null,
                 ].filter(Boolean).join(' · ')}
               </span>
