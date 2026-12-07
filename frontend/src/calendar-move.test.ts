@@ -1,5 +1,8 @@
 import { afterEach, describe, expect, it, vi } from 'vitest'
-import { resizeTaskSchedule, shiftedAnnotation, shiftedTaskSchedule, taskSchedule, validMoveDay } from './calendar-move'
+import {
+  isSameCalendarPosition, planCalendarMove, resizeTaskSchedule, shiftedAnnotation,
+  shiftedTaskSchedule, taskSchedule, validMoveDay,
+} from './calendar-move'
 import { calendarTaskRanges, tasksByOccupiedDay } from './calendar-task-ranges'
 import { layoutWeekRanges } from './calendar-ranges'
 import type { CalendarTask } from './calendar-scroll'
@@ -54,6 +57,35 @@ describe('calendar move temporal shape', () => {
     expect(resizeTaskSchedule(oneDay,'start','2026-10-30')).toEqual({ ...oneDay, starts_on: '2026-10-30' })
     expect(resizeTaskSchedule(oneDay,'end','2026-11-03')).toEqual({ ...oneDay, starts_on: '2026-11-01', due_on: '2026-11-03' })
   })
+  it('extends either side of a timed one-day Task and skips in-range changes', () => {
+    const item = {
+      id: 'timed', title: 'Task synthetic', version: 1, is_private: false,
+      due_precision: 'datetime', due_on: null, due_at: '2026-12-12T17:00:05.123456Z',
+    } as CalendarTask
+    const target = { kind: 'task', item, grabbedDay: '2026-12-13', intent: 'extend' } as const
+    expect(planCalendarMove(target, '2026-12-10')).toMatchObject({
+      after: { due_precision: 'datetime', due_on: null, due_at: item.due_at, starts_on: '2026-12-10' },
+      expectedVersion: 1, id: item.id,
+    })
+    expect(planCalendarMove(target, '2026-12-15').after).toEqual({
+      due_precision: 'datetime', due_on: null, due_at: '2026-12-14T17:00:05.123456Z', starts_on: '2026-12-13',
+    })
+    expect(isSameCalendarPosition(planCalendarMove(target, '2026-12-13'))).toBe(true)
+    expect(() => planCalendarMove(target, '2026-02-30')).toThrow('Chọn ngày hợp lệ.')
+  })
+
+  it('sets both explicit dates together, including shortening to one day', () => {
+    const item = {
+      id: 'timed', title: 'Task synthetic', is_private: false,
+      due_precision: 'datetime', due_on: null, due_at: '2026-12-15T10:12:05.123456Z', starts_on: '2026-12-10',
+    } as CalendarTask
+    const target = { kind: 'task', item, grabbedDay: '2026-12-10', intent: 'range' } as const
+    expect(planCalendarMove(target, { starts_on: '2026-12-13', ends_on: '2026-12-13' }).after).toEqual({
+      due_precision: 'datetime', due_on: null, due_at: '2026-12-13T10:12:05.123456Z', starts_on: null,
+    })
+    expect(() => planCalendarMove(target, { starts_on: '2026-12-14', ends_on: '2026-12-13' })).toThrow('trước hoặc cùng')
+  })
+
   it('groups overlap once per requested day and clips week/month lanes', () => {
     const task = { id: 'a', starts_on: '2026-10-31', due_precision: 'date', due_on: '2026-11-04' } as CalendarTask
     const second = { ...task, id: 'b', starts_on: '2026-11-02' }

@@ -1,7 +1,15 @@
-export type CalendarDateRange = {
-  id: string
+export type CalendarDateSpan = {
   starts_on: string
   ends_on: string
+}
+
+export type CalendarDateRange = CalendarDateSpan & { id: string }
+
+export function extendCalendarDates(range: CalendarDateSpan, extension: CalendarDateSpan): CalendarDateSpan {
+  return {
+    starts_on: extension.starts_on < range.starts_on ? extension.starts_on : range.starts_on,
+    ends_on: extension.ends_on > range.ends_on ? extension.ends_on : range.ends_on,
+  }
 }
 
 export type WeekRangeSegment<T extends CalendarDateRange> = {

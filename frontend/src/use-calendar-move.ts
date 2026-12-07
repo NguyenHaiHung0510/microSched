@@ -4,7 +4,7 @@ import { toast } from 'sonner'
 import { importErrorMessage } from '@/calendar-ui'
 import {
   assertCalendarMoveAccess, executeCalendarMove, planCalendarMove, reconcileCalendarMove,
-  taskDuplicateHasOutboxWork, taskMoveHasOutboxWork, type CalendarMoveTarget,
+  taskDuplicateHasOutboxWork, taskMoveHasOutboxWork, type CalendarMoveDestination, type CalendarMoveTarget,
 } from '@/calendar-move'
 import { createCalendarMoveQueue } from '@/calendar-move-queue'
 import { registerInSessionDraft } from '@/draft-baselines'
@@ -87,10 +87,14 @@ export function useCalendarMove() {
     confirm: queue.confirm,
     dismiss: queue.dismiss,
     pending: queue.pending(),
-    async move(target: CalendarMoveTarget, day: string, { allowPublicOffline = false } = {}) {
+    extensionRange(target: CalendarMoveTarget) {
+      const operation = planCalendarMove({ ...target, intent: 'extend' }, target.grabbedDay)
+      return queue.extensionRange(operation, getSnapshot().context.principal)
+    },
+    async move(target: CalendarMoveTarget, destination: CalendarMoveDestination, { allowPublicOffline = false } = {}) {
       const principal = assertCalendarMoveAccess(target.item.is_private, undefined, allowPublicOffline)
       const copyId = target.kind === 'task' && target.intent === 'copy' ? uuidv7() : undefined
-      const operation = planCalendarMove(target, day, copyId)
+      const operation = planCalendarMove(target, destination, copyId)
       return queue.submit(operation.kind === 'task' && allowPublicOffline
         ? { ...operation, allowPublicOffline: true }
         : operation, principal)

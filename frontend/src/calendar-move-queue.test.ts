@@ -1,5 +1,6 @@
 import { expect, it, vi } from 'vitest'
-import { CalendarMoveUnconfirmed, type CalendarMoveConfirmation, type CalendarMoveOperation, type CalendarMoveRevision } from './calendar-move'
+import { CalendarMoveUnconfirmed, planCalendarMove, type CalendarMoveConfirmation, type CalendarMoveOperation, type CalendarMoveRevision } from './calendar-move'
+import type { CalendarTask, DayAnnotation } from './calendar-scroll'
 import { createCalendarMoveQueue } from './calendar-move-queue'
 
 function task(id: string, before: string, after: string): CalendarMoveOperation {
@@ -230,4 +231,43 @@ it('retains a failed follow-up for retry with the exact acknowledged predecessor
   expect(execute).toHaveBeenLastCalledWith({
     ...task('a', '07', '09'), expectedUpdatedAt: stamp, expectedVersion: 3,
   }, 'synthetic')
+})
+
+it.each(['task', 'annotation'] as const)('keeps successive K1 extensions on both sides of a stale %s', async kind => {
+  const { queue, execute } = setup()
+  const first = pendingConfirmation()
+  execute.mockReturnValueOnce(first.promise)
+  const source = { id: 'range', is_private: false, updated_at: '2026-12-06T09:00:00Z' }
+  const target = kind === 'task'
+    ? { kind, item: { ...source, title: 'Task synthetic', version: 1,
+      due_precision: 'date', due_on: '2026-12-13', due_at: null } as CalendarTask, grabbedDay: '2026-12-13', intent: 'extend' } as const
+    : { kind, item: { ...source, label: 'Dấu synthetic', starts_on: '2026-12-13',
+      ends_on: '2026-12-13' } as DayAnnotation, grabbedDay: '2026-12-13', intent: 'extend' } as const
+  const drop = (day: string) => planCalendarMove(target, day)
+  const firstWrite = queue.submit(drop('2026-12-10'), 'synthetic')
+  await queue.submit(drop('2026-12-15'), 'synthetic')
+  await queue.submit(drop('2026-12-09'), 'synthetic')
+  await queue.submit(drop('2026-12-14'), 'synthetic') // Already covered by the pending successor.
+  expect(queue.extensionRange(drop('2026-12-13'), 'synthetic')).toEqual({ starts_on: '2026-12-09', ends_on: '2026-12-15' })
+  expect(execute).toHaveBeenCalledTimes(1)
+  first.resolve({ updatedAt: '2026-12-06T10:00:00Z', version: 2, undoEligible: true })
+  execute.mockResolvedValueOnce({ updatedAt: '2026-12-06T11:00:00Z', version: 3, undoEligible: true })
+  await firstWrite
+  await vi.waitFor(() => expect(queue.pending()).toEqual([]))
+  const receipt = execute.mock.calls[1][0]
+  expect(receipt).toMatchObject({
+    expectedUpdatedAt: '2026-12-06T10:00:00Z',
+    before: { starts_on: '2026-12-10', [kind === 'task' ? 'due_on' : 'ends_on']: '2026-12-13' },
+    after: { starts_on: '2026-12-09', [kind === 'task' ? 'due_on' : 'ends_on']: '2026-12-15' },
+  })
+  if (receipt.kind === 'task') expect(receipt.expectedVersion).toBe(2)
+  expect(queue.extensionRange(drop('2026-12-13'), 'synthetic')).toEqual({ starts_on: '2026-12-09', ends_on: '2026-12-15' })
+  await queue.submit(drop('2026-12-14'), 'synthetic')
+  expect(execute).toHaveBeenCalledTimes(2)
+  await queue.submit(drop('2026-12-17'), 'synthetic')
+  expect(execute.mock.calls[2][0]).toMatchObject({
+    expectedUpdatedAt: '2026-12-06T11:00:00Z',
+    before: { starts_on: '2026-12-09', [kind === 'task' ? 'due_on' : 'ends_on']: '2026-12-15' },
+    after: { starts_on: '2026-12-09', [kind === 'task' ? 'due_on' : 'ends_on']: '2026-12-17' },
+  })
 })
