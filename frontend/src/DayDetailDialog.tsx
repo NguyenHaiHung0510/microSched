@@ -359,6 +359,8 @@ export function DayDetailDialog({
   const taskOpener = useRef<HTMLElement | null>(null)
   const annotationOpener = useRef<HTMLElement | null>(null)
   const eventOpener = useRef<HTMLElement | null>(null)
+  const deleteEventOpener = useRef<HTMLElement | null>(null)
+  const addEventTrigger = useRef<HTMLButtonElement>(null)
   const moveOpener = useRef<HTMLElement | null>(null)
   const reminderOpener = useRef<HTMLElement | null>(null)
   const [reminder, setReminder] = useState<{ id: string; isPrivate: boolean } | null>(null)
@@ -527,6 +529,7 @@ export function DayDetailDialog({
     mutationFn: (eventId: string) =>
       apiRequest<void>('/api/calendar/events/' + eventId, { method: 'DELETE' }),
     onSuccess: () => {
+      deleteEventOpener.current = addEventTrigger.current
       setDeleteEventConfirm(null)
       setEventForm(null)
       refreshCalendar()
@@ -718,6 +721,7 @@ export function DayDetailDialog({
               title="Buổi"
               action={
                 <Button
+                  ref={addEventTrigger}
                   data-testid="calendar-day-add-event"
                   className="min-h-11 px-2 text-primary"
                   variant="ghost"
@@ -756,8 +760,8 @@ export function DayDetailDialog({
                         </Button>
                         <CalendarActionMenu name={`Thao tác cho ${event.title}`} actions={[
                           { label: 'Sửa buổi', icon: Edit3, select: opener => openEvent({ mode: 'edit', event }, opener) },
-                          { label: 'Xoá buổi', icon: Trash2, destructive: true, select: opener => {
-                            eventOpener.current = opener
+                          { label: 'Xoá buổi', icon: Trash2, destructive: true, disabled: deleteEvent.isPending, select: opener => {
+                            deleteEventOpener.current = opener
                             deleteEvent.reset()
                             setDeleteEventConfirm(event)
                           } },
@@ -936,7 +940,7 @@ export function DayDetailDialog({
       <Dialog open={deleteEventConfirm !== null} onOpenChange={(open) => !open && setDeleteEventConfirm(null)}>
         <DialogContent className="sm:max-w-lg" onCloseAutoFocus={event => {
           event.preventDefault()
-          restoreRowFocus(eventOpener.current)
+          restoreRowFocus(deleteEventOpener.current)
         }}>
           <DialogHeader>
             <DialogTitle>Xoá buổi?</DialogTitle>

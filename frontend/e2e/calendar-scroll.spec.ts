@@ -732,10 +732,12 @@ test('CT-A day summary preserves source, note, row actions and focus', async ({ 
 
   await addEvent.click()
   const eventEditor = page.getByTestId('calendar-event-dialog')
-  await eventEditor.getByRole('combobox', { name: 'Nguồn thủ công' }).click()
+  const sourcePicker = eventEditor.getByRole('combobox', { name: 'Nguồn thủ công' })
+  await sourcePicker.click()
   await expect(page.getByRole('option', { name: 'Nguồn thủ công', exact: true })).toBeVisible()
   await expect(page.getByRole('option', { name: 'Lịch công việc' })).toHaveCount(0)
   await page.keyboard.press('Escape')
+  await expect(sourcePicker).toBeFocused()
   await page.keyboard.press('Escape')
   await expect(addEvent).toBeFocused()
 
@@ -804,8 +806,10 @@ test('CT-A day summary preserves source, note, row actions and focus', async ({ 
   await page.getByRole('menuitem', { name: 'Xoá buổi' }).click()
   await confirm.getByRole('button', { name: 'Xoá buổi', exact: true }).click()
   await expect(events.getByTestId('calendar-day-event')).toHaveCount(0)
+  await expect(addEvent).toBeFocused()
   expect(deletes).toBe(1)
   await page.keyboard.press('Escape')
+  await expect(detail).toBeHidden()
   await expect(dayOpener).toBeFocused()
 })
 
