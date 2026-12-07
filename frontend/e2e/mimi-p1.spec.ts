@@ -275,8 +275,9 @@ test(`Mimi Control Center and shared thread ${expiresDuringReview ? 'disable exp
   await page.getByRole('button', { name: 'Lưu tên' }).click()
   await expect(page.getByText('Tổng duyệt demo Mimi').first()).toBeVisible()
   await closeMobileRail(page)
-  await page.getByLabel('Nhắn Mimi').fill('Tạo task Chuẩn bị demo Mimi')
-  await page.getByRole('button', { name: 'Gửi' }).click()
+  const workspace = page.getByTestId('mimi-workspace-center')
+  await workspace.getByLabel('Nhắn Mimi').fill('Tạo task Chuẩn bị demo Mimi')
+  await workspace.getByRole('button', { name: 'Gửi', exact: true }).click()
   await expect(page.getByTestId('mimi-change-set')).toContainText('Chuẩn bị demo Mimi')
 
   if (expiresDuringReview) {
