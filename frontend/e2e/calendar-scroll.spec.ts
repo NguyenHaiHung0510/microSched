@@ -825,8 +825,14 @@ test('CT-A day summary preserves source, note, row actions and focus', async ({ 
   expect(await opener?.evaluate(element => element === document.activeElement && element.isConnected)).toBe(true)
   if (isMobile) {
     await page.setViewportSize({ width: 320, height: 520 })
+    await expect.poll(() => page.evaluate(() =>
+      [window.visualViewport?.width, window.visualViewport?.height],
+    )).toEqual([320, 520])
     const privacy = taskEditor.getByRole('checkbox', { name: 'Riêng tư' })
-    await taskEditor.getByTestId('task-item-add-input').focus()
+    const checklist = taskEditor.getByTestId('task-item-add-input')
+    await checklist.tap()
+    await expect(checklist).toBeFocused()
+    await expect(checklist).toBeInViewport({ ratio: 1 })
     await page.keyboard.press('Tab')
     await expect(privacy).toBeFocused()
     await expect(privacy).toBeInViewport({ ratio: 1 })
@@ -834,6 +840,7 @@ test('CT-A day summary preserves source, note, row actions and focus', async ({ 
     const privacyBox = (await privacy.boundingBox())!
     const saveBox = (await footerSave.boundingBox())!
     expect(privacyBox.y + privacyBox.height).toBeLessThanOrEqual(saveBox.y)
+    await page.screenshot({ path: testInfo.outputPath('ct-a-focus-320.png'), scale: 'css' })
     await page.setViewportSize({ width: 390, height: 844 })
   }
   await taskEditor.getByRole('button', { name: 'Huỷ' }).click()
