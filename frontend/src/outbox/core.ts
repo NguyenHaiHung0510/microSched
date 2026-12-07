@@ -10,7 +10,7 @@ import { purgeMimiSession } from '../mimi-session-boundary'
 import { fundingReference, needsFunding, withoutFunding } from './funding'
 import { isTaskTitleSuggestionsQuery, TITLE_SUGGESTIONS_KEY } from '@/task-title-suggestions'
 import { duplicateSource, needsTaskContract, taskConflictMessage, taskContractAck, taskScheduleReached, unsupportedCommandReason } from './task-contract'
-import { isTaskOutcome, taskReadPath } from '@/task-ui'
+import { isTaskOutcome, sameTaskInstant, taskReadPath } from '@/task-ui'
 
 type Context = {principal:string;verified:boolean;expires:number;privateUntil:number;taskContractVersion?:number;taskOutcomesEnabled?:boolean}
 export type Snapshot = {rows:Command[];context:Context;error:string;capability:string;reconciling:string[];revision:number;admitting:number;authRequired:boolean}
@@ -31,6 +31,7 @@ let admitting = 0
 const reconciling = new Map<string,Command[]>()
 const calendarScheduleAcks = new Map<string, (updatedAt: string, version: number) => void>()
 const taskEditAcks = new Map<string, (row: Fields) => void>()
+const flushLockName = 'microsched-outbox-flush'
 export const getSnapshot = () => snapshot
 export const subscribe = (fn:() => void) => { listeners.add(fn); return () => listeners.delete(fn) }
 export const unlocked = () => context.privateUntil > Date.now()
@@ -105,21 +106,26 @@ export function effectivePrivate(row:Pick<Command,'kind'|'parent'|'requires_priv
   return row.requires_private || Boolean(ref && sourceParent?.is_private !== false) || (parent ? parent.is_private !== false : row.kind==='task.create' ? false : !pendingParent)
 }
 
-function recoverableTaskHold(row: Command, owner: string, now: number): boolean {
+function isCompatibleTaskHold(row: Command, owner: string, now: number): boolean {
   return (row.kind === 'task.schedule' || needsTaskContract(row)) && row.version === 1 && row.principal === owner &&
     row.state === 'held' && row.reason === unsupportedCommandReason && !row.invalid &&
-    row.requires_private === false && (row.kind === 'task.create' || known('task', row.parent)?.is_private === false) &&
     Number.isSafeInteger(row.operation_id) && row.operation_id! > 0 &&
     Number.isSafeInteger(row.attempt) && row.attempt >= 0 && row.attempt < Number.MAX_SAFE_INTEGER &&
-    typeof row.attempted === 'boolean' &&
+    typeof row.attempted === 'boolean' && typeof row.requires_private === 'boolean' &&
     Number.isFinite(row.expires_at) && row.expires_at > now &&
     Number.isFinite(row.next_due) && (row.transport_until === undefined || Number.isFinite(row.transport_until))
 }
 
+function recoverableTaskHold(row: Command, owner: string, now: number): boolean {
+  return isCompatibleTaskHold(row, owner, now) && !row.requires_private &&
+    (row.kind === 'task.create' || known('task', row.parent)?.is_private === false)
+}
+
 function unchangedHeldCommand(current: Command, checked: Command): boolean {
   const fields = [
-    'id', 'kind', 'principal', 'entity', 'parent', 'aggregate', 'payload', 'digest', 'envelope_digest', 'byte_length',
-    'predecessor', 'dependency', 'expires_at', 'requires_private', 'attempt', 'attempted', 'next_due', 'transport_until',
+    'operation_id', 'version', 'id', 'kind', 'principal', 'entity', 'parent', 'aggregate',
+    'payload', 'digest', 'envelope_digest', 'byte_length', 'predecessor', 'dependency', 'created_at',
+    'expires_at', 'requires_private', 'attempt', 'attempted', 'next_due', 'transport_until',
   ] as const
   return fields.every(field => current[field] === checked[field])
 }
@@ -135,6 +141,36 @@ function hasTaskHoldToSend(): boolean {
   const now = Date.now()
   return snapshot.rows.some(row => recoverableTaskHold(row, context.principal, now) &&
     row.next_due <= now && (row.transport_until ?? 0) <= now)
+}
+
+function isPrivateScheduleHold(row: Command, owner: string, now: number): boolean {
+  return row.kind === 'task.schedule' && isCompatibleTaskHold(row, owner, now) && row.requires_private &&
+    row.predecessor === null && row.dependency === null
+}
+
+function canUsePrivateOutbox(owner: string): boolean {
+  return !!owner && context.principal === owner && context.verified && context.expires > Date.now() &&
+    !authHeld && !lockRequested && unlocked() && navigator.onLine && !!navigator.locks && !legacy
+}
+
+export function canRetryPrivateSchedule(row: Command): boolean {
+  // The published snapshot marks rows that failed decoding as invalid.
+  return canUsePrivateOutbox(context.principal) && isPrivateScheduleHold(row, context.principal, Date.now()) &&
+    (!needsTaskContract(row) || context.taskContractVersion === 2) &&
+    (JSON.parse(row.payload) as { expected_schedule: Fields }).expected_schedule.is_private === true
+}
+
+function scheduleReadPath(row: Command): string {
+  const path = '/api/tasks/' + row.entity
+  return needsTaskContract(row) ? taskReadPath(path) : path
+}
+
+export async function loadPrivateScheduleTargets(): Promise<void> {
+  const owner = context.principal, epoch = privateEpoch
+  const missing = snapshot.rows.filter(row => canRetryPrivateSchedule(row) && !known('task', row.parent))
+  await Promise.allSettled([...new Set(missing.map(scheduleReadPath))]
+    .map(path => apiRequest(path, { cache: 'no-store' })))
+  if (missing.length && privateEpoch === epoch && canUsePrivateOutbox(owner)) publish()
 }
 export function visibleCommands(state = snapshot):Command[] {
   return [...state.rows,...[...reconciling.values()].flat()].filter(row =>
@@ -474,6 +510,111 @@ export async function retry() {
 async function hold(row:Command,reason:string,state:Command['state']='held') {
   await db.rows.update(row.operation_id!,{state,reason})
 }
+
+function sendCommand(row: Command, body: Fields): Promise<unknown> {
+  const target = route(row)
+  const taskV2 = needsTaskContract(row)
+  const path = row.kind === 'task.create' && taskV2 ? taskReadPath(target.path) : target.path
+  const wire = { ...body }
+  delete wire.copy_from
+  return apiRequest(path, {
+    method: target.method,
+    headers: { 'X-MicroSched-Outbox-Principal': row.principal, 'X-MicroSched-Outbox-Protocol': taskV2 ? '2' : '1' },
+    ...(Object.keys(body).length ? { body: 'copy_from' in body ? canonical(wire) : row.payload } : {}),
+  })
+}
+
+type PrivateScheduleRetry = 'saved' | 'already-current' | 'conflict' | 'unconfirmed'
+
+export async function retryPrivateSchedule(selected: Command): Promise<PrivateScheduleRetry> {
+  const owner = selected.principal
+  const epoch = privateEpoch, sessionEpoch = authEpoch, lease = context.privateUntil
+  const taskV2 = needsTaskContract(selected)
+  const canSend = () => canUsePrivateOutbox(owner) && privateEpoch === epoch && authEpoch === sessionEpoch &&
+    lease > Date.now() && selected.expires_at > Date.now() && (!taskV2 || context.taskContractVersion === 2)
+  if (!canSend() || !isPrivateScheduleHold(selected, owner, Date.now())) return 'unconfirmed'
+
+  return navigator.locks.request(flushLockName, { signal: AbortSignal.timeout(20_000) }, async () => {
+    if (!canSend()) return 'unconfirmed'
+    const row = await db.rows.get(selected.operation_id!)
+    if (!row || !isPrivateScheduleHold(row, owner, Date.now()) || !unchangedHeldCommand(row, selected)) return 'unconfirmed'
+    const body = await decode(row).catch(() => undefined)
+    if (!body || (body.expected_schedule as Fields).is_private !== true || !canSend() || !await capability()) return 'unconfirmed'
+
+    const attempted = { ...row, attempted: true, attempt: row.attempt + 1 }
+    const claimed = await db.transaction('rw', db.rows, async () => {
+      const current = await db.rows.get(row.operation_id!)
+      const all = await db.rows.where('principal').equals(owner).toArray()
+      const now = Date.now()
+      if (!current || !canSend() || !capable || !isPrivateScheduleHold(current, owner, now) ||
+        !unchangedHeldCommand(current, row) || current.next_due > now ||
+        all.some(other => (other.transport_until ?? 0) > now ||
+          other.aggregate === row.aggregate && byOrder(other, row) < 0)) return false
+      // Preserve the held state on disk. An interrupted retry still requires a new explicit action.
+      await db.rows.update(row.operation_id!, { attempted: true, attempt: attempted.attempt })
+      return true
+    })
+    if (!claimed) return 'unconfirmed'
+    const isAttempt = (current: Command | undefined) => !!current &&
+      current.state === 'held' && current.reason === unsupportedCommandReason && unchangedHeldCommand(current, attempted)
+    if (!canSend() || !capable) {
+      await db.transaction('rw', db.rows, async () => {
+        if (isAttempt(await db.rows.get(row.operation_id!)))
+          await db.rows.update(row.operation_id!, { attempted: row.attempted, attempt: row.attempt })
+      })
+      await changed()
+      return 'unconfirmed'
+    }
+
+    let response: unknown
+    let outcome: PrivateScheduleRetry = 'unconfirmed'
+    let retryAfter: string | null = null
+    try {
+      response = await sendCommand(row, body)
+      const result = response as Fields | null
+      const updatedAt = result?.updated_at
+      if (result && typeof result === 'object' && (!taskV2 || 'starts_on' in result) &&
+        taskContractAck(row, body, result) && taskScheduleReached(row, body, result) &&
+        typeof updatedAt === 'string' && Number.isFinite(Date.parse(updatedAt)) &&
+        !sameTaskInstant(updatedAt, (body.expected_schedule as Fields).updated_at))
+        outcome = 'saved'
+    } catch (error) {
+      if (error instanceof ApiError) {
+        retryAfter = error.headers.get('Retry-After')
+        const code = error.headers.get('X-MicroSched-Error-Code')
+        if (taskV2 && code === 'OUTBOX_PROTOCOL_UNSUPPORTED' && canSend()) checkedGeneration = -1
+        if (error.status === 409 && canSend() && (code === 'CALENDAR_SCHEDULE_ALREADY_CURRENT' ||
+          code === 'CALENDAR_SCHEDULE_CONFLICT' || taskConflictMessage(code))) {
+          const current = await apiRequest<Fields>(scheduleReadPath(row), { cache: 'no-store' }).catch(() => undefined)
+          if (current?.id === row.entity && typeof current.is_private === 'boolean' &&
+            typeof current.due_precision === 'string' && 'due_on' in current && 'due_at' in current &&
+            (!taskV2 || 'starts_on' in current && Number.isSafeInteger(current.version)) && canSend()) {
+            response = current
+            outcome = taskScheduleReached(row, body, current) ? 'already-current' : 'conflict'
+          }
+        }
+      }
+    }
+    await db.transaction('rw', db.rows, async () => {
+      if (!isAttempt(await db.rows.get(row.operation_id!))) {
+        outcome = 'unconfirmed'
+        return
+      }
+      if (!canSend()) outcome = 'unconfirmed'
+      if (outcome === 'saved' || outcome === 'already-current') await removeAndSplice([row])
+      else if (outcome === 'conflict')
+        await hold(row, 'Task đã thay đổi. Bỏ lệnh xung đột rồi mở lại Task để chọn ngày.', 'rejected')
+      else await db.rows.update(row.operation_id!, { next_due: Date.now() + retryDelay(attempted.attempt, retryAfter) })
+    })
+    await changed()
+    if (!canSend()) return 'unconfirmed'
+    if (outcome === 'saved' || outcome === 'already-current') void reconcile(row, response, owner, true)
+    if (outcome === 'conflict')
+      void client?.invalidateQueries({ predicate: query => ['tasks', 'calendar'].includes(String(query.queryKey[0])) })
+    return outcome
+  })
+}
+
 async function reconcile(row:Command,response:unknown,owner:string,privateAllowed:boolean) {
   if (context.principal!==owner || effectivePrivate(row) && (!privateAllowed || !unlocked())) return
   remember(response)
@@ -514,7 +655,7 @@ export async function flush():Promise<void> {
   try {
     // A legacy tab may broadcast its hold before releasing the flush lock.
     // Queue for that same lock when repair is ready instead of losing the wake.
-    await navigator.locks.request('microsched-outbox-flush',{ifAvailable:!hasTaskHoldToSend()},async lock => {
+    await navigator.locks.request(flushLockName,{ifAvailable:!hasTaskHoldToSend()},async lock => {
       if (!lock) return
       const current = await db.rows.where('principal').equals(context.principal).toArray()
       if(!current.length)return
@@ -582,17 +723,10 @@ export async function flush():Promise<void> {
         }
         try {
           const sentVisibility = privateEpoch
-          const target = route(row)
-          const taskV2 = needsTaskContract(row)
-          const wire = { ...body }
-          delete wire.copy_from
-          const path = row.kind==='task.create' && taskV2 ? taskReadPath(target.path) : target.path
           let response: unknown
           let writeAck = true
           try {
-            response = await apiRequest<unknown>(path,{method:target.method,
-              headers:{'X-MicroSched-Outbox-Principal':row.principal,'X-MicroSched-Outbox-Protocol':taskV2?'2':'1'},
-              ...(Object.keys(body).length?{body:'copy_from' in body ? canonical(wire) : row.payload}:{})})
+            response = await sendCommand(row, body)
           } catch (error) {
             if (row.kind!=='task.schedule' || !(error instanceof ApiError) || error.status!==409 ||
               error.headers.get('X-MicroSched-Error-Code')==='OUTBOX_PROTOCOL_UNSUPPORTED') throw error

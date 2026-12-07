@@ -1,15 +1,37 @@
-import { useState } from 'react'
+import { useEffect, useState } from 'react'
 import { Activity, CloudUpload, ListTodo, RefreshCw } from 'lucide-react'
 import { Button } from '@/components/ui/button'
 import { Dialog, DialogContent, DialogHeader, DialogTitle, DialogDescription } from '@/components/ui/dialog'
-import { discardRejected, effectivePrivate, known, retry, unlocked } from '@/outbox/core'
+import {
+  canRetryPrivateSchedule, discardRejected, effectivePrivate, known, loadPrivateScheduleTargets,
+  retry, retryPrivateSchedule, unlocked,
+} from '@/outbox/core'
 import { useOutbox } from '@/outbox/view'
 import { snapshotAt } from '@/outbox/public-cache'
-import type { Fields } from '@/outbox/protocol'
+import type { Command, Fields } from '@/outbox/protocol'
 
 export function OutboxPanel({compact=false}:{compact?:boolean}) {
   const state=useOutbox(),[open,setOpen]=useState(false),[discard,setDiscard]=useState<string|null>(null),[error,setError]=useState('')
+  const [retrying, setRetrying] = useState<string | null>(null)
   const rows=state.rows.filter(r => r.principal===state.context.principal)
+  const { principal, privateUntil, taskContractVersion, verified } = state.context
+  useEffect(() => {
+    if (open && verified && privateUntil > Date.now()) void loadPrivateScheduleTargets()
+  }, [open, principal, privateUntil, taskContractVersion, verified, state.rows.length])
+
+  async function retrySchedule(row: Command) {
+    if (retrying !== null) return
+    setRetrying(row.id)
+    setError('')
+    try {
+      const result = await retryPrivateSchedule(row).catch(() => 'unconfirmed' as const)
+      if (result === 'unconfirmed') setError('Chưa xác minh được lượt thử gửi. Kiểm tra kết nối và quyền riêng tư rồi thử lại.')
+      if (result === 'already-current') setError('Lịch hiện tại đã khớp. Lần gửi trước vẫn chưa được xác minh.')
+    } finally {
+      setRetrying(null)
+    }
+  }
+
   return <>
     {(rows.length>0||state.error) && <Button data-testid="outbox-trigger" variant="selected" size="lg" className={compact?'min-h-11 min-w-11 px-2':undefined} aria-label={`${rows.length} thay đổi đang chờ gửi`} onClick={() => setOpen(true)}>
       <CloudUpload aria-hidden="true"/>{compact?rows.length:rows.length+' đang chờ gửi'}
@@ -32,12 +54,17 @@ export function OutboxPanel({compact=false}:{compact?:boolean}) {
             const hidden=row.invalid || effectivePrivate(row)&&!unlocked(),p=hidden?{}:JSON.parse(row.payload) as Fields
             const task=row.kind.startsWith('task'),parent=known(task?'task':'tracker',row.parent)
             const label=row.invalid?'Lệnh cần kiểm tra định dạng':hidden?'Thay đổi riêng tư':String(p.title??parent?.[task?'title':'name']??(task?'Task':'Bản ghi'))
+            const canRetry = canRetryPrivateSchedule(row)
             const status=row.state==='rejected'?row.reason || 'Chưa gửi được · Nội dung cần kiểm tra':
+              canRetry?'Đang giữ lệnh chuyển ngày. Có thể thử gửi lại.':
               row.reason||(!navigator.onLine?'Chờ kết nối':row.state==='sending'?'Đang gửi':'Đang chờ gửi')
             return <div key={row.id} data-testid="outbox-row" className="flex min-w-0 items-start gap-3 rounded-xl border border-border bg-card p-4 shadow-1">
               {task?<ListTodo className="mt-1 size-5 shrink-0 text-primary" />:<Activity className="mt-1 size-5 shrink-0 text-primary" />}
               <div className="min-w-0 flex-1 space-y-2"><p className="break-words text-sm font-bold">{label}</p>
                 <p className="text-sm text-muted-foreground">{row.invalid?'Định dạng/toàn vẹn chưa hỗ trợ; đang giữ nguyên lệnh':hidden?'Cần mở khoá để xem và gửi':status}</p>
+                {canRetry && <Button data-testid="outbox-private-schedule-retry" variant="outline" size="lg" disabled={retrying !== null} onClick={() => void retrySchedule(row)}>
+                  {retrying === row.id ? 'Đang thử gửi…' : 'Thử gửi lại'}
+                </Button>}
                 {row.state==='rejected' && <Button variant="outline" size="lg" onClick={() => setDiscard(row.id)}>Bỏ thay đổi</Button>}
               </div>
             </div>
