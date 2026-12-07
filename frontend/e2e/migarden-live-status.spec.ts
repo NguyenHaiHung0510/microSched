@@ -1,5 +1,5 @@
 import { expect, test, type Page, type Route } from '@playwright/test'
-import type { GardenState, HistoryTimeline, VersionDetail } from '../src/features/migarden/api'
+import type { GardenState, HistoryTimeline, OverviewOpportunity, TimelineItem, VersionDetail } from '../src/features/migarden/api'
 
 const epoch = Date.parse('2026-11-23T00:00:00Z')
 const at = (ms = 0) => new Date(epoch + ms).toISOString()
@@ -103,13 +103,137 @@ async function open(page: Page, path = '/migarden') {
 }
 async function tick(page: Page, ms: number) { await page.clock.runFor(ms); for (let turn = 0; turn < 3; turn++) { await page.waitForTimeout(20); await page.clock.runFor(1) } }
 
+test('FB02 shows all physical button masks read-only and expires a repeated sample', async ({ page }, info) => {
+  const cell = await fixture(page)
+  cell.error()
+  await open(page)
+  const buttons = page.getByLabel('Nút tại tủ')
+  await expect(buttons.getByText('Chưa có dữ liệu')).toHaveCount(2)
+  await expect(headline(page)).toHaveText('Đầu ra chưa rõ')
+  cell.error(false)
+  await refresh(page).click()
+  await tick(page, 0)
+  const stop = page.getByRole('button', { name: 'Dừng tưới', exact: true })
+  await expect(page.getByText('live and fresh', { exact: true })).toHaveCount(1)
+  await expect(buttons).toContainText('Nút xanh · Chưa có dữ liệu')
+  await expect(buttons).toContainText('Nút đỏ · Chưa có dữ liệu')
+  await expect(buttons.getByRole('button')).toHaveCount(0)
+  await expect(start(page)).toBeEnabled()
+  await expect(page.getByText('Thiết bị báo lúc', { exact: false })).toHaveCount(0)
+  const dependentReads = ['daily', 'history', 'health'].map(path => cell.count(path))
+  for (const mask of [0, 1, 2, 3]) {
+    await cell.report()
+    const snapshotTime = cell.state.snapshot_received_at!
+    cell.state = { ...cell.state, button_state: {
+      green_pressed: (mask & 1) !== 0, red_pressed: (mask & 2) !== 0,
+      observed_at: snapshotTime, snapshot_received_at: snapshotTime,
+    } }
+    await tick(page, 1000)
+    await expect(buttons).toContainText('Nút xanh · ' + (mask & 1 ? 'Đang nhấn' : 'Đang nhả'))
+    await expect(buttons).toContainText('Nút đỏ · ' + (mask & 2 ? 'Đang nhấn' : 'Đang nhả'))
+    await expect(start(page)).toBeEnabled()
+    await expect(stop).toBeEnabled()
+  }
+  expect(['daily', 'history', 'health'].map(path => cell.count(path))).toEqual(dependentReads)
+  await page.screenshot({ path: info.outputPath('fb02-physical-masks.png'), fullPage: true })
+  await cell.report()
+  await tick(page, 1000)
+  await expect(buttons.getByText('Chưa có dữ liệu')).toHaveCount(2)
+  await expect(start(page)).toBeEnabled()
+  const snapshotTime = cell.state.snapshot_received_at!
+  cell.state = { ...cell.state, button_state: { ...cell.state.button_state!, observed_at: snapshotTime, snapshot_received_at: snapshotTime } }
+  await tick(page, 1000)
+  await expect(buttons.getByText('Đang nhấn')).toHaveCount(2)
+  await tick(page, 15_000)
+  await expect(buttons.getByText('Chưa có dữ liệu')).toHaveCount(2)
+  await expect(page.getByText('live and fresh', { exact: true })).toHaveCount(0)
+  await expect(start(page)).toBeDisabled()
+  await expect(stop).toBeEnabled()
+})
+
+test('FB02 splits upcoming, keeps history and chart, and gives Dừng priority during a block', async ({ page }, info) => {
+  const cell = await fixture(page)
+  const slot = (when: string, reservation_id: number | null = null): OverviewOpportunity => ({
+    at: when, config_ref: cell.state.config.applied!.config_ref, source: reservation_id ? 'reservation' : 'schedule',
+    duration_seconds: 30, reservation_id, reason: null, block: null,
+  })
+  const blockAt = '2026-11-25T02:00:00Z', end = '2026-12-31T17:20:00Z'
+  const applied = cell.state.config.applied!
+  cell.state = { ...cell.state, config: {
+    ...cell.state.config, application_status: 'pending',
+    applied: { ...applied, schedule: { ...applied.schedule, enabled: true, effective_until: '2026-11-24T17:30:00Z', recurrence: {
+      kind: 'interval', anchor_at: at(), interval_minutes: 30,
+    } } },
+    overview_opportunities: {
+      recurring: [
+        { first: slot('2026-11-23T01:00:00Z'), count: 32, blocked_count: 2, blocked_ranges: [[1, 3]] },
+        { first: slot('2026-11-23T17:00:00Z'), count: 48, blocked_count: 0 },
+        { first: { ...slot('2026-11-24T17:00:00Z'), reason: 'BLOCK_WINDOW_ACTIVE', block_ends_at: blockAt }, count: 1, blocked_count: 1 },
+      ],
+      reservations: [
+        { ...slot('2026-11-23T02:00:00Z', 1), reason: 'RECURRING_PRIORITY' },
+        ...[2, 3, 4, 5].map(id => slot(`2026-12-0${id}T03:00:00Z`, id)),
+      ],
+    },
+  } }
+  const recent: TimelineItem = {
+    id: 'fixture-recent', kind: 'occurrence_decided', source: 'schedule', result: 'skipped', reason: 'BLOCK_WINDOW_ACTIVE',
+    occurred_at: at(), received_at: at(), time_quality: 'synced', session_id: null, request_id: null,
+    config_ref: applied.config_ref, config_known: true, duration_seconds: null, planned_duration_seconds: null,
+    scheduled_at: at(), started_at: null, ended_at: null, evidence: [],
+    block: { config_ref: applied.config_ref, block_id: 1, label: 'Khoảng thử' },
+  }
+  cell.timeline({ items: Array.from({ length: 5 }, (_, i) => ({ ...recent, id: `fixture-recent-${i}` })), next_cursor: null, coverage: 'partial', totals: null })
+  await open(page)
+  const next = page.getByTestId('garden-next-schedule')
+  await expect(next.getByRole('region', { name: 'Lịch định kỳ' }).getByRole('listitem')).toHaveCount(3)
+  await expect(next.getByRole('region', { name: 'Đặt trước' }).getByRole('listitem')).toHaveCount(5)
+  await expect(next).toContainText('32 lượt · 2 dự kiến bị chặn')
+  await expect(next).toContainText('Dự kiến bị chặn · Đến 09:00 · 25/11')
+  await expect(next).toContainText('Lịch định kỳ được ưu tiên ở phút này')
+  await expect(next).toContainText('Đã lưu · Chờ ESP32')
+  const history = page.getByTestId('garden-recent')
+  await expect(history.getByRole('listitem')).toHaveCount(4)
+  await history.getByRole('listitem').first().getByRole('button').click()
+  await expect(page.getByRole('dialog')).toContainText('Khoảng thử')
+  await page.keyboard.press('Escape')
+  const chart = page.getByTestId('migarden-chart')
+  await expect(chart.getByRole('button', { name: '7 ngày' })).toHaveAttribute('aria-pressed', 'true')
+  await chart.getByRole('button', { name: '30 ngày' }).click()
+  await expect.poll(() => cell.calls.includes('GET /api/migarden/daily?days=30')).toBe(true)
+
+  const stop = page.getByRole('button', { name: 'Dừng tưới', exact: true })
+  cell.state = { ...cell.state, start_block_reason: 'BLOCK_WINDOW_ACTIVE', active_block_ends_at: end,
+    active_block: recent.block, snapshot: { ...cell.state.snapshot!, ready: false, blocked_reason: 'BLOCK_WINDOW_ACTIVE' } }
+  await tick(page, 1000)
+  const activeBlock = page.getByTestId('garden-active-block')
+  await expect(activeBlock).toHaveText('Chặn tưới đến 00:20 · 01/01/2027')
+  await expect(start(page)).toBeDisabled()
+  await expect(stop).toBeEnabled()
+  await page.screenshot({ path: info.outputPath('fb02-block-and-upcoming.png'), fullPage: true })
+  cell.state = { ...cell.state, active_block_ends_at: undefined }
+  await tick(page, 1000)
+  await expect(activeBlock).toHaveText('Đang chặn tưới')
+  await stop.click()
+  await expect.poll(() => cell.calls.includes('POST /api/migarden/stop')).toBe(true)
+  await next.getByRole('button', { name: 'Mở lịch' }).click()
+  const times = page.getByRole('region', { name: 'Giờ dự kiến theo lịch đã áp dụng' })
+  await times.getByText('23/11 · 32 lượt').click()
+  await expect(times.getByText('Dự kiến bị chặn', { exact: true })).toHaveCount(2)
+  await times.getByRole('button', { name: 'Giờ sau' }).click()
+  await expect(times.getByText('25–32 / 32')).toBeVisible()
+  await page.getByRole('button', { name: 'Tổng quan', exact: true }).click()
+  await history.getByRole('button', { name: 'Xem lịch sử' }).click()
+  await expect(page).toHaveURL(/tab=history$/)
+})
+
 test('A228 keeps output and receipt through in-flight/error GET; errors still guard controls', async ({ page }) => {
   const cell = await fixture(page)
   await open(page)
   await expect(headline(page)).toHaveText('Đầu ra tắt')
   await expect(headline(page)).toHaveAttribute('data-output', 'off')
   await expect(page.getByTestId('garden-device-live')).toHaveText('live and fresh')
-  const receipt = await page.getByTestId('garden-now').locator('time').first().getAttribute('dateTime')
+  const receipt = await headline(page).getAttribute('data-received-at')
   cell.hold()
   await tick(page, 1000)
   await expect.poll(() => cell.pending.length).toBe(1)
@@ -119,11 +243,11 @@ test('A228 keeps output and receipt through in-flight/error GET; errors still gu
   await tick(page, 0)
   await expect(page.getByText(/Không đọc được trạng thái mới/)).toBeVisible()
   await expect(page.getByTestId('garden-device-live')).toHaveCount(0)
-  await expect(headline(page)).toHaveText('Đầu ra tắt')
+  await expect(headline(page)).toHaveText('Đầu ra chưa rõ')
   await expect(headline(page)).toHaveAttribute('data-output', 'unknown')
   await expect(page.getByTestId('garden-last-confirmed')).toHaveAttribute('data-output', 'off')
   await expect(start(page)).toBeDisabled()
-  await expect(page.getByTestId('garden-now').locator('time').first()).toHaveAttribute('dateTime', receipt!)
+  await expect(page.getByTestId('garden-last-confirmed').locator('time')).toHaveAttribute('dateTime', receipt!)
 })
 
 for (const failure of ['offline', '503'] as const) {
@@ -153,7 +277,7 @@ for (const failure of ['offline', '503'] as const) {
       await expect(page.getByText(/Không đọc được trạng thái mới/)).toBeVisible()
     }
     await expect(start(page)).toBeDisabled()
-    await expect(headline(page)).toHaveText('Đầu ra bật')
+    await expect(headline(page)).toHaveText('Đầu ra chưa rõ')
     await expect(elapsed).toHaveText('00:07 / 15:00')
     await expect(page.getByTestId('garden-now')).toContainText('Lần cuối đã báo')
     await tick(page, 3000)
@@ -179,7 +303,7 @@ test('A228 exactly 15s expires locally once without a network wake; START/Previe
   const calls = cell.calls.length
   await page.clock.runFor(1)
   await expect(confirm).toBeDisabled()
-  await expect(headline(page)).toHaveText('Chưa rõ trạng thái')
+  await expect(headline(page)).toHaveText('Đầu ra chưa rõ')
   await expect(page.getByTestId('garden-device-live')).toHaveCount(0)
   expect(cell.calls.length).toBe(calls)
   await page.clock.runFor(1)
@@ -202,7 +326,7 @@ test('A228 repeated snapshots age out; newer same-value receipts renew age witho
   await page.getByRole('button', { name: 'Xem 7 ngày sức khỏe', exact: true }).click()
   await tick(page, 0)
   await tick(page, 15_000)
-  await expect(headline(page)).toHaveText('Chưa rõ trạng thái')
+  await expect(headline(page)).toHaveText('Đầu ra chưa rõ')
   const counts = ['daily', 'history', 'config/versions', 'health'].map(path => cell.count(path))
   for (let index = 0; index < 3; index++) {
     await cell.report()
@@ -226,13 +350,13 @@ test('A228 actual ON/UNKNOWN preserve the matching last-confirmed line, active e
   await expect(headline(page)).toHaveAttribute('data-received-at', onReceipt)
   await expect(start(page)).toBeDisabled()
   await tick(page, 14_000)
-  await expect(headline(page)).toHaveText('Chưa rõ trạng thái')
+  await expect(headline(page)).toHaveText('Đầu ra chưa rõ')
   const elapsed = await page.getByTestId('garden-elapsed').innerText()
   await tick(page, 2000)
   await expect(page.getByTestId('garden-elapsed')).toHaveText(elapsed)
   await cell.report('unknown')
   await tick(page, 1000)
-  await expect(headline(page)).toHaveText('Chưa rõ trạng thái')
+  await expect(headline(page)).toHaveText('Đầu ra chưa rõ')
   await expect(page.getByTestId('garden-last-confirmed')).toContainText('Đầu ra bật')
   await expect(page.getByTestId('garden-last-confirmed').locator('time')).toHaveAttribute('dateTime', onReceipt)
   await page.screenshot({ path: info.outputPath('a228-unknown-last-on.png'), fullPage: true })
@@ -245,7 +369,7 @@ test('A228 deliberate hidden pause preserves report/date and has no TTL read; re
   const cell = await fixture(page)
   await open(page)
   await expect(headline(page)).toHaveText('Đầu ra tắt')
-  const receipt = await page.getByTestId('garden-now').locator('time').first().getAttribute('dateTime')
+  const receipt = await headline(page).getAttribute('data-received-at')
   await page.evaluate(() => {
     Object.defineProperty(document, 'visibilityState', { configurable: true, value: 'hidden' })
     window.dispatchEvent(new Event('visibilitychange'))
@@ -256,7 +380,7 @@ test('A228 deliberate hidden pause preserves report/date and has no TTL read; re
   expect(cell.calls.length).toBe(count)
   await page.screenshot({ path: info.outputPath('a228-paused.png'), fullPage: true })
   await expect(headline(page)).toHaveText('Đầu ra tắt')
-  await expect(page.getByTestId('garden-now').locator('time').first()).toHaveAttribute('dateTime', receipt!)
+  await expect(page.getByTestId('garden-last-confirmed').locator('time')).toHaveAttribute('dateTime', receipt!)
   cell.hold()
   const reads = cell.count('state')
   await page.evaluate(() => {
@@ -264,7 +388,7 @@ test('A228 deliberate hidden pause preserves report/date and has no TTL read; re
     window.dispatchEvent(new Event('visibilitychange'))
   })
   await tick(page, 0)
-  await expect(headline(page)).toHaveText('Chưa rõ trạng thái')
+  await expect(headline(page)).toHaveText('Đầu ra chưa rõ')
   await expect(start(page)).toBeDisabled()
   await expect.poll(() => cell.count('state')).toBe(reads + 1)
   await cell.release()
@@ -312,9 +436,9 @@ test('A228 accepted command cancels a delayed old GET and never stamps a fresh s
   await cell.release()
   await tick(page, 0)
   await expect(page.getByTestId('garden-now')).toContainText('Yêu cầu Dừng')
-  await expect(page.getByTestId('garden-now').locator('time').first()).toHaveAttribute('dateTime', at())
+  await expect(headline(page)).toHaveAttribute('data-received-at', at())
   await tick(page, 14_000)
-  await expect(headline(page)).toHaveText('Chưa rõ trạng thái')
+  await expect(headline(page)).toHaveText('Đầu ra chưa rõ')
 })
 
 test('D190 distinguishes pending clicks, HTTP acceptance and the last authenticated OFF', async ({ page }, info) => {
@@ -378,7 +502,7 @@ test('D190 distinguishes pending clicks, HTTP acceptance and the last authentica
 
   await control.getByRole('button', { name: 'Dừng tưới', exact: true }).click()
   await tick(page, 0)
-  await expect(control).toContainText('Đang gửi lệnh dừng…')
+  await expect(control).toContainText('Đang gửi Dừng…')
   await expect(stopStatus).toHaveAttribute('data-status', 'sending')
   await expect(stopStatus).not.toHaveAttribute('data-request-id', /./)
   await expect.poll(() => stopRoute !== undefined).toBe(true)
@@ -388,14 +512,14 @@ test('D190 distinguishes pending clicks, HTTP acceptance and the last authentica
   cell.state = { ...cell.state, stop_request: stop, start_block_reason: 'stop_pending' }
   await stopRoute!.fulfill({ json: stop })
   await tick(page, 0)
-  await expect(control).toContainText('Đã gửi yêu cầu Dừng')
+  await expect(control).toContainText('Chờ thiết bị dừng')
   await expect(stopStatus).toHaveAttribute('data-status', 'stop_requested')
   await expect(control).not.toContainText('Controller đã xử lý Dừng')
   await expect(headline(page)).toHaveText('Đầu ra tắt')
   await page.screenshot({ path: info.outputPath('stop-queued-last-off.png'), fullPage: true })
 
   await tick(page, 15_000)
-  await expect(headline(page)).toHaveText('Chưa rõ trạng thái')
+  await expect(headline(page)).toHaveText('Đầu ra chưa rõ')
   await expect(page.getByTestId('garden-last-confirmed')).toContainText('Đầu ra tắt')
   await expect(page.getByTestId('garden-device-live')).toHaveCount(0)
   cell.state = { ...cell.state, start_request: { ...command, status: 'stopped' }, stop_request: { ...stop, status: 'stop_confirmed' } }
@@ -543,6 +667,6 @@ test('A228 existing auth lifecycle discards the previous session output confirma
     window.dispatchEvent(new Event('visibilitychange'))
   })
   await tick(page, 0)
-  await expect(headline(page)).toHaveText('Chưa rõ trạng thái')
+  await expect(headline(page)).toHaveText('Đầu ra chưa rõ')
   await expect(page.getByTestId('garden-last-confirmed')).toHaveText('Chưa có xác nhận đầu ra')
 })

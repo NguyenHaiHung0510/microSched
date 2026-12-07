@@ -51,6 +51,8 @@ export function GardenHealth({ state, dataAt, now }: { state: GardenState; dataA
     </CardHeader>
     {details && <CardContent id="garden-device-details" className="space-y-3 border-t border-border pt-3 text-sm">
       <h4 className="font-extrabold">Chẩn đoán</h4>
+      <p>Mẫu đầu ra gần nhất: {state.snapshot_received_at
+        ? <time dateTime={state.snapshot_received_at}>{instantLabel(state.snapshot_received_at)}</time> : 'Chưa có'}</p>
       <p>Báo cáo xác thực cuối: {state.last_seen_at ? instantLabel(state.last_seen_at) : 'Chưa có'}</p>
       {sample && health ? <>
         <p>Tuổi mẫu · {Number.isFinite(sampleAge) ? `${ageLabel} trước` : 'Chưa rõ'}</p>

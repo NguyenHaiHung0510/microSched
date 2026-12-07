@@ -23,6 +23,7 @@ from app.domain.migarden.wire import (
     Reservation,
     ScheduleObservation,
     Snapshot,
+    WeeklyBlock,
     WireModel,
 )
 
@@ -189,14 +190,18 @@ def week_index(at: datetime) -> int:
     return (at.weekday() * 1440 + at.hour * 60 + at.minute + HANOI.seconds // 60) % WEEK_MINUTES
 
 
+def weekly_start_minutes(block: WeeklyBlock) -> Iterable[int]:
+    hour, minute = map(int, block.start_local_time.split(":"))
+    return ((day - 1) * 1440 + hour * 60 + minute for day in block.days_of_week)
+
+
 def covers(block: Block, at: datetime) -> bool:
     if isinstance(block, OnceBlock):
         return block.start_at <= at < block.end_at
-    hour, minute = map(int, block.start_local_time.split(":"))
     index = week_index(at)
     return any(
-        (index - ((day - 1) * 1440 + hour * 60 + minute)) % WEEK_MINUTES < block.duration_minutes
-        for day in block.days_of_week
+        (index - start) % WEEK_MINUTES < block.duration_minutes
+        for start in weekly_start_minutes(block)
     )
 
 

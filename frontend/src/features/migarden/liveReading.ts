@@ -26,13 +26,13 @@ export function acceptGardenReading(previous: GardenReading | undefined, state: 
     state = {
       ...state, snapshot: matching.snapshot, snapshot_received_at: matching.snapshot_received_at,
       active_session_purpose: matching.active_session_purpose,
-      schedule_authoring: undefined, active_block: undefined,
+      schedule_authoring: undefined, active_block: undefined, active_block_ends_at: undefined, button_state: undefined,
     }
   }
   if (matching) {
     const before = (a: string | null, b: string | null) => !!b && (!a || Date.parse(a) < Date.parse(b))
     if (before(state.config.desired_saved_at, matching.config.desired_saved_at) || before(state.config.applied_confirmed_at, matching.config.applied_confirmed_at)) {
-      state = { ...state, config: matching.config, schedule_authoring: undefined, active_block: undefined }
+      state = { ...state, config: matching.config, schedule_authoring: undefined, active_block: undefined, active_block_ends_at: undefined }
     }
     for (const key of ['start_request', 'stop_request'] as const) {
       if (before(state[key]?.confirmed_at ?? null, matching[key]?.confirmed_at ?? null)) state = { ...state, [key]: matching[key] }

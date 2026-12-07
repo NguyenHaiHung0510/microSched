@@ -12,6 +12,7 @@ from sqlalchemy.ext.asyncio import AsyncSession
 from sqlalchemy.orm import aliased
 
 from app.domain.migarden.attribution import reported_session_purpose
+from app.domain.migarden.buttons import ButtonState
 from app.domain.migarden.commands import (
     STOP_PENDING,
     UNCERTAIN,
@@ -31,6 +32,7 @@ from app.domain.migarden.models import (
     WateringPurpose,
     ZoneState,
 )
+from app.domain.migarden.overview import block_end
 from app.domain.migarden.schedule import ONE_DAY, Forecast, day_start, forecast, local_day
 from app.domain.migarden.schedule_controls import (
     RECEIPT_KEY,
@@ -77,6 +79,8 @@ class StateView(WireModel):
     health: dict | None = None
     schedule_authoring: Authoring
     active_block: BlockLabel | None = Field(default=None, exclude_if=omit_none)
+    active_block_ends_at: datetime | None = Field(default=None, exclude_if=omit_none)
+    button_state: ButtonState | None = Field(default=None, exclude_if=omit_none)
 
 
 async def state(
@@ -114,6 +118,23 @@ async def state(
             connection = "stale"
         else:
             connection = "fresh"
+    block_ends_at = None
+    if (
+        active_block
+        and connection == "fresh"
+        and zone
+        and zone.boot_id
+        and zone.stop_target_boot_id == zone.boot_id
+        and zone.stop_target_epoch == zone.control_epoch
+        and zone.report_reconciliation is None
+        and snapshot
+        and config.applied
+    ):
+        at = snapshot.observed_at if snapshot.blocked_reason == BLOCK_WINDOW_ACTIVE else now
+        if at is not None:
+            end = block_end(config.applied, at)
+            if end is not None and end > now:
+                block_ends_at = end
     current_start = command_view(last_start, now) if last_start else None
     if current_start and current_start.reason == BLOCK_WINDOW_ACTIVE:
         reference = current_start.block
@@ -152,6 +173,7 @@ async def state(
         health=await latest_health(db),
         schedule_authoring=rollout.authoring(zone, now),
         active_block=active_block if connection == "fresh" else None,
+        active_block_ends_at=block_ends_at,
     )
 
 

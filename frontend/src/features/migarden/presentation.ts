@@ -29,13 +29,20 @@ export const isManualSource = (source: Source | null) => source === 'remote' || 
 const tz = 'Asia/Ho_Chi_Minh'
 const shortDate = new Intl.DateTimeFormat('vi-VN', { timeZone: tz, day: '2-digit', month: '2-digit' })
 const shortTime = new Intl.DateTimeFormat('vi-VN', { timeZone: tz, hour: '2-digit', minute: '2-digit', hourCycle: 'h23' })
+const localYear = new Intl.DateTimeFormat('vi-VN', { timeZone: tz, year: 'numeric' })
 const wallClock = new Intl.DateTimeFormat('en-CA', {
   timeZone: tz, year: 'numeric', month: '2-digit', day: '2-digit',
   hour: '2-digit', minute: '2-digit', hourCycle: 'h23',
 })
-export const dateLabel = (at: string) => shortDate.format(new Date(at))
+export const dateLabel = (at: string) => shortDate.formatToParts(new Date(at))
+  .filter(part => part.type === 'day' || part.type === 'month').map(part => part.value).join('/')
 export const timeLabel = (at: string) => shortTime.format(new Date(at))
 export const instantLabel = (at: string) => dateLabel(at) + ' · ' + timeLabel(at)
+export function blockEndLabel(at: string, now: number) {
+  const year = localYear.format(new Date(at))
+  const day = dateLabel(at) + (year === localYear.format(now) ? '' : '/' + year)
+  return timeLabel(at) + ' · ' + day
+}
 export const dayLabel = (day: string) => day.slice(8, 10) + '/' + day.slice(5, 7)
 export const duration = (seconds: number) =>
   [Math.floor(seconds / 60) ? Math.floor(seconds / 60) + ' phút' : '',
@@ -72,6 +79,18 @@ export function displayedSession(state: GardenState, received: number, now: numb
     ? Math.max(reported, Math.min(session.duration_seconds, reported + Math.floor(Math.max(0, observedAge) / 1000)))
     : reported
   return { fresh, live, elapsed }
+}
+
+export function freshButtonState(state: GardenState, serverNow: number) {
+  const buttons = state.button_state
+  const snapshot = state.snapshot
+  if (!buttons || !snapshot || state.connection !== 'fresh' || snapshot.time_quality === 'unknown' ||
+    typeof buttons.green_pressed !== 'boolean' || typeof buttons.red_pressed !== 'boolean' ||
+    buttons.snapshot_received_at !== state.snapshot_received_at || buttons.observed_at !== snapshot.observed_at) return null
+  const received = Date.parse(buttons.snapshot_received_at)
+  const observed = Date.parse(buttons.observed_at)
+  return received <= serverNow && observed <= serverNow + 5000 &&
+    serverNow - Math.min(received, observed) < OUTPUT_FRESH_MS ? buttons : null
 }
 
 const reasonLabels: Record<string, string> = {

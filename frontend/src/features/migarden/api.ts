@@ -50,6 +50,14 @@ export type Opportunity = {
   at: string; config_ref: string; source: 'schedule' | 'reservation'; duration_seconds: number
   reservation_id: number | null; reason: string | null; block: BlockLabel | null
 }
+export type OverviewOpportunity = Opportunity & { block_ends_at?: string }
+export type RecurringDay = {
+  first: OverviewOpportunity; count: number; blocked_count: number; blocked_ranges?: [number, number][]
+}
+export type OverviewOpportunities = {
+  recurring: RecurringDay[]
+  reservations: OverviewOpportunity[]
+}
 export type Bundle = { policy: Policy; schedule: Schedule }
 export type Config = Bundle & {
   zone_id: string; binding_ref: string; config_ref: string
@@ -65,6 +73,7 @@ export type ConfigView = {
   reason: string | null
   schedule_projection?: ScheduleProjection
   applied_opportunities?: Opportunity[]
+  overview_opportunities?: OverviewOpportunities
   reservation_previews?: Opportunity[]
   reservation_outcomes?: (ReservationRef & { result: string | null; reason: string | null })[]
 }
@@ -101,6 +110,9 @@ export type Forecast = {
   duration_seconds: number | null
   day_total_seconds: number | null
 }
+export type ButtonState = {
+  green_pressed: boolean; red_pressed: boolean; observed_at: string; snapshot_received_at: string
+}
 export type GardenState = {
   zone_id: string
   binding_ref: string
@@ -127,6 +139,8 @@ export type GardenState = {
   health?: Health | null
   schedule_authoring?: ScheduleAuthoring
   active_block?: BlockLabel
+  active_block_ends_at?: string
+  button_state?: ButtonState
 }
 export type Preview = {
   preview_id: string
