@@ -23,18 +23,21 @@ function TaskChip({ task, day, isDesktop, onSelect, previewDisabled, rangeGrip, 
   const [dragging, setDragging] = useState(false)
   const didDrag = useRef(false)
   const completed = task.status === 'completed'
-  const alternateOutcome = isTaskOutcome(task.status)
+  const outcome = isTaskOutcome(task.status) ? task.status : undefined
   return (
     <div
       data-testid="calendar-day-chip-task"
       data-task-id={task.id}
       data-private={task.is_private ?? false}
       data-calendar-range-active={active || undefined}
+      data-calendar-outcome={outcome}
       className={cn(
-        'pointer-events-auto group flex items-start rounded-sm border border-dashed border-input bg-card/60 text-xs font-semibold text-secondary-foreground hover:border-primary',
+        'pointer-events-auto group flex items-start rounded-sm border border-dashed border-input text-xs font-semibold hover:border-primary',
         !isDesktop && '-mx-0.5',
-        !isDesktop && alternateOutcome && 'grid grid-cols-[1.5rem_minmax(0,1fr)]',
-        task.is_private && 'border-s-2 border-s-primary bg-brand-50',
+        !isDesktop && outcome && 'grid grid-cols-[minmax(0,1fr)_auto]',
+        task.is_private && 'border-s-2 border-s-primary',
+        outcome ? 'bg-(--calendar-outcome-bg) text-card-foreground'
+          : task.is_private ? 'bg-brand-50 text-secondary-foreground' : 'bg-card/60 text-secondary-foreground',
         active && 'ring-2 ring-primary',
       )}
     >
@@ -58,6 +61,7 @@ function TaskChip({ task, day, isDesktop, onSelect, previewDisabled, rangeGrip, 
             if (event.detail === 0 || !didDrag.current) onSelect(day, event.currentTarget)
           }}
           className={cn('h-auto min-h-6 min-w-0 flex-1 flex-col items-start gap-0 rounded-sm px-0 py-0.5 text-left text-xs font-semibold sm:px-1',
+            !isDesktop && outcome && 'col-span-2 row-start-2 px-0.5',
             isDesktop && 'cursor-grab active:cursor-grabbing')}
         >
           <span className={cn('w-full leading-4', isDesktop
@@ -69,7 +73,7 @@ function TaskChip({ task, day, isDesktop, onSelect, previewDisabled, rangeGrip, 
       </TaskPreview>
       {isDesktop ? <TaskStatusToggle task={{ ...task, is_private: task.is_private ?? false }} testId="calendar-chip-task-toggle"
         className="size-6 shrink-0 rounded-sm after:inset-0" /> : null}
-      {alternateOutcome ? <span className={cn('self-center', !isDesktop && 'col-start-1 justify-self-center pb-px')}>
+      {outcome ? <span className={cn('self-center', !isDesktop && 'col-start-2 row-start-1 justify-self-end pe-0.5')}>
         <TaskOutcomeBadge status={task.status} iconOnly />
       </span> : null}
     </div>

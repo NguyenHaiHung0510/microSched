@@ -7,6 +7,7 @@ import { TaskOutcomeBadge } from '@/TaskStatusActions'
 import type { CalendarTask } from '@/calendar-scroll'
 import type { TaskRange } from '@/calendar-task-ranges'
 import { columnAtPointer, type WeekRangeSegment } from '@/calendar-ranges'
+import { isTaskOutcome } from '@/task-ui'
 import { startCalendarDrag, type CalendarGripActions } from '@/calendar-drag'
 
 /** A Task-specific item for the shared week lanes. The caller owns lane placement. */
@@ -23,15 +24,18 @@ export function CalendarTaskBand({ segment, week, lane, draggable, onOpen, range
   const bodyDay = useRef<string | null>(null)
   const dragged = useRef(false)
   const first = week[firstColumn]
+  const outcome = isTaskOutcome(task.status) ? task.status : undefined
 
   return <div data-testid="calendar-task-range" data-task-id={task.id} data-private={task.is_private}
     data-start-continues={continuesBefore} data-end-continues={continuesAfter}
     data-calendar-range-active={active || undefined}
+    data-calendar-outcome={outcome}
     style={{
       gridColumn: `${firstColumn + 1} / ${lastColumn + 2}`, gridRow: 1,
       marginBlockStart: `calc(1.75rem + ${lane} * var(--calendar-range-step))`,
     }}
-    className={cn('z-[1] mx-0.5 flex h-6 min-w-0 items-center self-start rounded-md sm:gap-0.5 border border-primary/25 bg-accent text-accent-foreground',
+    className={cn('z-[1] mx-0.5 flex h-6 min-w-0 items-center self-start rounded-md sm:gap-0.5 border border-primary/25',
+      outcome ? 'bg-(--calendar-outcome-bg) text-card-foreground' : 'bg-accent text-accent-foreground',
       continuesBefore && 'rounded-s-none border-s-0', continuesAfter && 'rounded-e-none border-e-0',
       task.is_private && 'border-s-2 border-s-primary', active && 'ring-2 ring-primary')}>
     {!continuesBefore ? <CalendarRangeGrip title={task.title} draggable={draggable} actions={rangeGrip}
@@ -55,7 +59,7 @@ export function CalendarTaskBand({ segment, week, lane, draggable, onOpen, range
         if (dragged.current && event.detail !== 0) { dragged.current = false; return }
         onOpen(task, event.currentTarget)
       }}>
-      {task.is_private ? <LockKeyhole aria-label="Riêng tư" className="size-3 shrink-0" /> : null}
+      {task.is_private ? <LockKeyhole aria-label="Riêng tư" className="size-3 shrink-0 text-primary" /> : null}
       {continuesBefore ? <span aria-label="Tiếp từ ngày trước">‹</span> : null}
       <span className="min-w-0 truncate">{task.title}</span>
       {continuesAfter ? <span aria-label="Còn tiếp">›</span> : null}
