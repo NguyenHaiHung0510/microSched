@@ -629,6 +629,11 @@ export function DayDetailDialog({
                           onClick={event => onRequestMove({ kind: 'annotation', item: annotation, grabbedDay: day }, event.currentTarget)}>
                           <Calendar aria-hidden="true" />Chuyển ngày
                         </Button> : null}
+                        {onRequestMove ? <Button type="button" variant="outline" className="mt-2 ms-2 min-h-11"
+                          data-testid="calendar-annotation-range" aria-label={`Chỉnh khoảng ngày · ${annotation.label}`}
+                          onClick={event => onRequestMove({ kind: 'annotation', item: annotation, grabbedDay: day, intent: 'range' }, event.currentTarget)}>
+                          Chỉnh khoảng ngày
+                        </Button> : null}
                       </div>
                       <div className="flex shrink-0 gap-1">
                         <ReminderButton kind="annotation" sourceId={annotation.id} compact />

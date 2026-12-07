@@ -1,10 +1,10 @@
-import type { Page } from '@playwright/test'
+import type { Locator, Page } from '@playwright/test'
 import { expect, test } from './fixtures/tasks'
 
 const day = new Date(Date.now() + 7 * 3600000).toISOString().slice(0, 10)
 const addDays = (value: string, delta: number) => new Date(Date.parse(value + 'T00:00:00Z') + delta * 86400000).toISOString().slice(0, 10)
 const range = { id: '019a0e2e-0000-7000-8001-000000000099', starts_on: day.slice(0, 8) + '26', ends_on: day.slice(0, 8) + '28',
-  label: 'Dấu khoảng synthetic', note_md: null, color: 'rose', is_private: false, created_at: null, updated_at: null }
+  label: 'Dấu khoảng synthetic', note_md: null as string | null, color: 'rose', is_private: false, created_at: null, updated_at: null }
 
 function holdResponse() {
   let resolve!: () => void
@@ -43,7 +43,8 @@ async function calendar(page: Page, annotation = range) {
       await state.beforeWrite
       if (state.loseNext) { state.loseNext = false; return route.abort('failed') }
       if (state.rejectNext) { state.rejectNext = false; return route.fulfill({ status: 422, json: { detail: 'Ngày chưa hợp lệ trong phép thử.' } }) }
-      const { expected_schedule: expected, starts_on, ends_on } = request.postDataJSON()
+      const { expected_schedule: expected, starts_on, ends_on, ...otherFields } = request.postDataJSON()
+      if (Object.keys(otherFields).length) return route.fulfill({ status: 422, json: { detail: 'Chỉ gửi ngày và điều kiện lịch.' } })
       if (!expected || ['starts_on', 'ends_on', 'is_private', 'updated_at'].some(key =>
         expected[key] !== state.annotation[key as keyof typeof state.annotation])) {
         return route.fulfill({ status: 409, json: { detail: 'Dấu ngày đã thay đổi.' },
@@ -89,7 +90,7 @@ test('tap and keyboard move datetime Task and undo the full schedule', async ({ 
   Object.assign(task, { title: longTitle, due_precision: 'datetime', due_on: null, due_at: day + 'T23:30:45.123+07:00' })
   const original = task.due_at!
   await calendar(page)
-  await cell(page, day).click()
+  await cell(page, day).getByTestId('calendar-day-number').click()
   const dayDetail = page.getByTestId('calendar-day-dialog')
   await expect(dayDetail.getByTestId('calendar-day-task')).toHaveCount(2)
   await expect(dayDetail.getByTestId('calendar-day-overdue-task')).toHaveCount(1)
@@ -135,7 +136,7 @@ test('tap and keyboard move datetime Task and undo the full schedule', async ({ 
   await expect(dialog).toBeHidden()
   expect(taskApi.count('PATCH', '/api/tasks/' + task.id + '/schedule')).toBe(patchesBeforeCancel)
   expect(task.due_at).toBe(original)
-  await cell(page, day).click()
+  await cell(page, day).getByTestId('calendar-day-number').click()
   await move.click()
   await expect(dialog).toBeVisible()
   await dialog.getByLabel('Ngày mới').fill(addDays(day, 3))
@@ -489,4 +490,182 @@ test('locking private removes an acknowledged annotation and its Undo from an op
   await expect(undo).toHaveCount(0)
   await expect(page.getByText(label, { exact: true })).toHaveCount(0)
   expect(state.writes).toBe(1)
+})
+
+async function startGripDrag(page: Page, grip: Locator, target: Locator) {
+  await target.scrollIntoViewIfNeeded()
+  await grip.scrollIntoViewIfNeeded()
+  const source = (await grip.boundingBox())!
+  const destination = (await target.boundingBox())!
+  const x = destination.x + destination.width / 2
+  const y = destination.y + 13
+  await page.mouse.move(source.x + source.width / 2, source.y + source.height / 2)
+  await page.mouse.down()
+  await page.mouse.move(source.x + source.width / 2 + 7, source.y + source.height / 2, { steps: 4 })
+  await page.mouse.move(x, y, { steps: 10 })
+  await page.mouse.move(x, y + 2)
+}
+
+test('K1 previews exact dates across months and preserves both annotation extensions while the first write is pending', async ({ page, taskApi, isMobile }, testInfo) => {
+  test.skip(isMobile, 'Mobile uses the range picker')
+  taskApi.tasks = []
+  const date = day.slice(0, 8) + '01'
+  const early = addDays(date, -2)
+  const late = addDays(date, 3)
+  const item = { ...range, starts_on: date, ends_on: date, note_md: 'Ghi chú synthetic' }
+  const state = await calendar(page, item)
+  const grip = page.locator('[data-annotation-range-id="' + item.id + '"]').getByTestId('calendar-range-grip')
+  await expect(grip).toHaveCount(1)
+  await expect(grip.locator('svg.lucide-arrow-left-right')).toHaveCount(1)
+  const unlockWrite = holdResponse()
+  state.beforeWrite = unlockWrite.promise
+
+  const initialHeight = (await cell(page, date).boundingBox())!.height
+  await page.keyboard.down('Control')
+  try {
+    await startGripDrag(page, grip, cell(page, early))
+    await expect(cell(page, early)).toHaveAttribute('data-calendar-drop-target', 'true')
+    await expect(cell(page, early)).toHaveAttribute('data-calendar-range-preview', 'extension')
+    await expect(cell(page, addDays(date, -1))).toHaveAttribute('data-calendar-range-preview', 'extension')
+    await expect(cell(page, date)).toHaveAttribute('data-calendar-range-preview', 'original')
+    await expect(cell(page, addDays(date, 1))).not.toHaveAttribute('data-calendar-range-preview')
+    expect((await cell(page, date).boundingBox())!.height).toBe(initialHeight)
+    await page.screenshot({ path: testInfo.outputPath('k1-preview-across-month.png') })
+    await page.mouse.up()
+    await expect.poll(() => state.writes).toBe(1)
+    expect(state.annotation.starts_on).toBe(date)
+    await startGripDrag(page, grip, cell(page, late))
+    await expect(cell(page, early)).toHaveAttribute('data-calendar-range-preview', 'original')
+    await expect(cell(page, late)).toHaveAttribute('data-calendar-drop-target', 'true')
+    await page.mouse.up()
+    expect(state.writes).toBe(1)
+  } finally {
+    await page.mouse.up()
+    await page.keyboard.up('Control')
+    unlockWrite.resolve()
+  }
+
+  await expect.poll(() => state.writes).toBe(2)
+  await expect.poll(() => state.annotation).toMatchObject({ ...item, starts_on: early, ends_on: late, updated_at: expect.any(String) })
+  await expect(grip).toHaveCount(1)
+  await expect(page.getByTestId('calendar-day-annotation').filter({ hasText: item.label }).first()).toHaveAttribute('data-first-day', early)
+  await expect(page.locator('[data-calendar-range-preview]')).toHaveCount(0)
+  await expect(page.locator('[data-sonner-toast]')).toHaveCount(0)
+  await expect(page.getByTestId('outbox-indicator')).toHaveCount(1)
+
+  await startGripDrag(page, grip, cell(page, date))
+  await expect(cell(page, date)).toHaveAttribute('data-calendar-drop-target', 'true')
+  await page.mouse.up()
+  expect(state.writes).toBe(2)
+  await startGripDrag(page, grip, cell(page, addDays(date, -3)))
+  await page.keyboard.press('Escape')
+  await page.mouse.up()
+  await expect(page.locator('[data-calendar-range-preview]')).toHaveCount(0)
+  expect(state.writes).toBe(2)
+  await expect(page.getByTestId('calendar-move-dialog')).toHaveCount(0)
+
+  await startGripDrag(page, grip, cell(page, date))
+  await page.mouse.move(24, 40, { steps: 8 })
+  await page.mouse.up()
+  await expect(page.locator('[data-calendar-range-preview]')).toHaveCount(0)
+  expect(state.writes).toBe(2)
+})
+
+test('K1 annotation picker shortens a range and the direct action stays reachable from the body', async ({ page, taskApi, isMobile }, testInfo) => {
+  taskApi.tasks = []
+  const item = { ...range, starts_on: day, ends_on: addDays(day, 2), note_md: 'Ghi chú chọn ngày synthetic' }
+  const state = await calendar(page, item)
+  const grip = page.locator('[data-annotation-range-id="' + item.id + '"]').getByTestId('calendar-range-grip')
+  await expect(grip).toHaveAccessibleName('Chỉnh khoảng ngày · ' + item.label)
+  if (isMobile) await grip.tap()
+  else await grip.press('Enter')
+  const picker = page.getByTestId('calendar-move-dialog')
+  await expect(picker.getByRole('heading', { name: 'Chỉnh khoảng ngày' })).toBeVisible()
+  const save = picker.getByRole('button', { name: 'Lưu khoảng ngày' })
+  await expect(save).toBeDisabled()
+  await picker.getByLabel('Ngày kết thúc').fill(addDays(day, -1))
+  await expect(save).toBeDisabled()
+  await expect(picker.getByRole('alert')).toContainText('Ngày bắt đầu')
+  await picker.getByLabel('Ngày kết thúc').fill(day)
+  if (isMobile) await page.screenshot({ path: testInfo.outputPath('k1-mobile-date-picker.png') })
+  await save.click()
+  await expect(picker).toBeHidden()
+  expect(state.writes).toBe(1)
+  expect(state.annotation).toMatchObject({ ...item, ends_on: day, updated_at: expect.any(String) })
+
+  await page.locator('[data-testid="calendar-day-annotation"][data-first-day="' + day + '"]').click()
+  const detail = page.getByTestId('calendar-day-dialog')
+  await expect(detail.getByTestId('calendar-annotation-detail')).toContainText(item.label)
+  await detail.getByTestId('calendar-annotation-range').click()
+  await expect(picker.getByLabel('Ngày bắt đầu')).toHaveValue(day)
+  await expect(picker.getByLabel('Ngày kết thúc')).toHaveValue(day)
+  await picker.getByRole('button', { name: 'Huỷ', exact: true }).click()
+  await expect(picker).toBeHidden()
+  expect(state.writes).toBe(1)
+})
+
+test('K1 cancels private drag preview on lock without sending a schedule write', async ({ page, taskApi, isMobile }) => {
+  test.skip(isMobile, 'Desktop native drag')
+  taskApi.tasks = []
+  const item = { ...range, starts_on: day, ends_on: day, is_private: true }
+  const state = await calendar(page, item)
+  const grip = page.locator('[data-annotation-range-id="' + item.id + '"]').getByTestId('calendar-range-grip')
+  await startGripDrag(page, grip, cell(page, addDays(day, 1)))
+  await expect(cell(page, day)).toHaveAttribute('data-calendar-range-preview', 'original')
+  await page.getByTestId('private-lock-now').evaluate(button => (button as HTMLButtonElement).click())
+  await expect(grip).toHaveCount(0)
+  await expect(page.locator('[data-calendar-range-preview]')).toHaveCount(0)
+  await page.mouse.up()
+  expect(state.writes).toBe(0)
+})
+
+test('K1 autoscrolls the calendar and drops on the cell under the pointer after scrolling', async ({ page, taskApi, isMobile }) => {
+  test.skip(isMobile, 'Desktop native drag')
+  taskApi.tasks = []
+  const item = { ...range, starts_on: day, ends_on: day }
+  const state = await calendar(page, item)
+  const scroll = page.getByTestId('calendar-scroll-container')
+  const grip = page.locator('[data-annotation-range-id="' + item.id + '"]').getByTestId('calendar-range-grip')
+  await startGripDrag(page, grip, cell(page, day))
+  try {
+    const scrollBox = (await scroll.boundingBox())!
+    const viewport = page.viewportSize()!
+    const bottom = Math.min(scrollBox.y + scrollBox.height, viewport.height)
+    const x = scrollBox.x + scrollBox.width * 0.36
+    const initialScroll = await scroll.evaluate(element => element.scrollTop)
+    await page.mouse.move(x, bottom - 9, { steps: 6 })
+    await page.mouse.move(x + 1, bottom - 9)
+    await expect.poll(() => scroll.evaluate(element => element.scrollTop)).toBeGreaterThan(initialScroll + 100)
+    const middleY = Math.round((scrollBox.y + bottom) / 2)
+    await page.mouse.move(x, middleY)
+    await page.mouse.move(x + 1, middleY)
+    // Scrolling can stop with a month label at the viewport midpoint. Use an actual visible date there.
+    const target = await scroll.evaluate((element, { x, origin }) => {
+      const rect = element.getBoundingClientRect()
+      const bottom = Math.min(rect.bottom, innerHeight)
+      const centerY = (rect.top + bottom) / 2
+      const targets = Array.from(element.querySelectorAll<HTMLElement>('[data-testid="calendar-day-cell"]'))
+        .flatMap(cell => {
+          const box = cell.getBoundingClientRect()
+          const day = cell.dataset.day
+          const y = box.top + box.height / 2
+          return day && day > origin && box.left <= x && x < box.right && rect.top + 48 < y && y < bottom - 48
+            ? [{ day, y }] : []
+        })
+      return targets.sort((a, b) => Math.abs(a.y - centerY) - Math.abs(b.y - centerY))[0]
+    }, { x, origin: day })
+    expect(target).toBeTruthy()
+    await page.mouse.move(x, target.y, { steps: 6 })
+    await page.mouse.move(x + 1, target.y)
+    const date = await page.evaluate(({ x, y }) => document.elementFromPoint(x, y)?.closest('[data-day]')?.getAttribute('data-day'), { x: x + 1, y: target.y })
+    expect(date).toBe(target.day)
+    await expect(cell(page, target.day)).toHaveAttribute('data-calendar-drop-target', 'true')
+    await expect(cell(page, target.day)).toHaveAttribute('data-calendar-range-preview', 'extension')
+    await page.mouse.up()
+    await expect.poll(() => state.annotation.ends_on).toBe(date)
+    expect(state.annotation.starts_on).toBe(day)
+    expect(state.writes).toBe(1)
+  } finally {
+    await page.mouse.up()
+  }
 })

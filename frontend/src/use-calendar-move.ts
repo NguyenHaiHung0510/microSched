@@ -2,7 +2,7 @@ import { type QueryClient, useQueryClient } from '@tanstack/react-query'
 import { useSyncExternalStore } from 'react'
 import {
   assertCalendarMoveAccess, executeCalendarMove, planCalendarMove, reconcileCalendarMove,
-  taskDuplicateHasOutboxWork, taskMoveHasOutboxWork, type CalendarMoveTarget,
+  taskDuplicateHasOutboxWork, taskMoveHasOutboxWork, type CalendarMoveDestination, type CalendarMoveTarget,
 } from '@/calendar-move'
 import { createCalendarMoveQueue } from '@/calendar-move-queue'
 import { registerInSessionDraft } from '@/draft-baselines'
@@ -86,19 +86,28 @@ export function useCalendarMove() {
     confirm: queue.confirm,
     dismiss: queue.dismiss,
     pending: queue.pending(),
+    observeCalendarItem: queue.observeCalendarItem,
     notices: queue.notices(),
     reportFailure(error: Error) {
       queue.reportFailure(error, getSnapshot().context.principal)
     },
-    async move(target: CalendarMoveTarget, day: string, { allowPublicOffline = false, reportToOutbox = false } = {}) {
+    extensionRange(target: CalendarMoveTarget) {
+      const operation = planCalendarMove({ ...target, intent: 'extend' }, target.grabbedDay)
+      return queue.extensionRange(operation, getSnapshot().context.principal)
+    },
+    async move(target: CalendarMoveTarget, destination: CalendarMoveDestination, { allowPublicOffline = false, reportToOutbox = false } = {}) {
       let principal: string
       let operation: ReturnType<typeof planCalendarMove>
       try {
         principal = assertCalendarMoveAccess(target.item.is_private, undefined, allowPublicOffline)
         const copyId = target.kind === 'task' && target.intent === 'copy' ? uuidv7() : undefined
-        operation = planCalendarMove(target, day, copyId)
+        operation = planCalendarMove(target, destination, copyId)
       } catch (error) {
         if (!reportToOutbox) throw error
+        if (target.intent === 'extend') {
+          queue.reportFailure(Error('Không thể kéo giãn khoảng ngày. Kiểm tra kết nối và quyền hiện tại.'), getSnapshot().context.principal)
+          return
+        }
         queue.reportFailure(error, getSnapshot().context.principal)
         return
       }

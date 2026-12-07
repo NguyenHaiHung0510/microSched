@@ -341,7 +341,7 @@ async function ackPanel(page: Page, info: import('@playwright/test').TestInfo, s
 async function moveTwice(page: Page, taskApi: TaskApiState, taskId: string) {
   for (let offset = 1; offset <= 2; offset++) {
     const before = { ...taskApi.tasks.find(task => task.id === taskId)! }
-    await page.locator(`[data-testid="calendar-day-cell"][data-day="${today(offset - 1)}"]`).first().click()
+    await page.locator(`[data-testid="calendar-day-cell"][data-day="${today(offset - 1)}"]`).first().getByTestId('calendar-day-number').click()
     const row = page.getByTestId('calendar-day-dialog').locator(`[data-task-id="${taskId}"]`)
     await row.getByTestId('calendar-task-move').click()
     const move = page.getByTestId('calendar-move-dialog')
@@ -499,7 +499,7 @@ test('B3-1 required canonical failure retains reconciliation barrier', async ({ 
     const cell = page.locator(`[data-testid="calendar-day-cell"][data-day="${today()}"]`).first()
     const day = page.getByTestId('calendar-day-dialog')
     const row = day.locator(`[data-task-id="${task.id}"]`)
-    await cell.click()
+    await cell.getByTestId('calendar-day-number').click()
     await row.getByTestId('calendar-day-task-edit-trigger').click()
     const editor = page.getByRole('dialog', { name: `Sửa · ${task.title}`, exact: true })
     await editor.getByTestId('task-item-delete').click()
@@ -531,7 +531,7 @@ test('B3-1 required canonical failure retains reconciliation barrier', async ({ 
       await expect(panel.getByText('Đã gửi hết', { exact: true })).toHaveCount(0)
     })
     await page.keyboard.press('Escape')
-    await cell.click()
+    await cell.getByTestId('calendar-day-number').click()
     await row.getByTestId('calendar-task-move').click()
     const move = page.getByTestId('calendar-move-dialog')
     await move.getByLabel('Ngày mới').fill(today(1))

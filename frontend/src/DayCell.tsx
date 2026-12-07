@@ -1,40 +1,55 @@
 import { useRef, useState } from 'react'
 import { LockKeyhole } from 'lucide-react'
 
-import { startCalendarDrag } from '@/calendar-drag'
+import { startCalendarDrag, type CalendarGripActions } from '@/calendar-drag'
+import { CalendarRangeGrip } from '@/CalendarRangeGrip'
 import { formatVietnamTime, sourceColorToken, sourceTone, type CalendarEvent } from '@/calendar-ui'
 import { formatFullVietnameseDate, mergeDayChips, type TaskSummary } from '@/calendar-scroll'
 import { Button } from '@/components/ui/button'
 import { cn } from '@/lib/utils'
 import { TaskPreview } from '@/TaskPreview'
 import { TaskOutcomeBadge, TaskStatusToggle } from '@/TaskStatusActions'
+import { isTaskOutcome } from '@/task-ui'
 
-function TaskChip({ task, day, onSelect, previewDisabled }: {
+function TaskChip({ task, day, isDesktop, onSelect, previewDisabled, rangeGrip, active }: {
   task: TaskSummary
   day: string
   onSelect: (day: string, opener: HTMLElement) => void
+  isDesktop: boolean
   previewDisabled: boolean
+  rangeGrip: CalendarGripActions
+  active: boolean
 }) {
   const [dragging, setDragging] = useState(false)
   const didDrag = useRef(false)
   const completed = task.status === 'completed'
+  const outcome = isTaskOutcome(task.status) ? task.status : undefined
   return (
     <div
       data-testid="calendar-day-chip-task"
       data-task-id={task.id}
       data-private={task.is_private ?? false}
+      data-calendar-range-active={active || undefined}
+      data-calendar-outcome={outcome}
       className={cn(
-        'pointer-events-auto group flex items-start rounded-sm border border-dashed border-input bg-card/60 text-xs font-semibold text-secondary-foreground hover:border-primary',
-        task.is_private && 'border-s-2 border-s-primary bg-brand-50',
+        'pointer-events-auto group flex items-start rounded-sm border border-dashed border-input text-xs font-semibold hover:border-primary',
+        !isDesktop && '-mx-0.5',
+        !isDesktop && outcome && 'grid grid-cols-[minmax(0,1fr)_auto]',
+        task.is_private && 'border-s-2 border-s-primary',
+        outcome ? 'bg-(--calendar-outcome-bg) text-card-foreground'
+          : task.is_private ? 'bg-brand-50 text-secondary-foreground' : 'bg-card/60 text-secondary-foreground',
+        active && 'ring-2 ring-primary',
       )}
     >
-      <TaskPreview task={task} disabled={previewDisabled || dragging}>
+      <CalendarRangeGrip title={task.title} draggable={isDesktop} actions={rangeGrip}
+        source={{ itemKind: 'task', id: task.id, day }} />
+      <TaskPreview task={task} disabled={!isDesktop || previewDisabled || dragging}>
         <Button
           type="button"
           variant="ghost"
           data-testid="calendar-task-title"
           aria-label={`Mở chi tiết ${task.title}`}
-          draggable
+          draggable={isDesktop}
           onPointerDown={() => { didDrag.current = false }}
           onDragStart={event => {
             didDrag.current = true
@@ -45,24 +60,29 @@ function TaskChip({ task, day, onSelect, previewDisabled }: {
           onClick={event => {
             if (event.detail === 0 || !didDrag.current) onSelect(day, event.currentTarget)
           }}
-          className="h-auto min-h-6 min-w-0 flex-1 cursor-grab flex-col items-start gap-0 rounded-sm px-1 py-0.5 text-left text-xs font-semibold active:cursor-grabbing"
+          className={cn('h-auto min-h-6 min-w-0 flex-1 flex-col items-start gap-0 rounded-sm px-0 py-0.5 text-left text-xs font-semibold sm:px-1',
+            !isDesktop && outcome && 'col-span-2 row-start-2 px-0.5',
+            isDesktop && 'cursor-grab active:cursor-grabbing')}
         >
-          <span className={cn('line-clamp-2 w-full whitespace-normal leading-4 [overflow-wrap:anywhere]', completed && 'line-through')}>
+          <span className={cn('w-full leading-4', isDesktop
+            ? 'line-clamp-2 whitespace-normal [overflow-wrap:anywhere]' : 'truncate', completed && 'line-through')}>
             {task.is_private ? <LockKeyhole aria-label="Riêng tư" role="img" className="mr-1 inline size-3 text-primary" /> : null}
             {task.title}
           </span>
         </Button>
       </TaskPreview>
-      <TaskStatusToggle task={{...task,is_private:task.is_private ?? false}} testId="calendar-chip-task-toggle"
-        className="size-6 shrink-0 rounded-sm after:inset-0" />
-      <TaskOutcomeBadge status={task.status} compact />
+      {isDesktop ? <TaskStatusToggle task={{ ...task, is_private: task.is_private ?? false }} testId="calendar-chip-task-toggle"
+        className="size-6 shrink-0 rounded-sm after:inset-0" /> : null}
+      {outcome ? <span className={cn('self-center', !isDesktop && 'col-start-2 row-start-1 justify-self-end pe-0.5')}>
+        <TaskOutcomeBadge status={task.status} iconOnly />
+      </span> : null}
     </div>
   )
 }
 
 export function DayCell({
   day, column, isToday, isDesktop, isDragOver, events, tasks, chipLimit, rangeLanes, rangeOverflow, taskRangeOverflow,
-  sourceColorOf, onSelect, previewDisabled,
+  sourceColorOf, onSelect, previewDisabled, rangeGrip, activeTaskId, rangePreview,
 }: {
   day: string
   column: number
@@ -78,6 +98,9 @@ export function DayCell({
   sourceColorOf: (sourceId: string) => string | null
   onSelect: (day: string, opener: HTMLElement) => void
   previewDisabled: boolean
+  rangeGrip: CalendarGripActions
+  activeTaskId?: string
+  rangePreview?: 'original' | 'extension'
 }) {
   const merged = mergeDayChips(events, tasks, chipLimit)
   const dateLabel = formatFullVietnameseDate(day)
@@ -86,11 +109,15 @@ export function DayCell({
     <div
       data-testid="calendar-day-cell"
       data-day={day}
+      data-calendar-drop-target={isDragOver || undefined}
+      data-calendar-range-preview={rangePreview}
       style={{ gridColumn: column + 1, gridRow: 1 }}
       className={cn(
         'relative min-h-16 min-w-0 rounded-lg border p-1 sm:min-h-24 md:min-h-28',
         isToday ? 'border-primary bg-accent' : 'border-transparent',
-        isDragOver && 'border-primary bg-primary/10 ring-2 ring-primary/30',
+        rangePreview === 'original' && 'bg-primary/15',
+        rangePreview === 'extension' && 'bg-primary/5',
+        isDragOver && 'border-primary bg-primary/10 ring-2 ring-primary/40 ring-inset',
       )}
     >
       <Button
@@ -100,12 +127,14 @@ export function DayCell({
         aria-current={isToday ? 'date' : undefined}
         variant="ghost"
         onClick={event => onSelect(day, event.currentTarget)}
-        className="absolute inset-0 h-full w-full rounded-lg"
-      />
-      <div className="pointer-events-none relative flex flex-col gap-0.5">
-        <span className={cn('h-5 text-sm leading-5 font-bold', isToday && 'text-accent-foreground')}>
+        className="absolute inset-0 h-full w-full items-start justify-start rounded-lg border-0 p-1"
+      >
+        <span data-testid="calendar-day-number" className={cn('text-sm leading-5 font-bold', isToday && 'text-accent-foreground')}>
           {Number(day.slice(8, 10))}
         </span>
+      </Button>
+      <div className="pointer-events-none relative flex flex-col gap-0.5">
+        <div aria-hidden="true" className="h-5" />
         {rangeLanes > 0 ? <div aria-hidden="true" style={{ blockSize: `calc(${rangeLanes} * var(--calendar-range-step))` }} /> : null}
         <div
           className="flex min-w-0 flex-col gap-0.5"
@@ -150,31 +179,9 @@ export function DayCell({
               )
             }
             const task = chip.task
-            return isDesktop ? (
-              <TaskChip key={task.id} task={task} day={day} onSelect={onSelect}
-                previewDisabled={previewDisabled} />
-            ) : (
-              <Button
-                type="button"
-                variant="ghost"
-                data-testid="calendar-day-chip-task"
-                data-task-id={task.id}
-                data-private={task.is_private ?? false}
-                key={task.id}
-                onClick={event => onSelect(day, event.currentTarget)}
-                aria-label={`Mở chi tiết ${task.title}`}
-                className={cn(
-                  'pointer-events-auto block h-auto min-h-6 w-full min-w-0 rounded-sm border border-dashed border-input px-1 py-px text-left text-xs font-semibold text-secondary-foreground',
-                  task.is_private && 'border-s-2 border-s-primary bg-brand-50',
-                )}
-              >
-                <span className={cn('block truncate', task.status === 'completed' && 'line-through')}>
-                  {task.is_private ? <LockKeyhole aria-label="Riêng tư" role="img" className="mr-1 inline size-3 text-primary" /> : null}
-                  {task.title}
-                </span>
-                <TaskOutcomeBadge status={task.status} compact />
-              </Button>
-            )
+            return <TaskChip key={task.id} task={task} day={day} isDesktop={isDesktop} onSelect={onSelect}
+              previewDisabled={previewDisabled}
+              rangeGrip={rangeGrip} active={activeTaskId === task.id} />
           })}
           {merged.overflow > 0 ? (
             <span data-testid="calendar-day-overflow" className="px-1 text-xs font-semibold text-muted-foreground">

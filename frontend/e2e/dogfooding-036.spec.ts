@@ -802,7 +802,7 @@ test.describe('Task 036 Dogfooding UI/UX verification', () => {
     // Click on today's cell to open DayDetailDialog
     const todayCell = page.locator(`[data-testid="calendar-day-cell"][data-day="${today}"]`)
     await expect(todayCell).toBeVisible()
-    await todayCell.click()
+    await todayCell.getByTestId('calendar-day-number').click()
 
     const dayDialog = page.getByTestId('calendar-day-dialog')
     await expect(dayDialog).toBeVisible()
@@ -866,7 +866,7 @@ test.describe('Task 036 Dogfooding UI/UX verification', () => {
     await expect(dayDialog).toBeHidden()
 
     // Reopen DayDetailDialog and task edit to verify exact count and state persisted from server
-    await todayCell.click()
+    await todayCell.getByTestId('calendar-day-number').click()
     await expect(dayDialog).toBeVisible()
     await dayTask.getByTestId('calendar-day-task-edit-trigger').click()
     await expect(taskEditDialog).toBeVisible()
@@ -1419,7 +1419,7 @@ test.describe('Task 036 Dogfooding UI/UX verification', () => {
    const today = new Date(Date.now() + 7 * 3_600_000).toISOString().slice(0, 10)
    const todayCell = page.locator(`[data-testid="calendar-day-cell"][data-day="${today}"]`)
     await expect(todayCell).toBeVisible()
-    await todayCell.click()
+    await todayCell.getByTestId('calendar-day-number').click()
     const dayDialog = page.getByTestId('calendar-day-dialog')
     await expect(dayDialog).toBeVisible()
     const calDialogPath = path.join(screenshotDir, `${projectName}-calendar-day-dialog.png`)

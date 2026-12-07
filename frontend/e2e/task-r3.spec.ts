@@ -434,17 +434,18 @@ test('Ctrl pressed after native dragstart copies a cross-day band without changi
   await expect(panel.getByRole('button',{name:'Hoàn tác',exact:true})).toHaveCount(0)
 })
 
-test('desktop endpoint drags resize only that side and keep the timed end precision', async ({ page, taskApi, isMobile }) => {
+test('one desktop K1 grip grows a timed Task on both sides without changing its clock', async ({ page, taskApi, isMobile }) => {
   test.skip(isMobile, 'Mobile uses the in-dialog endpoint controls')
   const task = taskApi.tasks[0]
   taskApi.tasks = [task]
   const end = next(2)+'T00:00:05.123456+07:00'
-  Object.assign(task,{title:'Hai đầu khoảng',status:'open',starts_on:day,due_precision:'datetime',due_on:null,due_at:end})
+  Object.assign(task,{title:'Hai đầu khoảng',status:'open',starts_on:null,due_precision:'datetime',due_on:null,due_at:end})
   await openCalendar(page)
   const band = page.locator(`[data-testid="calendar-task-range"][data-task-id="${task.id}"]`)
-  const startHandle = band.getByRole('button',{name:'Chỉnh ngày bắt đầu của '+task.title})
-  const endHandle = band.getByRole('button',{name:'Chỉnh ngày kết thúc của '+task.title})
-  await startHandle.dragTo(cell(page,next(-1)))
+  const oneDay = page.locator('[data-testid="calendar-day-chip-task"][data-task-id="' + task.id + '"]')
+  const grip = band.getByTestId('calendar-range-grip')
+  await expect(oneDay.getByTestId('calendar-range-grip')).toHaveAccessibleName('Chỉnh khoảng ngày · ' + task.title)
+  await oneDay.getByTestId('calendar-range-grip').dragTo(cell(page,next(-1)))
   await expect.poll(() => task.starts_on).toBe(next(-1))
   expect(task.due_at).toBe(end)
   await page.getByTestId('outbox-trigger').click()
@@ -453,10 +454,142 @@ test('desktop endpoint drags resize only that side and keep the timed end precis
   await page.keyboard.press('Escape')
   await expect(panel).toBeHidden()
 
-  await endHandle.dragTo(cell(page,next(3)))
+  await expect(grip).toHaveCount(1)
+  await grip.dragTo(cell(page,next(3)))
   await expect.poll(() => task.version).toBe(3)
   expect(task.starts_on).toBe(next(-1))
   expect(task.due_at).toBe(next(2)+'T17:00:05.123456Z')
   expect(taskApi.taskScheduleAttempts.map(body => body.expected_version)).toEqual([1,2])
   expect(taskApi.tasks).toHaveLength(1)
+})
+
+test('K1 Task picker works by touch or keyboard and shortens to one timed day with one write', async ({ page, taskApi, isMobile }) => {
+  const task = taskApi.tasks[0]
+  taskApi.tasks = [task]
+  Object.assign(task, {
+    title: 'Task hẹn giờ synthetic', status: 'open', starts_on: day,
+    due_precision: 'datetime', due_on: null, due_at: next(2) + 'T08:01:12.123456+07:00',
+  })
+  await openCalendar(page)
+  const grip = page.getByRole('button', { name: 'Chỉnh khoảng ngày · ' + task.title })
+  if (isMobile) await grip.tap()
+  else await grip.press('Enter')
+  const picker = page.getByTestId('calendar-move-dialog')
+  await expect(picker.getByLabel('Ngày bắt đầu')).toHaveValue(day)
+  await expect(picker.getByLabel('Ngày kết thúc')).toHaveValue(next(2))
+  await picker.getByLabel('Ngày bắt đầu').fill(next(1))
+  await picker.getByLabel('Ngày kết thúc').fill(next(1))
+  await picker.getByRole('button', { name: 'Lưu khoảng ngày' }).click()
+  await expect(picker).toBeHidden()
+  await expect.poll(() => task.version).toBe(2)
+  expect(task).toMatchObject({ starts_on: null, due_precision: 'datetime', due_on: null, due_at: next(1) + 'T01:01:12.123456Z' })
+  expect(taskApi.taskScheduleAttempts).toHaveLength(1)
+  expect(taskApi.taskScheduleAttempts[0]).toMatchObject({ expected_version: 1 })
+  await expect(cell(page, next(1)).getByTestId('calendar-range-grip')).toBeVisible()
+})
+
+function contrastRatio(first: number[], second: number[]) {
+  const luminance = (color: number[]) => color.map(channel => {
+    const s = channel / 255
+    return s <= 0.04045 ? s / 12.92 : ((s + 0.055) / 1.055) ** 2.4
+  }).reduce((sum, channel, index) => sum + channel * [0.2126, 0.7152, 0.0722][index], 0)
+  const [dark, light] = [luminance(first), luminance(second)].sort((a, b) => a - b)
+  return (light + 0.05) / (dark + 0.05)
+}
+
+test('K1 grid gives alternate outcomes a full tint, distinct icons and room for the title', async ({ page, taskApi, isMobile }, testInfo) => {
+  const template = taskApi.tasks[0]
+  const monday = (8 - new Date(day + 'T00:00:00Z').getUTCDay()) % 7
+  const outcomes = [
+    ['skipped', 'Không thực hiện', 'circle-minus', 'Việc bỏ qua'],
+    ['partial', 'Hoàn thành một phần', 'contrast', 'Việc làm một phần'],
+    ['unsatisfactory', 'Kết quả chưa đạt', 'circle-alert', 'Việc chưa đạt'],
+  ] as const
+  const tasks = outcomes.flatMap(([status, label, icon, title], index) => [false, true].map(band => ({
+    task: {
+      ...template, id: uuidv7(), status, title: title + ' · ' + 'ChuỗiDài'.repeat(10),
+      is_private: band && status === 'unsatisfactory',
+      starts_on: band ? next(monday + index * 2) : null,
+      due_on: next(monday + index * 2 + (band && status === 'unsatisfactory' ? 3 : 1)),
+      due_precision: 'date' as const, due_at: null,
+    }, label, icon, band,
+  })))
+  taskApi.tasks = tasks.map(({ task }) => task)
+  await openCalendar(page)
+  const filter = page.getByTestId('calendar-show-task-outcomes')
+  await expect(filter).toHaveAttribute('aria-pressed', 'true')
+  const appearances = []
+  for (const { task, label, icon, band } of tasks) {
+    const tile = page.locator('[data-task-id="' + task.id + '"]')
+      .and(page.getByTestId(band ? 'calendar-task-range' : 'calendar-day-chip-task'))
+    const mark = tile.first().getByRole('img', { name: label, exact: true })
+    const title = tile.first().getByRole('button', { name: 'Mở chi tiết ' + task.title })
+    await expect(title).toBeVisible()
+    await expect(mark).toBeVisible()
+    await expect(mark).toHaveText('')
+    await expect(tile.getByTestId('calendar-range-grip')).toHaveCount(1)
+    await expect(tile.getByRole('checkbox')).toHaveCount(0)
+
+    const appearance = await tile.first().evaluate(root => {
+      const marker = root.querySelector<HTMLElement>('[data-task-outcome]')!
+      const title = root.querySelector<HTMLElement>('[data-testid="calendar-task-title"], [data-testid="calendar-task-range-body"]')!
+      const canvas = document.createElement('canvas')
+      canvas.width = canvas.height = 1
+      const paint = canvas.getContext('2d')!
+      const color = (value: string) => {
+        paint.clearRect(0, 0, 1, 1)
+        paint.fillStyle = value
+        paint.fillRect(0, 0, 1, 1)
+        return Array.from(paint.getImageData(0, 0, 1, 1).data)
+      }
+      const style = getComputedStyle(root)
+      return {
+        background: color(style.backgroundColor),
+        text: color(getComputedStyle(title).color),
+        icon: color(getComputedStyle(marker).color),
+        markerBackground: color(getComputedStyle(marker).backgroundColor),
+        titleWidth: title.getBoundingClientRect().width,
+        tileWidth: root.getBoundingClientRect().width,
+        iconInRightHalf: marker.getBoundingClientRect().x >= root.getBoundingClientRect().x + root.getBoundingClientRect().width / 2 - 2,
+        privateBorderWidth: style.borderInlineStartWidth,
+        privateBorder: color(style.borderInlineStartColor),
+        privateAccent: color(getComputedStyle(root).getPropertyValue('--primary')),
+      }
+    })
+    appearances.push({ status: task.status, band, ...appearance })
+    expect(appearance.background[3]).toBe(255)
+    expect(appearance.markerBackground[3]).toBe(0)
+    expect(appearance.titleWidth).toBeGreaterThanOrEqual(12)
+    if (isMobile && !band) expect(appearance.titleWidth / appearance.tileWidth).toBeGreaterThanOrEqual(0.85)
+    expect(appearance.iconInRightHalf).toBe(true)
+    expect(contrastRatio(appearance.text.slice(0, 3), appearance.background.slice(0, 3))).toBeGreaterThanOrEqual(4.5)
+    expect(contrastRatio(appearance.icon.slice(0, 3), appearance.background.slice(0, 3))).toBeGreaterThanOrEqual(3)
+
+    const shape = mark.locator('svg.lucide-' + icon)
+    await expect(shape).toHaveCount(1)
+    if (task.status === 'partial') await expect(shape.locator('path')).not.toHaveCSS('fill', 'none')
+    if (task.is_private) {
+      expect(appearance.privateBorderWidth).toBe('2px')
+      expect(appearance.privateBorder).toEqual(appearance.privateAccent)
+      await expect(tile.first().locator('svg.lucide-lock-keyhole')).toBeVisible()
+      await expect(tile.and(page.locator('[data-start-continues="true"]')).first()).toBeVisible()
+    }
+  }
+  const backgroundOf = (status: string, band: boolean) => appearances.find(value => value.status === status && value.band === band)!.background
+  for (const [status] of outcomes) expect(backgroundOf(status, true)).toEqual(backgroundOf(status, false))
+  const [slate, amber, plum] = outcomes.map(([status]) => backgroundOf(status, false))
+  expect(new Set([slate.join(), amber.join(), plum.join()]).size).toBe(3)
+  expect(slate[2]).toBeGreaterThan(slate[0])
+  expect(amber[0]).toBeGreaterThan(amber[1])
+  expect(amber[1]).toBeGreaterThan(amber[2])
+  expect(plum[0]).toBeGreaterThan(plum[2])
+  expect(plum[2]).toBeGreaterThan(plum[1])
+  await testInfo.attach('k1-outcome-tints-and-title-widths', { body: JSON.stringify(appearances, null, 2), contentType: 'application/json' })
+  await cell(page, next(monday + 3)).scrollIntoViewIfNeeded()
+  await page.screenshot({ path: testInfo.outputPath('k1-outcome-tints.png'), scale: 'css' })
+
+  await filter.click()
+  await expect(page.getByTestId('calendar-task-outcome')).toHaveCount(0)
+  expect(taskApi.taskScheduleAttempts).toHaveLength(0)
+  expect(taskApi.taskTransitionAttempts).toHaveLength(0)
 })

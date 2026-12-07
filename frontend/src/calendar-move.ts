@@ -8,19 +8,23 @@ import {
   dayOffset, rescheduleTaskSchedule, sameTaskInstant, sameTaskSchedule, subMilliseconds,
   taskDateRange, taskReadPath, type TaskSchedule,
 } from '@/task-ui'
-import type { TaskCalendarIntent } from '@/calendar-drag'
+import { extendCalendarDates, type CalendarDateSpan } from '@/calendar-ranges'
 import { uuidv7 } from '@/lib/uuidv7'
 
+export type TaskCalendarIntent = 'move' | 'copy' | 'start' | 'end'
+type RangeIntent = 'extend' | 'range'
 export type CalendarMoveTarget =
-  | { kind: 'task'; item: CalendarTask; grabbedDay: string; intent?: TaskCalendarIntent }
-  | { kind: 'annotation'; item: DayAnnotation; grabbedDay: string }
+  | { kind: 'task'; item: CalendarTask; grabbedDay: string; intent?: TaskCalendarIntent | RangeIntent }
+  | { kind: 'annotation'; item: DayAnnotation; grabbedDay: string; intent?: RangeIntent }
 
-type AnnotationDates = Pick<DayAnnotation, 'starts_on' | 'ends_on'>
-type MoveIdentity = { id: string; isPrivate: boolean; expectedUpdatedAt: string | null; label?: string }
+export type CalendarMoveDestination = string | CalendarDateSpan
+type MoveIdentity = {
+  id: string; isPrivate: boolean; expectedUpdatedAt: string | null; label?: string; extension?: CalendarDateSpan
+}
 export type CalendarMoveOperation = MoveIdentity & (
   | { kind: 'task'; before: TaskSchedule; after: TaskSchedule; allowPublicOffline?: boolean;
       expectedVersion?: number; copyId?: string }
-  | { kind: 'annotation'; before: AnnotationDates; after: AnnotationDates }
+  | { kind: 'annotation'; before: CalendarDateSpan; after: CalendarDateSpan }
 )
 export type CalendarMoveRevision = { updatedAt: string | null; version?: number }
 export type CalendarMoveConfirmation = CalendarMoveRevision & { undoEligible: boolean }
@@ -69,17 +73,32 @@ export function shiftedTaskSchedule(task: TaskSchedule, day: string, grabbedDay?
   return shiftedTaskEnd(task, end)
 }
 
-export function resizeTaskSchedule(task: TaskSchedule, endpoint: 'start' | 'end', day: string): TaskSchedule {
+function validateCalendarDates({ starts_on, ends_on }: CalendarDateSpan): CalendarDateSpan {
+  if (![starts_on, ends_on].every(validMoveDay)) throw Error('Chọn ngày hợp lệ.')
+  if (starts_on > ends_on) throw Error('Ngày bắt đầu phải trước hoặc cùng ngày kết thúc.')
+  return { starts_on, ends_on }
+}
+
+function setTaskRange(task: TaskSchedule, dates: CalendarDateSpan): TaskSchedule {
   const range = taskDateRange(task)
-  if (!range || !validMoveDay(day)) throw Error('Chọn ngày hợp lệ.')
-  const start = endpoint === 'start' ? day : range.starts_on
-  const end = endpoint === 'end' ? day : range.ends_on
-  if (start > end) throw Error('Ngày bắt đầu phải trước hoặc cùng ngày kết thúc.')
+  if (!range) throw Error('Chọn ngày hợp lệ.')
+  const { starts_on: start, ends_on: end } = validateCalendarDates(dates)
+  if (sameDates(range, dates)) return taskSchedule(task)
   const schedule = end === range.ends_on ? taskSchedule(task) : shiftedTaskEnd(task, end)
   return { ...schedule, starts_on: start === end ? null : start }
 }
 
-export function shiftedAnnotation(annotation: AnnotationDates, grabbedDay: string, day: string) {
+export function resizeTaskSchedule(task: TaskSchedule, endpoint: 'start' | 'end', day: string): TaskSchedule {
+  const range = taskDateRange(task)
+  if (!range) throw Error('Chọn ngày hợp lệ.')
+  return setTaskRange(task, endpoint === 'start' ? { ...range, starts_on: day } : { ...range, ends_on: day })
+}
+
+export function calendarScheduleDates(schedule: TaskSchedule | CalendarDateSpan): CalendarDateSpan | null {
+  return 'due_precision' in schedule ? taskDateRange(schedule) : { starts_on: schedule.starts_on, ends_on: schedule.ends_on }
+}
+
+export function shiftedAnnotation(annotation: CalendarDateSpan, grabbedDay: string, day: string) {
   if (![grabbedDay, day].every(validMoveDay) || grabbedDay < annotation.starts_on || grabbedDay > annotation.ends_on) throw Error('Chọn ngày hợp lệ trong dấu ngày.')
   const delta = (Date.parse(day + 'T00:00:00Z') - Date.parse(grabbedDay + 'T00:00:00Z')) / 86400000
   const result = { starts_on: addVietnamDays(annotation.starts_on, delta), ends_on: addVietnamDays(annotation.ends_on, delta) }
@@ -87,26 +106,66 @@ export function shiftedAnnotation(annotation: AnnotationDates, grabbedDay: strin
   return result
 }
 
-function sameDates(a: AnnotationDates, b: AnnotationDates): boolean {
+function sameDates(a: CalendarDateSpan, b: CalendarDateSpan): boolean {
   return a.starts_on === b.starts_on && a.ends_on === b.ends_on
 }
 
-export function planCalendarMove(target: CalendarMoveTarget, day: string, copyId?: string): CalendarMoveOperation {
+export function planCalendarMove(target: CalendarMoveTarget, destination: CalendarMoveDestination, copyId?: string): CalendarMoveOperation {
+  const { intent } = target
   const identity = {
     id: target.item.id, isPrivate: target.item.is_private, expectedUpdatedAt: target.item.updated_at ?? null,
     label: target.kind === 'task' ? target.item.title : target.item.label,
   }
+  if (intent === 'range') {
+    if (typeof destination === 'string') throw Error('Chọn ngày bắt đầu và ngày kết thúc.')
+    const after = validateCalendarDates(destination)
+    if (target.kind === 'task') return {
+      ...identity, kind: 'task', before: taskSchedule(target.item), after: setTaskRange(target.item, after),
+      expectedVersion: target.item.version,
+    }
+    const { starts_on, ends_on } = target.item
+    return { ...identity, kind: 'annotation', before: { starts_on, ends_on }, after }
+  }
+  if (typeof destination !== 'string' || !validMoveDay(destination)) throw Error('Chọn ngày hợp lệ.')
+  const day = destination
+  const extension = intent === 'extend' ? { starts_on: day, ends_on: day } : undefined
   if (target.kind === 'task') {
-    const { item, intent, grabbedDay } = target
+    const { item, grabbedDay } = target
+    const before = taskSchedule(item)
+    if (extension) {
+      return rebaseCalendarExtension({
+        ...identity, kind: 'task', before, after: before, expectedVersion: item.version, extension,
+      }, before)
+    }
     const after = intent === 'start' || intent === 'end'
       ? resizeTaskSchedule(item, intent, day)
       : shiftedTaskSchedule(item, day, grabbedDay || undefined)
-    return { ...identity, kind: 'task', before: taskSchedule(item), after,
+    return { ...identity, kind: 'task', before, after,
       ...(item.version !== undefined && { expectedVersion: item.version }),
       ...(copyId && { copyId }) }
   }
-  return { ...identity, kind: 'annotation', before: { starts_on: target.item.starts_on, ends_on: target.item.ends_on },
-    after: shiftedAnnotation(target.item, target.grabbedDay, day) }
+  const { starts_on, ends_on } = target.item
+  const before = { starts_on, ends_on }
+  if (extension) return {
+    ...identity, kind: 'annotation', before, after: extendCalendarDates(before, extension), extension,
+  }
+  return { ...identity, kind: 'annotation', before, after: shiftedAnnotation(before, target.grabbedDay, day) }
+}
+
+/** Replay the requested extension against a known predecessor, keeping schedule precision. */
+export function rebaseCalendarExtension(
+  operation: CalendarMoveOperation, base: CalendarMoveOperation['after'], earlier?: CalendarDateSpan,
+): CalendarMoveOperation {
+  if (!operation.extension) return operation
+  const range = calendarScheduleDates(base)
+  if (!range) throw Error('Chọn ngày hợp lệ.')
+  const extension = earlier ? extendCalendarDates(earlier, operation.extension) : operation.extension
+  const dates = extendCalendarDates(range, extension)
+  if (operation.kind === 'task' && 'due_precision' in base)
+    return { ...operation, extension, before: base, after: setTaskRange(base, dates) }
+  if (operation.kind === 'annotation' && !('due_precision' in base))
+    return { ...operation, extension, before: base, after: dates }
+  throw Error('Lịch đã thay đổi. Mở lại mục trước khi chuyển tiếp.')
 }
 
 export function isSameCalendarPosition(operation: CalendarMoveOperation): boolean {
@@ -117,21 +176,32 @@ export function isSameCalendarPosition(operation: CalendarMoveOperation): boolea
 
 export function reverseCalendarMove(operation: CalendarMoveOperation, revision: CalendarMoveRevision): CalendarMoveOperation {
   return operation.kind === 'task'
-    ? { ...operation, before: operation.after, after: operation.before, expectedUpdatedAt: revision.updatedAt,
+    ? { ...operation, extension: undefined, before: operation.after, after: operation.before, expectedUpdatedAt: revision.updatedAt,
       expectedVersion: revision.version, allowPublicOffline: false }
-    : { ...operation, before: operation.after, after: operation.before, expectedUpdatedAt: revision.updatedAt }
+    : { ...operation, extension: undefined, before: operation.after, after: operation.before, expectedUpdatedAt: revision.updatedAt }
 }
 
-export function afterCalendarMove(previous: CalendarMoveOperation, next: CalendarMoveOperation): CalendarMoveOperation {
+export function sameCalendarDestination(a: CalendarMoveOperation, b: CalendarMoveOperation): boolean {
+  if (a.kind === 'task' && b.kind === 'task') return sameTaskSchedule(a.after, b.after)
+  return a.kind === 'annotation' && b.kind === 'annotation' && sameDates(a.after, b.after)
+}
+
+export function afterCalendarMove(
+  previous: CalendarMoveOperation, next: CalendarMoveOperation, queued?: CalendarMoveOperation,
+): CalendarMoveOperation {
   if (previous.id === next.id && previous.isPrivate === next.isPrivate) {
     // Calendar can still display the old day or already show the outbox/canonical projection.
     if (next.kind === 'task' && previous.kind === 'task' &&
       !next.copyId && !previous.copyId &&
-      (sameTaskSchedule(next.before, previous.before) || sameTaskSchedule(next.before, previous.after)))
-      return { ...next, before: previous.after, expectedVersion: undefined }
+      (sameTaskSchedule(next.before, previous.before) || sameTaskSchedule(next.before, previous.after) ||
+        next.extension && queued?.kind === 'task' && sameTaskSchedule(next.before, queued.after)))
+      return next.extension ? rebaseCalendarExtension(next, previous.after, queued?.extension)
+        : { ...next, before: previous.after, expectedVersion: undefined }
     if (next.kind === 'annotation' && previous.kind === 'annotation' &&
-      (sameDates(next.before, previous.before) || sameDates(next.before, previous.after)))
-      return { ...next, before: previous.after }
+      (sameDates(next.before, previous.before) || sameDates(next.before, previous.after) ||
+        next.extension && queued?.kind === 'annotation' && sameDates(next.before, queued.after)))
+      return next.extension ? rebaseCalendarExtension(next, previous.after, queued?.extension)
+        : { ...next, before: previous.after }
   }
   throw Error('Ngày đã thay đổi. Mở lại mục trước khi chuyển tiếp.')
 }

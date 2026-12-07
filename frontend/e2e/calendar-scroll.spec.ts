@@ -195,7 +195,7 @@ test.describe('mobile (390x844, touch)', () => {
       `[data-testid="calendar-day-cell"][data-day="${vnDay(0)}"]`,
     )
     await expect(todayCell).toBeVisible()
-    await todayCell.tap()
+    await todayCell.getByTestId('calendar-day-number').tap()
     await expect(page.getByTestId('calendar-day-dialog')).toBeVisible()
 
     await page.locator('body').tap({ position: { x: 12, y: 12 } })
@@ -211,7 +211,7 @@ test.describe('mobile (390x844, touch)', () => {
     const todayCell = page.locator(
       `[data-testid="calendar-day-cell"][data-day="${vnDay(0)}"]`,
     )
-    await todayCell.tap()
+    await todayCell.getByTestId('calendar-day-number').tap()
     await page.getByTestId('calendar-day-add-annotation').tap()
     await page.getByLabel('Nhãn').fill('Sinh nhật mẹ')
     await page.getByRole('button', { name: 'Thêm dấu ngày' }).tap()
@@ -242,7 +242,7 @@ test.describe('mobile (390x844, touch)', () => {
     })
     await page.goto('/')
     await page.getByRole('tab', { name: 'Lịch' }).click()
-    await page.locator(`[data-testid="calendar-day-cell"][data-day="${vnDay(0)}"]`).tap()
+    await page.locator(`[data-testid="calendar-day-cell"][data-day="${vnDay(0)}"]`).getByTestId('calendar-day-number').tap()
     await page.getByTestId('calendar-day-add-annotation').tap()
     await page.getByLabel('Nhãn').fill('Dấu ngày synthetic 088')
     await page.getByRole('button', { name: 'Thêm dấu ngày' }).tap()
@@ -335,7 +335,7 @@ test.describe('mobile (390x844, touch)', () => {
       const url = new URL(response.url())
       return url.pathname === '/api/tasks' && url.searchParams.get('status') === 'open' && url.searchParams.get('bucket') === 'dated' && !url.searchParams.has('from') && url.searchParams.get('to') === `${vnDay(0)}T00:00:00+07:00`
     })
-    await page.locator(`[data-testid="calendar-day-cell"][data-day="${vnDay(0)}"]`).tap()
+    await page.locator(`[data-testid="calendar-day-cell"][data-day="${vnDay(0)}"]`).getByTestId('calendar-day-number').tap()
     await expect(page.getByTestId('calendar-day-dialog')).toBeVisible()
     expect((await overdueResponse).ok()).toBe(true)
     // Grid/overdue lifecycle refreshes share /api/tasks; only picker dispatches
@@ -368,7 +368,7 @@ test.describe('mobile (390x844, touch)', () => {
     await calendarRoutes(page, { events: [], annotations: [] })
     await page.goto('/')
     await page.getByRole('tab', { name: 'Lịch' }).click()
-    await page.locator(`[data-testid="calendar-day-cell"][data-day="${vnDay(0)}"]`).tap()
+    await page.locator(`[data-testid="calendar-day-cell"][data-day="${vnDay(0)}"]`).getByTestId('calendar-day-number').tap()
     await page.getByTestId('calendar-day-move-task').tap()
     await expect(page.getByText('Dời việc sang ngày này').first()).toBeVisible()
 
@@ -395,7 +395,7 @@ test.describe('mobile (390x844, touch)', () => {
     await calendarRoutes(page, { events: [], annotations: [] })
     await page.goto('/')
     await page.getByRole('tab', { name: 'Lịch' }).click()
-    await page.locator(`[data-testid="calendar-day-cell"][data-day="${vnDay(0)}"]`).tap()
+    await page.locator(`[data-testid="calendar-day-cell"][data-day="${vnDay(0)}"]`).getByTestId('calendar-day-number').tap()
     await expect(page.locator('[data-testid="calendar-day-task"]').filter({ hasText: 'Task riêng tư' })).toBeVisible()
     await page.getByTestId('private-lock-now').evaluate((element) => (element as HTMLButtonElement).click())
     await expect.poll(() => taskApi.count('POST', '/api/private/lock')).toBe(1)

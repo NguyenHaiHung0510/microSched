@@ -1,5 +1,5 @@
 import { useEffect, useId, useRef, useState } from 'react'
-import { Check, CircleMinus, CircleAlert, CircleDot } from 'lucide-react'
+import { Check, CircleMinus, CircleAlert, CircleDot, Contrast } from 'lucide-react'
 import { toast } from 'sonner'
 
 import { Badge } from '@/components/ui/badge'
@@ -19,19 +19,19 @@ import {
 } from '@/task-ui'
 
 const outcomeIcons = { skipped: CircleMinus, partial: CircleDot, unsatisfactory: CircleAlert }
-const shortOutcomeLabels: Record<TaskOutcome, string> = {
-  skipped: 'Bỏ qua',
-  partial: 'Một phần',
-  unsatisfactory: 'Chưa đạt',
-}
 
-export function TaskOutcomeBadge({ status, compact = false }: { status: TaskStatus; compact?: boolean }) {
+export function TaskOutcomeBadge({ status, iconOnly = false }: { status: TaskStatus; iconOnly?: boolean }) {
   if (!isTaskOutcome(status)) return null
-  const Icon = outcomeIcons[status]
-  return <Badge variant="outline" className={compact ? 'min-w-0 gap-0.5 overflow-hidden px-1 text-xs' : 'max-w-full gap-1 text-xs'}
-    title={taskOutcomeLabels[status]}>
+  const Icon = iconOnly && status === 'partial' ? Contrast : outcomeIcons[status]
+  const label = taskOutcomeLabels[status]
+  if (iconOnly) return <span role="img" aria-label={label} title={label}
+    data-testid="calendar-task-outcome" data-task-outcome={status}
+    className="flex size-4 shrink-0 items-center justify-center text-[color:var(--calendar-outcome-ink)]">
+    <Icon aria-hidden="true" className={status === 'partial' ? 'size-3.5 [&>path]:fill-current' : 'size-3.5'} />
+  </span>
+  return <Badge variant="outline" className="max-w-full gap-1 text-xs" title={label}>
     <Icon aria-hidden="true" className="shrink-0" />
-    {compact ? <><span className="sr-only">{taskOutcomeLabels[status]}</span><span aria-hidden="true" className="hidden min-w-0 truncate sm:inline">{shortOutcomeLabels[status]}</span></> : taskOutcomeLabels[status]}
+    {label}
   </Badge>
 }
 
