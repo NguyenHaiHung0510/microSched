@@ -221,6 +221,7 @@ def test_chat_freezes_command_day_before_midnight_and_confirms_after_it(pg_dsn, 
 
             clock = command_at
             monkeypatch.setattr(service, "datetime", CommandClock)
+            monkeypatch.setattr(langgraph_runner, "datetime", CommandClock)
 
             async def cross_midnight(state):
                 nonlocal clock

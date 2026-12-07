@@ -988,7 +988,7 @@ def test_memory_off_wire_matches_current_policy_and_preserves_historical_evidenc
             values["projection"] = _PRE_R3_TASK_PROJECTION
         return SourceManifest(**values)
 
-    prior = PRE_B2_OFF_FIXTURES[f"collection={collection},calendar={calendar}"]
+    prior_fixture = PRE_B2_OFF_FIXTURES[f"collection={collection},calendar={calendar}"]
     with monkeypatch.context() as historical:
         tools = _pre_b2_tools(registry.TOOLS)
         historical.setattr(registry, "TOOLS", tools)
@@ -999,12 +999,14 @@ def test_memory_off_wire_matches_current_policy_and_preserves_historical_evidenc
         historical.setattr(context_builder, "vietnam_display_time", lambda instant: instant)
         historical.setattr(context_builder, "load_standard_policy", _pre_b2_policy)
         historical.setattr(context_builder, "SourceManifest", historical_source)
-        prior, prior_messages = context_for(absent)
+        prior_envelope, prior_messages = context_for(absent)
         prior_authority = json.loads(prior_messages[-2]["content"])
-        prior_projection = input_projection_observation(prior, prior_messages, settings=absent)
+        prior_projection = input_projection_observation(
+            prior_envelope, prior_messages, settings=absent
+        )
         assert {
-            "manifest_sha256": prior.manifest.sha256(),
-            "envelope_sha256": digest(prior.model_dump(mode="json")),
+            "manifest_sha256": prior_envelope.manifest.sha256(),
+            "envelope_sha256": digest(prior_envelope.model_dump(mode="json")),
             "messages_sha256": digest(prior_messages),
             "authority_sha256": digest(prior_authority),
             "request_sha256": digest(
@@ -1014,13 +1016,13 @@ def test_memory_off_wire_matches_current_policy_and_preserves_historical_evidenc
             "serialized_input_bytes": serialized_input_bytes(
                 prior_messages, agent_contract=True, calendar_enabled=calendar
             ),
-            "bound": prior.manifest.budget.serialized_input_upper_bound,
-        } == prior
+            "bound": prior_envelope.manifest.budget.serialized_input_upper_bound,
+        } == prior_fixture
 
     # Historical receipts keep their exact provenance. Current wire contracts
     # advance their hashes while retaining the eligible checkpoint above.
-    assert envelope.manifest.sha256() != prior["manifest_sha256"]
-    assert projection["request_fingerprint"] != prior["request_sha256"]
+    assert envelope.manifest.sha256() != prior_fixture["manifest_sha256"]
+    assert projection["request_fingerprint"] != prior_fixture["request_sha256"]
 
 
 @pytest.mark.parametrize("collection", [False, True])
