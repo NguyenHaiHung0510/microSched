@@ -44,7 +44,7 @@ import {
   sourcesQuerySpec,
 } from '@/calendar-queries'
 import { CalendarWeek } from '@/CalendarWeek'
-import { CalendarTaskDateControls } from '@/CalendarTaskBand'
+import { CalendarTaskEditor } from '@/CalendarTaskEditor'
 import { tasksByOccupiedDay } from '@/calendar-task-ranges'
 import { CalendarQuickTaskBar, type CalendarQuickTaskDraft } from '@/CalendarQuickTaskBar'
 import type { CalendarDropPayload, CalendarGripActions, CalendarGripSource } from '@/calendar-drag'
@@ -54,18 +54,11 @@ import { calendarScheduleDates, validMoveDay, type CalendarMoveDestination, type
 import { useCalendarGridDrag } from '@/use-calendar-grid-drag'
 import { useCalendarMove } from '@/use-calendar-move'
 import { MiniNav } from '@/MiniNav'
-import { TaskForm, type TaskPickerReceipt } from '@/TaskForm'
-import { TaskOutcomeBadge, TaskStatusActions, TaskStatusToggle } from '@/TaskStatusActions'
-import { isTaskOutcome, scheduleDay, taskReadPath, type TaskWritePayload } from '@/task-ui'
+import type { TaskPickerReceipt } from '@/TaskForm'
+import { TaskOutcomeBadge, TaskStatusToggle } from '@/TaskStatusActions'
+import { isTaskOutcome, scheduleDay, taskDateRange, taskReadPath } from '@/task-ui'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
-import {
-  Dialog,
-  DialogContent,
-  DialogDescription,
-  DialogHeader,
-  DialogTitle,
-} from '@/components/ui/dialog'
 import { TaskTitleCombobox } from '@/TaskTitleCombobox'
 import { cn } from '@/lib/utils'
 import { remainingSeconds } from '@/private-gate'
@@ -348,21 +341,6 @@ export function CalendarScrollView({ viewSwitch }: { viewSwitch?: ReactNode }) {
     },
     onError: (error) => {
       toast.error(error instanceof Error ? error.message : 'Không thể tạo task.')
-    },
-  })
-
-  const editAgendaTask = useMutation({
-    networkMode: 'always',
-    mutationFn: ({ taskId, payload }: { taskId: string; payload: Partial<TaskWritePayload> }) =>
-      taskRequest<CalendarTask>(`/api/tasks/${taskId}`, {
-        method: 'PATCH',
-        awaitTaskVersionAck: true,
-        body: JSON.stringify(payload),
-      }),
-    onSuccess: () => {
-      setOpenedTask(null)
-      setPickerReceipt(null)
-      refreshAll()
     },
   })
 
@@ -1309,40 +1287,31 @@ export function CalendarScrollView({ viewSwitch }: { viewSwitch?: ReactNode }) {
         onCancelTaskPicker={cancelEditorPicker}
       />
 
-      <Dialog open={Boolean(agendaTaskEdit)} onOpenChange={(next) => {
-        if (next) return
-        setOpenedTask(null)
-        if (agendaTaskEdit) cancelEditorPicker(agendaTaskEdit.id)
-      }}>
-        <DialogContent className="max-h-[85vh] overflow-y-auto sm:max-w-lg" onCloseAutoFocus={event => {
-          if (!taskOpener.current?.isConnected) return
-          event.preventDefault()
-          taskOpener.current.focus({preventScroll:true})
-        }}>
-          <DialogHeader>
-            <DialogTitle>Sửa · {agendaTaskEdit?.title}</DialogTitle>
-            <DialogDescription>Cập nhật nội dung, ưu tiên, hạn hoặc chế độ riêng tư.</DialogDescription>
-          </DialogHeader>
-          {agendaTaskEdit ? <>
-            <TaskStatusActions task={agendaTaskEdit} />
-            <CalendarTaskDateControls task={agendaTaskEdit}
-              anchorDay={calendarMode === 'agenda' ? agendaDay : undefined}
-              onRequestMove={(target, opener) => requestCalendarMove(target, opener, true)} />
-            <TaskForm
-              key={agendaTaskEdit.id}
-              initial={agendaTaskEdit}
-              pickerReceipt={pickerReceipt}
-              submitError={editAgendaTask.error}
-              submitLabel="Lưu thay đổi"
-              pending={editAgendaTask.isPending}
-              onSubmit={(patch) =>
-                editAgendaTask.mutate({ taskId: agendaTaskEdit.id, payload: patch })
-              }
-              onCancel={() => { setOpenedTask(null); cancelEditorPicker(agendaTaskEdit.id) }}
-            />
-          </> : null}
-        </DialogContent>
-      </Dialog>
+      {agendaTaskEdit ? (
+        <CalendarTaskEditor
+          key={agendaTaskEdit.id}
+          task={agendaTaskEdit}
+          anchorDay={calendarMode === 'agenda' ? agendaDay : undefined}
+          pickerReceipt={pickerReceipt}
+          onRequestMove={(target, opener) => requestCalendarMove(target, opener, true)}
+          onClose={() => {
+            setOpenedTask(null)
+            cancelEditorPicker(agendaTaskEdit.id)
+          }}
+          onRestoreFocus={() => {
+            if (taskOpener.current?.isConnected) {
+              taskOpener.current.focus({ preventScroll: true })
+              return
+            }
+            const day = taskDateRange(openedTask ?? agendaTaskEdit)?.starts_on ?? today
+            const fallback = calendarMode === 'agenda'
+              ? document.querySelector<HTMLElement>('[data-testid="calendar-agenda-day-button"][data-selected="true"]')
+              : containerRef.current?.querySelector<HTMLElement>(`[data-day="${day}"] [data-testid="calendar-day-open"]`)
+            fallback?.focus({ preventScroll: true })
+          }}
+          onSaved={refreshAll}
+        />
+      ) : null}
       {movePicker && moveTarget ? <CalendarMoveDialog key={`${moveTarget.kind}:${moveTarget.item.id}:${moveTarget.grabbedDay}:${moveTarget.intent ?? ''}`}
         target={moveTarget}
         opener={movePicker.opener}

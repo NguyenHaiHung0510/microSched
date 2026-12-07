@@ -7,8 +7,7 @@ import { TaskOutcomeBadge } from '@/TaskStatusActions'
 import type { CalendarTask } from '@/calendar-scroll'
 import type { TaskRange } from '@/calendar-task-ranges'
 import { columnAtPointer, type WeekRangeSegment } from '@/calendar-ranges'
-import { isTaskOutcome, taskDateRange } from '@/task-ui'
-import type { CalendarMoveTarget, TaskCalendarIntent } from '@/calendar-move'
+import { isTaskOutcome } from '@/task-ui'
 import { startCalendarDrag, type CalendarGripActions } from '@/calendar-drag'
 
 /** A Task-specific item for the shared week lanes. The caller owns lane placement. */
@@ -66,24 +65,5 @@ export function CalendarTaskBand({ segment, week, lane, draggable, onOpen, range
       {continuesAfter ? <span aria-label="Còn tiếp">›</span> : null}
     </Button>
     <TaskOutcomeBadge status={task.status} iconOnly />
-  </div>
-}
-
-/** Keyboard and touch equivalents for every drag intent, including a single day. */
-export function CalendarTaskDateControls({ task, anchorDay, onRequestMove }: {
-  task: CalendarTask
-  anchorDay?: string
-  onRequestMove: (target: CalendarMoveTarget, opener: HTMLElement) => void
-}) {
-  const range = taskDateRange(task)
-  if (!range) return null
-  const grabbedDay = anchorDay && anchorDay >= range.starts_on && anchorDay <= range.ends_on ? anchorDay : range.starts_on
-  const open = (intent: TaskCalendarIntent, day: string, opener: HTMLElement) =>
-    onRequestMove({ kind: 'task', item: task, grabbedDay: day, intent }, opener)
-  return <div className="flex flex-wrap gap-2" role="group" aria-label="Thao tác lịch của task">
-    <Button type="button" variant="outline" className="min-h-11" onClick={event => open('move', grabbedDay, event.currentTarget)}>Chuyển ngày</Button>
-    <Button type="button" variant="outline" className="min-h-11" onClick={event => open('start', range.starts_on, event.currentTarget)}>Chỉnh ngày bắt đầu</Button>
-    <Button type="button" variant="outline" className="min-h-11" onClick={event => open('end', range.ends_on, event.currentTarget)}>Chỉnh ngày kết thúc</Button>
-    <Button type="button" variant="outline" className="min-h-11" onClick={event => open('copy', grabbedDay, event.currentTarget)}>Nhân bản sang ngày…</Button>
   </div>
 }

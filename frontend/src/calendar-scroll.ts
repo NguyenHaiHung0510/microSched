@@ -242,6 +242,16 @@ function sortedEvents(events: CalendarEvent[]): CalendarEvent[] {
   )
 }
 
+export function eventDayRange(event: Pick<CalendarEvent, 'starts_at' | 'ends_at'>) {
+  const first = vnDayKey(event.starts_at)
+  const endDay = vnDayKey(event.ends_at)
+  // A half-open interval ending exactly at midnight occupies only the prior day.
+  // Date truncates PostgreSQL fractions after milliseconds.
+  const hasSubMs = /\.\d{3}\d*[1-9]\d*(?=Z|[+-])/i.test(event.ends_at)
+  const endAtMidnight = !hasSubMs && vnDayKey(new Date(Date.parse(event.ends_at) - 1)) !== endDay
+  return { first, last: endAtMidnight ? addVietnamDays(endDay, -1) : endDay }
+}
+
 /**
  * Group events by the Vietnam days their half-open interval occupies.
  * In the grid, expand only within the loaded months.
@@ -252,14 +262,8 @@ export function eventsByDay(
 ): Map<string, CalendarEvent[]> {
   const groups = new Map<string, CalendarEvent[]>()
   for (const event of dedupeById(events)) {
-    const startDay = vnDayKey(event.starts_at)
-    const endDay = vnDayKey(event.ends_at)
-    // Date truncates fractional seconds after milliseconds. Keep the end day
-    // when a PostgreSQL instant falls even one microsecond after midnight.
-    const hasSubMs = /\.\d{3}\d*[1-9]\d*(?=Z|[+-])/i.test(event.ends_at)
-    const endAtMidnight = !hasSubMs && vnDayKey(new Date(Date.parse(event.ends_at) - 1)) !== endDay
+    const { first: startDay, last: occupiedEnd } = eventDayRange(event)
     const first = loadedDays && startDay < loadedDays.from ? loadedDays.from : startDay
-    const occupiedEnd = endAtMidnight ? addVietnamDays(endDay, -1) : endDay
     const last = loadedDays && occupiedEnd > loadedDays.to ? loadedDays.to : occupiedEnd
     for (let day = first; day <= last; day = addVietnamDays(day, 1)) {
       const current = groups.get(day) ?? []

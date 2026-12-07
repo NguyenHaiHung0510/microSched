@@ -246,7 +246,8 @@ test.describe('mobile (390x844, touch)', () => {
     await page.getByTestId('calendar-day-add-annotation').tap()
     await page.getByLabel('Nhãn').fill('Dấu ngày synthetic 088')
     await page.getByRole('button', { name: 'Thêm dấu ngày' }).tap()
-    const action = page.getByTestId('calendar-annotation-detail').getByTestId('source-reminder')
+    await page.getByRole('button', { name: 'Thao tác cho Dấu ngày synthetic 088' }).tap()
+    const action = page.getByRole('menuitem', { name: 'Nhắc tôi' })
     await expect(action).toHaveText('Nhắc tôi')
     expect((await action.boundingBox())!.height).toBeGreaterThanOrEqual(44)
     await action.tap()
@@ -657,6 +658,239 @@ test('an ICS event opened from the day dialog shows the will-lose-edits warning'
   await page.getByTestId('calendar-day-event').click()
   await expect(page.getByTestId('calendar-event-dialog')).toBeVisible()
   await expect(page.getByText('sửa tay sẽ mất khi nhập lại')).toBeVisible()
+})
+
+test('CT-A day summary preserves source, note, row actions and focus', async ({ page, taskApi, isMobile }, testInfo) => {
+  const day = vnDay(0)
+  const [open, partial, privateTask] = taskApi.tasks
+  Object.assign(open, { title: 'Rà cấu hình gateway', status: 'open', body_md: 'Xác nhận kết nối và kiểm tra log.',
+    is_private: false, starts_on: day, due_precision: 'date', due_on: vnDay(2), due_at: null })
+  Object.assign(partial, { title: 'Gửi bản tổng hợp tuần', status: 'partial', is_private: false,
+    starts_on: null, due_precision: 'date', due_on: day, due_at: null })
+  Object.assign(privateTask, { title: 'Kiểm tra nội bộ', status: 'completed', is_private: true,
+    starts_on: null, due_precision: 'date', due_on: day, due_at: null })
+  taskApi.tasks = [open, partial, privateTask]
+  const imported = event('event-ics', 'source-ics', iso(day, 8), iso(vnDay(1), 9), { title: 'Kiểm thử tích hợp' })
+  const annotation = {
+    id: 'ann-ct-a', starts_on: day, ends_on: vnDay(2), label: 'Đặt phòng thử nghiệm',
+    note_md: 'Ghi chú synthetic của dấu ngày', color: 'teal', is_private: false, created_at: null, updated_at: null,
+  }
+  const state = { events: [imported], annotations: [annotation] }
+  await calendarRoutes(page, state)
+  await page.route('**/api/reminders/source/annotation/ann-ct-a', route => route.fulfill({ json: {
+    title: annotation.label, open: true, is_private: false, anchor_day: day, anchor_at: null, date_only: true,
+  } }))
+  await page.route('**/api/reminders?*', route => route.fulfill({ json: { items: [] } }))
+  let deletes = 0
+  await page.route('**/api/calendar/events/event-ics', route => {
+    if (route.request().method() !== 'DELETE') return route.fallback()
+    deletes++
+    state.events = []
+    return route.fulfill({ status: 204 })
+  })
+  await page.goto('/')
+  await page.getByRole('tab', { name: 'Lịch', exact: true }).click()
+  const cell = page.locator(`[data-testid="calendar-day-cell"][data-day="${day}"]`)
+  const dayOpener = cell.getByTestId('calendar-day-open')
+  await dayOpener.click({ position: { x: 8, y: 8 } })
+  const detail = page.getByTestId('calendar-day-dialog')
+  const annotations = detail.getByRole('region', { name: 'Dấu ngày' })
+  const events = detail.getByRole('region', { name: 'Buổi' })
+  const tasks = detail.getByRole('region', { name: 'Task trong ngày' })
+  const addMark = annotations.getByRole('button', { name: 'Đánh dấu', exact: true })
+  const addEvent = events.getByRole('button', { name: 'Thêm buổi', exact: true })
+  const moveIn = tasks.getByRole('button', { name: 'Dời việc vào đây', exact: true })
+  await expect(addMark).toBeVisible()
+  await expect(addEvent).toBeVisible()
+  await expect(moveIn).toBeVisible()
+  await expect(detail.getByRole('heading', { name: 'Quá hạn (0)', exact: true })).toBeVisible()
+  await expect(detail.getByRole('button', { name: 'Lưu thay đổi' })).toHaveCount(0)
+  await expect(annotations.getByText(annotation.note_md)).toBeVisible()
+  await expect(events.getByTestId('calendar-day-event')).toContainText('08:00–09:00 · Lịch công việc')
+  const done = tasks.locator(`[data-task-id="${privateTask.id}"]`)
+  await expect(done.getByTestId('private-marker')).toBeVisible()
+  await expect(done.getByRole('checkbox')).toBeChecked()
+  const closed = tasks.locator(`[data-task-id="${partial.id}"]`)
+  await expect(closed.getByText('Hoàn thành một phần')).toBeVisible()
+  await expect(closed.getByRole('checkbox')).toHaveCount(0)
+  await page.screenshot({ path: testInfo.outputPath('ct-a-day-summary.png') })
+
+  await closed.getByRole('button', { name: /^Thao tác cho / }).click()
+  await expect(page.getByRole('menuitem', { name: 'Xoá task' })).toHaveCount(0)
+  await page.keyboard.press('Escape')
+
+  const markMenu = annotations.getByRole('button', { name: `Thao tác cho ${annotation.label}` })
+  await markMenu.click()
+  await page.getByRole('menuitem', { name: 'Nhắc tôi' }).click()
+  const reminder = page.getByTestId('reminder-editor')
+  await expect(reminder.getByText(annotation.label)).toBeVisible()
+  await page.keyboard.press('Escape')
+  await expect(reminder).toBeHidden()
+  await expect(markMenu).toBeFocused()
+  await markMenu.click()
+  await page.getByRole('menuitem', { name: 'Sửa dấu ngày' }).click()
+  await expect(detail.getByRole('textbox', { name: 'Ghi chú', exact: true })).toHaveValue(annotation.note_md)
+  await detail.getByRole('button', { name: 'Huỷ', exact: true }).click()
+  await expect(markMenu).toBeFocused()
+
+  await addEvent.click()
+  const eventEditor = page.getByTestId('calendar-event-dialog')
+  const sourcePicker = eventEditor.getByRole('combobox', { name: 'Nguồn thủ công' })
+  await sourcePicker.click()
+  await expect(page.getByRole('option', { name: 'Nguồn thủ công', exact: true })).toBeVisible()
+  await expect(page.getByRole('option', { name: 'Lịch công việc' })).toHaveCount(0)
+  await page.keyboard.press('Escape')
+  await expect(sourcePicker).toBeFocused()
+  await page.keyboard.press('Escape')
+  await expect(addEvent).toBeFocused()
+
+  const eventMenu = events.getByRole('button', { name: 'Thao tác cho Kiểm thử tích hợp' })
+  await eventMenu.click()
+  await page.getByRole('menuitem', { name: 'Sửa buổi' }).click()
+  await expect(eventEditor.getByText('sửa tay sẽ mất khi nhập lại')).toBeVisible()
+  await expect(eventEditor.getByRole('combobox', { name: 'Nguồn thủ công' })).toHaveCount(0)
+  await page.keyboard.press('Escape')
+  await expect(eventMenu).toBeFocused()
+  await eventMenu.click()
+  await page.getByRole('menuitem', { name: 'Xoá buổi' }).click()
+  const confirm = page.getByRole('dialog', { name: 'Xoá buổi?' })
+  await expect(confirm.getByText(/Không thể hoàn tác/)).toBeVisible()
+  expect(deletes).toBe(0)
+  await confirm.getByRole('button', { name: 'Huỷ' }).click()
+  await expect(eventMenu).toBeFocused()
+  expect(deletes).toBe(0)
+
+  await moveIn.click()
+  await expect(page.getByRole('dialog', { name: 'Dời việc sang ngày này' })).toBeVisible()
+  await page.keyboard.press('Escape')
+  await expect(moveIn).toBeFocused()
+
+  const editTrigger = tasks.getByRole('button', { name: open.title, exact: true })
+  if (isMobile) await editTrigger.tap()
+  else await editTrigger.click()
+  const taskEditor = page.getByTestId('calendar-task-editor')
+  const dateActions = taskEditor.getByRole('button', { name: 'Thao tác lịch' })
+  const footerSave = taskEditor.getByRole('button', { name: 'Lưu thay đổi' })
+  await expect(taskEditor.getByRole('button', { name: 'Hoàn thành', exact: true })).toBeVisible()
+  await expect(footerSave).toBeInViewport({ ratio: 1 })
+  await page.screenshot({ path: testInfo.outputPath('ct-a-task-editor.png') })
+  const dateCommands = ['Chuyển ngày', 'Chỉnh ngày bắt đầu', 'Chỉnh ngày kết thúc', 'Nhân bản sang ngày…']
+  const opener = await dateActions.elementHandle()
+  if (isMobile) {
+    await expect(dateActions).toHaveAttribute('aria-haspopup', 'dialog')
+    await dateActions.tap()
+    const sheet = page.getByRole('dialog', { name: 'Thao tác lịch', exact: true })
+    const close = sheet.getByRole('button', { name: 'Đóng', exact: true })
+    const firstCommand = sheet.getByRole('button', { name: 'Chuyển ngày', exact: true })
+    await expect(sheet.getByRole('heading', { name: 'Thao tác lịch', exact: true })).toBeVisible()
+    await expect(sheet.getByRole('button')).toHaveText([...dateCommands, 'Đóng'])
+    await expect(sheet).toBeInViewport({ ratio: 1 })
+    await expect.poll(() => sheet.evaluate(element => {
+      const { left, right, bottom } = element.getBoundingClientRect()
+      return Math.abs(left) < 1 && Math.abs(right - innerWidth) < 1 && Math.abs(bottom - innerHeight) < 1
+    })).toBe(true)
+    await page.screenshot({ path: testInfo.outputPath('ct-a-date-sheet.png') })
+    await close.tap()
+    await expect(sheet).toBeHidden()
+    await expect(dateActions).toBeFocused()
+
+    await dateActions.press('Space')
+    await expect(sheet).toBeVisible()
+    await page.keyboard.press('Escape')
+    await expect(dateActions).toBeFocused()
+    await dateActions.press('Enter')
+    await expect(firstCommand).toBeFocused()
+    await page.keyboard.press('Shift+Tab')
+    await expect(close).toBeFocused()
+    await page.keyboard.press('Tab')
+    await expect(firstCommand).toBeFocused()
+    await page.keyboard.press('Enter')
+    await expect(sheet).toBeHidden()
+  } else {
+    await expect(dateActions).toHaveAttribute('aria-haspopup', 'menu')
+    await dateActions.press('Enter')
+    const menu = page.getByRole('menu', { name: 'Thao tác lịch' })
+    await expect(menu.getByRole('menuitem')).toHaveText(dateCommands)
+    await expect(menu).toBeInViewport({ ratio: 1 })
+    await page.screenshot({ path: testInfo.outputPath('ct-a-date-menu.png') })
+    await menu.getByRole('menuitem', { name: 'Chuyển ngày', exact: true }).click()
+    await expect(menu).toBeHidden()
+  }
+  const picker = page.getByTestId('calendar-move-dialog')
+  await picker.getByLabel('Ngày mới').fill(vnDay(3))
+  await expect(picker.getByTestId('calendar-move-preview')).toContainText('Lịch sau khi lưu')
+  await page.screenshot({ path: testInfo.outputPath('ct-a-date-confirm.png') })
+  await page.keyboard.press('Escape')
+  await expect(dateActions).toBeFocused()
+  expect(await opener?.evaluate(element => element === document.activeElement && element.isConnected)).toBe(true)
+  if (isMobile) {
+    await page.setViewportSize({ width: 320, height: 520 })
+    await expect.poll(() => page.evaluate(() =>
+      [window.visualViewport?.width, window.visualViewport?.height],
+    )).toEqual([320, 520])
+    const privacy = taskEditor.getByRole('checkbox', { name: 'Riêng tư' })
+    const checklist = taskEditor.getByTestId('task-item-add-input')
+    await checklist.tap()
+    await expect(checklist).toBeFocused()
+    await expect(checklist).toBeInViewport({ ratio: 1 })
+    await page.keyboard.press('Tab')
+    await expect(privacy).toBeFocused()
+    await expect(privacy).toBeInViewport({ ratio: 1 })
+    await expect(footerSave).toBeInViewport({ ratio: 1 })
+    const privacyBox = (await privacy.boundingBox())!
+    const saveBox = (await footerSave.boundingBox())!
+    expect(privacyBox.y + privacyBox.height).toBeLessThanOrEqual(saveBox.y)
+    await page.screenshot({ path: testInfo.outputPath('ct-a-focus-320.png'), scale: 'css' })
+    await page.setViewportSize({ width: 390, height: 844 })
+  }
+  await taskEditor.getByRole('button', { name: 'Huỷ' }).click()
+  await expect(editTrigger).toBeFocused()
+  expect(taskApi.taskScheduleAttempts).toHaveLength(0)
+
+  await eventMenu.click()
+  await page.getByRole('menuitem', { name: 'Xoá buổi' }).click()
+  await confirm.getByRole('button', { name: 'Xoá buổi', exact: true }).click()
+  await expect(events.getByTestId('calendar-day-event')).toHaveCount(0)
+  await expect(addEvent).toBeFocused()
+  expect(deletes).toBe(1)
+  await page.keyboard.press('Escape')
+  await expect(detail).toBeHidden()
+  await expect(dayOpener).toBeFocused()
+})
+
+test('CT-A keeps visible overdue rows through paging errors and the last page', async ({ page, taskApi }) => {
+  const day = vnDay(0)
+  const [first, second] = taskApi.tasks
+  Object.assign(first, {title: 'Quá hạn trang một', status: 'open', starts_on: null,
+    due_precision: 'date', due_on: vnDay(-1), due_at: null, is_private: false})
+  Object.assign(second, {title: 'Quá hạn trang hai', status: 'open', starts_on: null,
+    due_precision: 'date', due_on: vnDay(-2), due_at: null, is_private: false})
+  taskApi.tasks = [first, second]
+  let nextRequests = 0
+  await page.route('**/api/tasks?*', async route => {
+    const params = new URL(route.request().url()).searchParams
+    if (params.get('status') !== 'open' || params.has('from') || !params.has('to') || params.get('bucket') !== 'dated') {
+      return route.fallback()
+    }
+    if (!params.has('cursor')) return route.fulfill({ json: { items: [first], next_cursor: 'page-two' } })
+    if (++nextRequests === 1) return route.fulfill({ status: 503, json: { detail: 'Trang tiếp theo chưa tải được' } })
+    return route.fulfill({ json: { items: [second], next_cursor: null } })
+  })
+  await calendarRoutes(page, { events: [], annotations: [] })
+  await page.goto('/')
+  await page.getByRole('tab', { name: 'Lịch', exact: true }).click()
+  await page.locator(`[data-testid="calendar-day-cell"][data-day="${day}"]`).click()
+  const detail = page.getByTestId('calendar-day-dialog')
+  const more = detail.getByTestId('calendar-day-overdue-load-more')
+  await expect(detail.getByRole('heading', { name: 'Quá hạn (1)' })).toBeVisible()
+  await more.click()
+  await expect(detail.getByTestId('calendar-day-overdue-error')).toBeVisible()
+  await expect(detail.getByTestId('calendar-day-overdue-task')).toHaveCount(1)
+  await detail.getByRole('button', { name: 'Thử lại', exact: true }).click()
+  await expect(detail.getByRole('heading', { name: 'Quá hạn (2)' })).toBeVisible()
+  await expect(detail.getByTestId('calendar-day-overdue-task')).toHaveCount(2)
+  await expect(more).toHaveCount(0)
+  expect(nextRequests).toBe(2)
 })
 
 test('desktop font sizes are at least 12px', async ({ page, taskApi }) => {

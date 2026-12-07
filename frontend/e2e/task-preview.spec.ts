@@ -148,6 +148,7 @@ test('task and calendar completion controls remain independent; drag keeps resch
   const outboxTrigger = page.getByTestId('outbox-trigger')
   await expect(outbox).toBeHidden()
   await expect(outboxTrigger).toHaveAttribute('aria-expanded', 'false')
+  await expect(page.locator('[data-sonner-toast]')).toHaveCount(0)
   await outboxTrigger.click()
   const result = outbox.getByTestId('calendar-move-result').filter({ hasText: canonicalTask()!.title })
   await expect(result.getByText('Đã chuyển ngày', { exact: true })).toBeVisible()

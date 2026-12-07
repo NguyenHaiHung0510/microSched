@@ -1,7 +1,7 @@
 import { useTaskProjection } from '@/outbox/view'
 import { taskRequest as apiRequest } from '@/outbox/adapters'
 import { discardRejected, getSnapshot, known, maskedTaskIds, RejectedTaskEdit, unlocked } from '@/outbox/core'
-import { type FormEvent, useEffect, useId, useRef, useState } from 'react'
+import { type FormEvent, type ReactNode, useEffect, useId, useRef, useState } from 'react'
 import { ReminderButton } from '@/ReminderEditor'
 import { useMutation, useQueryClient } from '@tanstack/react-query'
 import { Edit3, Plus, Trash2 } from 'lucide-react'
@@ -36,6 +36,7 @@ import {
 } from '@/task-ui'
 import { todayInVietnam, toVietnamDateTimeInput } from '@/calendar-ui'
 import { errorMessage } from '@/task-undo'
+import { cn } from '@/lib/utils'
 
 export type TaskItem = {
   id: string
@@ -72,6 +73,10 @@ type TaskFormProps = {
       onSubmit: (patch: Partial<TaskWritePayload>) => void
       pickerReceipt?: TaskPickerReceipt | null
       submitError?: unknown
+      calendar?: {
+        statusActions: (disabled: boolean) => ReactNode
+        dateActions?: (disabled: boolean) => ReactNode
+      }
     }
 )
 
@@ -389,6 +394,7 @@ function PersistedChecklistSection({
 export function TaskForm(props: TaskFormProps) {
   const { initial, submitLabel, pending, onCancel } = props
   const taskId = initial?.id
+  const calendar = props.initial ? props.calendar : undefined
   const titleId = useId()
 
   const [title, setTitle] = useState(initial?.title ?? '')
@@ -585,8 +591,119 @@ export function TaskForm(props: TaskFormProps) {
   const invalidRange = duePrecision !== 'none' && rangeMode && Boolean(startsOn && dueOn && startsOn > dueOn)
   const rangeErrorId = useId()
 
-  return (
-    <form className="space-y-4" onSubmit={submit}>
+  const controlsDisabled = busy || childPending
+  const contentField = (
+    <label className="block space-y-1.5 text-sm font-semibold">
+      <span>Nội dung</span>
+      <Textarea
+        className={cn(calendar ? 'min-h-16' : 'min-h-24', 'bg-card font-normal')}
+        value={body}
+        disabled={controlsDisabled}
+        onChange={(event) => setBody(event.target.value)}
+      />
+    </label>
+  )
+  const priorityField = (
+    <div className="space-y-1.5">
+      <span className="text-sm font-semibold">Ưu tiên</span>
+      <Select
+        value={priority || 'none'}
+        disabled={controlsDisabled}
+        onValueChange={(value) =>
+          setPriority(value === 'none' ? '' : (value as TaskPriority))
+        }
+      >
+        <SelectTrigger size="lg" className="w-full bg-card" aria-label="Ưu tiên">
+          <span data-selected-priority={priority || 'none'}>
+            {selectedPriorityLabel(priority)}
+          </span>
+        </SelectTrigger>
+        <SelectContent position="popper" align="start">
+          <SelectItem value="none">Không đặt</SelectItem>
+          <SelectItem value="p1">{priorityLabels.p1}</SelectItem>
+          <SelectItem value="p2">{priorityLabels.p2}</SelectItem>
+          <SelectItem value="p3">{priorityLabels.p3}</SelectItem>
+        </SelectContent>
+      </Select>
+    </div>
+  )
+  const precisionField = (
+    <Select value={duePrecision} disabled={controlsDisabled} onValueChange={changeDuePrecision}>
+      <SelectTrigger size="lg" className="w-full bg-card" aria-label="Kiểu lịch">
+        <span data-selected-due-precision={duePrecision}>
+          {duePrecisionLabels[duePrecision]}
+        </span>
+      </SelectTrigger>
+      <SelectContent position="popper" align="start">
+        <SelectItem value="date">Ngày</SelectItem>
+        <SelectItem value="datetime">Ngày + giờ</SelectItem>
+        <SelectItem value="none">Chưa xếp lịch</SelectItem>
+      </SelectContent>
+    </Select>
+  )
+  const dateFields = (
+    <>
+      {duePrecision !== 'none' ? (
+        <>
+          <div className="flex flex-wrap gap-2" role="group" aria-label="Số ngày của task">
+            <Button type="button" variant={rangeMode ? 'outline' : 'selected'} aria-pressed={!rangeMode}
+              disabled={controlsDisabled} onClick={() => setRangeMode(false)}>Một ngày</Button>
+            <Button type="button" variant={rangeMode ? 'selected' : 'outline'} aria-pressed={rangeMode}
+              disabled={controlsDisabled} onClick={() => {
+                if (!startsOn) setStartsOn(dueOn)
+                setRangeMode(true)
+              }}>Khoảng ngày</Button>
+          </div>
+          <div className="grid gap-4 sm:grid-cols-2">
+            {rangeMode ? <label className="block min-w-0 space-y-1.5 text-sm font-semibold">
+              <span>Từ ngày</span>
+              <Input type="date" required max={dueOn || undefined} value={startsOn}
+                className="h-11 min-w-0 bg-card" disabled={controlsDisabled}
+                aria-invalid={invalidRange || undefined} aria-describedby={invalidRange ? rangeErrorId : undefined}
+                onChange={event => setStartsOn(event.target.value)} />
+            </label> : null}
+            <label className="block space-y-1.5 text-sm font-semibold">
+              <span>{rangeMode ? 'Đến ngày' : 'Ngày'}</span>
+              <Input className="h-11 min-w-0 bg-card" type="date" required min={rangeMode ? startsOn || undefined : undefined}
+                value={dueOn} disabled={controlsDisabled} onChange={(event) => setDueOn(event.target.value)} />
+            </label>
+            {duePrecision === 'datetime' ? (
+              <label className="block space-y-1.5 text-sm font-semibold">
+                <span>{rangeMode ? 'Giờ đến hạn' : 'Giờ'}</span>
+                <Input className="h-11 bg-card" type="time" value={dueTime} disabled={controlsDisabled} onChange={(event) => setDueTime(event.target.value)} />
+              </label>
+            ) : null}
+          </div>
+          {invalidRange ? <p role="alert" id={rangeErrorId} className="text-sm text-bad">Ngày bắt đầu phải trước hoặc cùng ngày kết thúc.</p> : null}
+        </>
+      ) : null}
+      {duePrecision === 'datetime' && !dueTime ? (
+        <p className="text-sm text-muted-foreground" role="status">Chọn giờ để lưu task có giờ.</p>
+      ) : null}
+    </>
+  )
+  const reminder = taskId && (!initial?.status || initial.status === 'open')
+    ? <ReminderButton kind="task" sourceId={taskId} restoreFocus={Boolean(calendar)} />
+    : null
+  const save = (
+    <Button
+      size="lg"
+      type="submit"
+      disabled={controlsDisabled || (duePrecision !== 'none' && rangeMode && !startsOn) ||
+        !canSubmitTask(title, busy, { duePrecision, dueOn, dueTime, startsOn: rangeMode ? startsOn : '' })}
+    >
+      {pending ? 'Đang lưu…' : submitLabel}
+    </Button>
+  )
+  const cancel = onCancel ? (
+    <Button size="lg" variant="outline" type="button" disabled={controlsDisabled} onClick={onCancel}>
+      Huỷ
+    </Button>
+  ) : null
+
+  const fields = (
+    <>
+      {calendar?.statusActions(controlsDisabled)}
       <div className="block space-y-1.5 text-sm font-semibold">
         <label htmlFor={titleId}>Tiêu đề</label>
         {taskId ? <TaskTitleInput
@@ -603,94 +720,32 @@ export function TaskForm(props: TaskFormProps) {
         />}
       </div>
 
-      <label className="block space-y-1.5 text-sm font-semibold">
-        <span>Nội dung</span>
-        <Textarea
-          className="min-h-24 bg-card font-normal"
-          value={body}
-          disabled={busy || childPending}
-          onChange={(event) => setBody(event.target.value)}
-        />
-      </label>
-
-      <div className="grid gap-4 sm:grid-cols-2">
-        <div className="space-y-1.5">
-          <span className="text-sm font-semibold">Ưu tiên</span>
-          <Select
-            value={priority || 'none'}
-            disabled={busy || childPending}
-            onValueChange={(value) =>
-              setPriority(value === 'none' ? '' : (value as TaskPriority))
-            }
-          >
-            <SelectTrigger size="lg" className="w-full bg-card" aria-label="Ưu tiên">
-              <span data-selected-priority={priority || 'none'}>
-                {selectedPriorityLabel(priority)}
-              </span>
-            </SelectTrigger>
-            <SelectContent position="popper" align="start">
-              <SelectItem value="none">Không đặt</SelectItem>
-              <SelectItem value="p1">{priorityLabels.p1}</SelectItem>
-              <SelectItem value="p2">{priorityLabels.p2}</SelectItem>
-              <SelectItem value="p3">{priorityLabels.p3}</SelectItem>
-            </SelectContent>
-          </Select>
-        </div>
-
-        <div className="space-y-1.5">
-          <span className="text-sm font-semibold">Lịch</span>
-          <Select value={duePrecision} disabled={busy || childPending} onValueChange={changeDuePrecision}>
-            <SelectTrigger size="lg" className="w-full bg-card" aria-label="Kiểu lịch">
-              <span data-selected-due-precision={duePrecision}>
-                {duePrecisionLabels[duePrecision]}
-              </span>
-            </SelectTrigger>
-            <SelectContent position="popper" align="start">
-              <SelectItem value="date">Ngày</SelectItem>
-              <SelectItem value="datetime">Ngày + giờ</SelectItem>
-              <SelectItem value="none">Chưa xếp lịch</SelectItem>
-            </SelectContent>
-          </Select>
-        </div>
-      </div>
-
-      {duePrecision !== 'none' ? (
+      {calendar ? (
         <>
-        <div className="flex flex-wrap gap-2" role="group" aria-label="Số ngày của task">
-          <Button type="button" variant={rangeMode ? 'outline' : 'selected'} aria-pressed={!rangeMode}
-            disabled={busy || childPending} onClick={() => setRangeMode(false)}>Một ngày</Button>
-          <Button type="button" variant={rangeMode ? 'selected' : 'outline'} aria-pressed={rangeMode}
-            disabled={busy || childPending} onClick={() => {
-              if (!startsOn) setStartsOn(dueOn)
-              setRangeMode(true)
-            }}>Khoảng ngày</Button>
-        </div>
-        <div className="grid gap-4 sm:grid-cols-2">
-          {rangeMode ? <label className="block min-w-0 space-y-1.5 text-sm font-semibold">
-            <span>Từ ngày</span>
-            <Input type="date" required max={dueOn || undefined} value={startsOn}
-              className="h-11 min-w-0 bg-card" disabled={busy || childPending}
-              aria-invalid={invalidRange || undefined} aria-describedby={invalidRange ? rangeErrorId : undefined}
-              onChange={event => setStartsOn(event.target.value)} />
-          </label> : null}
-          <label className="block space-y-1.5 text-sm font-semibold">
-            <span>{rangeMode ? 'Đến ngày' : 'Ngày'}</span>
-            <Input className="h-11 min-w-0 bg-card" type="date" required min={rangeMode ? startsOn || undefined : undefined}
-              value={dueOn} disabled={busy || childPending} onChange={(event) => setDueOn(event.target.value)} />
-          </label>
-          {duePrecision === 'datetime' ? (
-            <label className="block space-y-1.5 text-sm font-semibold">
-              <span>{rangeMode ? 'Giờ đến hạn' : 'Giờ'}</span>
-              <Input className="h-11 bg-card" type="time" value={dueTime} disabled={busy || childPending} onChange={(event) => setDueTime(event.target.value)} />
-            </label>
-          ) : null}
-        </div>
-        {invalidRange ? <p role="alert" id={rangeErrorId} className="text-sm text-bad">Ngày bắt đầu phải trước hoặc cùng ngày kết thúc.</p> : null}
+          <section aria-label="Lịch" className="space-y-2.5 rounded-xl border p-3">
+            <div className="flex flex-wrap items-center justify-between gap-2">
+              <h3 className="text-base font-bold">Lịch</h3>
+              {calendar.dateActions?.(controlsDisabled)}
+            </div>
+            {precisionField}
+            {dateFields}
+          </section>
+          {contentField}
+          {priorityField}
         </>
-      ) : null}
-      {duePrecision === 'datetime' && !dueTime ? (
-        <p className="text-sm text-muted-foreground" role="status">Chọn giờ để lưu task có giờ.</p>
-      ) : null}
+      ) : (
+        <>
+          {contentField}
+          <div className="grid gap-4 sm:grid-cols-2">
+            {priorityField}
+            <div className="space-y-1.5">
+              <span className="text-sm font-semibold">Lịch</span>
+              {precisionField}
+            </div>
+          </div>
+          {dateFields}
+        </>
+      )}
 
       {/* Checklist section */}
       {!taskId ? (
@@ -856,22 +911,40 @@ export function TaskForm(props: TaskFormProps) {
           </Button>
         </div>
       ) : null}
-     <div className="flex flex-wrap gap-2 pt-1">
-       {taskId && (!initial?.status || initial.status === 'open') && <ReminderButton kind="task" sourceId={taskId} />}
-       <Button
-         size="lg"
-         type="submit"
-         disabled={busy || childPending || (duePrecision !== 'none' && rangeMode && !startsOn) ||
-           !canSubmitTask(title, busy, { duePrecision, dueOn, dueTime, startsOn: rangeMode ? startsOn : '' })}
-       >
-         {pending ? 'Đang lưu…' : submitLabel}
-       </Button>
-        {onCancel ? (
-          <Button size="lg" variant="outline" type="button" disabled={busy || childPending} onClick={onCancel}>
-            Huỷ
-          </Button>
-        ) : null}
-      </div>
+    </>
+  )
+
+  return (
+    <form className={calendar ? 'grid min-h-0 grid-rows-[minmax(0,1fr)_auto]' : 'space-y-4'} onSubmit={submit}>
+      {calendar ? (
+        <>
+          <div
+            className="min-h-0 space-y-4 overflow-y-auto overscroll-contain px-4 pt-1 pb-3"
+            onFocus={event => {
+              const scrollport = event.currentTarget
+              const field = event.target
+              if (!scrollport.contains(field)) return
+              requestAnimationFrame(() => {
+                if (document.activeElement !== field || !scrollport.isConnected) return
+                const view = scrollport.getBoundingClientRect()
+                const target = field.getBoundingClientRect()
+                const padding = 8
+                if (target.top < view.top + padding) {
+                  scrollport.scrollTop += target.top - view.top - padding
+                } else if (target.bottom > view.bottom - padding) {
+                  scrollport.scrollTop += target.bottom - view.bottom + padding
+                }
+              })
+            }}
+          >{fields}</div>
+          <div className="flex flex-wrap items-center gap-2 border-t bg-popover px-4 py-3">
+            {reminder}
+            <div className="ml-auto flex flex-wrap justify-end gap-2">{cancel}{save}</div>
+          </div>
+        </>
+      ) : (
+        <>{fields}<div className="flex flex-wrap gap-2 pt-1">{reminder}{save}{cancel}</div></>
+      )}
     </form>
   )
 }

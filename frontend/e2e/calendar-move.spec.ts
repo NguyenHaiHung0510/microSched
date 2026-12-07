@@ -61,6 +61,11 @@ async function calendar(page: Page, annotation = range) {
 }
 const cell = (page: Page, value: string) => page.locator(`[data-testid="calendar-day-cell"][data-day="${value}"]`)
 
+async function selectAnnotationAction(page: Page, action = 'Chuyển ngày') {
+  await page.getByTestId('calendar-annotation-detail').getByRole('button', { name: /^Thao tác cho / }).click()
+  await page.getByRole('menuitem', { name: action, exact: true }).click()
+}
+
 async function openOutbox(page: Page) {
   const panel = page.getByTestId('outbox-panel')
   await expect(panel).toBeHidden()
@@ -70,7 +75,7 @@ async function openOutbox(page: Page) {
 
 async function submitAnnotationMove(page: Page, from: string, to: string) {
   await cell(page, from).getByTestId('calendar-day-open').click({ position: { x: 8, y: 8 } })
-  await page.getByTestId('calendar-annotation-move').click()
+  await selectAnnotationAction(page)
   const dialog = page.getByTestId('calendar-move-dialog')
   await dialog.getByLabel('Chuyển ngày đã chọn tới').fill(to)
   await dialog.getByRole('button', { name: 'Chuyển ngày', exact: true }).click()
@@ -117,17 +122,19 @@ test('tap and keyboard move datetime Task and undo the full schedule', async ({ 
   expect(geometry.nodes.every(node => node.fits)).toBe(true)
   await expect(dayDetail.getByTestId('calendar-day-task-edit-trigger').filter({ hasText: longTitle })).toHaveText(longTitle)
   await expect(dayDetail.getByTestId('calendar-day-overdue-task-edit-trigger')).toContainText(overdue.title)
-  const move = dayDetail.locator('[data-testid="calendar-day-task"][data-task-id="' + task.id + '"]').getByTestId('calendar-task-move')
-  await expect(move).toHaveAccessibleName('Chuyển ngày ' + longTitle)
-  await expect(move).toHaveText('')
-  await expect(move.locator('svg.lucide-calendar')).toHaveCount(1)
-  const target = await move.boundingBox()
+  const row = dayDetail.locator('[data-testid="calendar-day-task"][data-task-id="' + task.id + '"]')
+  const trigger = row.getByRole('button', { name: 'Thao tác cho ' + longTitle })
+  await expect(trigger).toHaveAttribute('aria-haspopup', 'menu')
+  const target = await trigger.boundingBox()
   expect(target!.width).toBeGreaterThanOrEqual(44)
   expect(target!.height).toBeGreaterThanOrEqual(44)
-  await move.focus()
-  await expect(move).toBeFocused()
-  await expect(page.getByTestId('calendar-day-overdue-task-reschedule')).toBeVisible()
-  await page.screenshot({ path: testInfo.outputPath('day-detail-due-overdue-icon.png') })
+  const overdueTrigger = dayDetail.getByTestId('calendar-day-overdue-task').getByRole('button', { name: 'Thao tác cho ' + overdue.title })
+  await overdueTrigger.click()
+  await expect(page.getByRole('menuitem', { name: 'Dời vào ngày này' })).toBeVisible()
+  await page.keyboard.press('Escape')
+  await expect(overdueTrigger).toBeFocused()
+  await trigger.press('Enter')
+  const move = page.getByRole('menuitem', { name: 'Chuyển ngày', exact: true })
   await move.click()
   await expect(page.getByRole('dialog')).toHaveCount(1)
   const dialog = page.getByTestId('calendar-move-dialog')
@@ -137,6 +144,7 @@ test('tap and keyboard move datetime Task and undo the full schedule', async ({ 
   expect(taskApi.count('PATCH', '/api/tasks/' + task.id + '/schedule')).toBe(patchesBeforeCancel)
   expect(task.due_at).toBe(original)
   await cell(page, day).getByTestId('calendar-day-number').click()
+  await trigger.click()
   await move.click()
   await expect(dialog).toBeVisible()
   await dialog.getByLabel('Ngày mới').fill(addDays(day, 3))
@@ -180,7 +188,7 @@ test('middle-day range move keeps duration, canceled/empty input sends no reques
   const last = new Date(Date.UTC(Number(day.slice(0, 4)), Number(day.slice(5, 7)), 0)).toISOString().slice(0, 10)
   async function open() {
     await cell(page, middle).getByTestId('calendar-day-open').click({ position: { x: 8, y: 8 } })
-    await page.getByTestId('calendar-annotation-move').click()
+    await selectAnnotationAction(page)
     await expect(page.getByRole('dialog')).toHaveCount(1)
   }
   await open()
@@ -447,14 +455,14 @@ for (const change of ['privacy edit', 'delete'] as const) {
     await cell(page, middle).getByTestId('calendar-day-open').click({ position: { x: 8, y: 8 } })
     const detail = page.getByTestId('calendar-day-dialog')
     if (change === 'privacy edit') {
-      await detail.getByRole('button', { name: `Sửa dấu ${label}`, exact: true }).click()
+      await selectAnnotationAction(page, 'Sửa dấu ngày')
       await detail.getByRole('checkbox', { name: 'Riêng tư', exact: true }).click()
       const save = detail.getByRole('button', { name: 'Lưu dấu ngày', exact: true })
       await save.click()
       await expect(save).toBeHidden()
       expect(state.annotation.is_private).toBe(true)
     } else {
-      await detail.getByRole('button', { name: `Xoá dấu ${label}`, exact: true }).click()
+      await selectAnnotationAction(page, 'Xoá dấu ngày')
       await expect(detail.getByTestId('calendar-annotation-detail')).toHaveCount(0)
       expect(state.deleted).toBe(true)
     }
@@ -571,7 +579,7 @@ test('K1 previews exact dates across months and preserves both annotation extens
   expect(state.writes).toBe(2)
 })
 
-test('K1 annotation picker shortens a range and the direct action stays reachable from the body', async ({ page, taskApi, isMobile }, testInfo) => {
+test('K1 annotation picker shortens a range and the range action stays reachable in Day Detail', async ({ page, taskApi, isMobile }, testInfo) => {
   taskApi.tasks = []
   const item = { ...range, starts_on: day, ends_on: addDays(day, 2), note_md: 'Ghi chú chọn ngày synthetic' }
   const state = await calendar(page, item)
@@ -596,7 +604,7 @@ test('K1 annotation picker shortens a range and the direct action stays reachabl
   await page.locator('[data-testid="calendar-day-annotation"][data-first-day="' + day + '"]').click()
   const detail = page.getByTestId('calendar-day-dialog')
   await expect(detail.getByTestId('calendar-annotation-detail')).toContainText(item.label)
-  await detail.getByTestId('calendar-annotation-range').click()
+  await selectAnnotationAction(page, 'Chỉnh khoảng ngày')
   await expect(picker.getByLabel('Ngày bắt đầu')).toHaveValue(day)
   await expect(picker.getByLabel('Ngày kết thúc')).toHaveValue(day)
   await picker.getByRole('button', { name: 'Huỷ', exact: true }).click()
