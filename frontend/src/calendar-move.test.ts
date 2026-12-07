@@ -5,7 +5,7 @@ import {
 } from './calendar-move'
 import { calendarTaskRanges, tasksByOccupiedDay } from './calendar-task-ranges'
 import { layoutWeekRanges } from './calendar-ranges'
-import type { CalendarTask } from './calendar-scroll'
+import type { CalendarTask, DayAnnotation } from './calendar-scroll'
 
 vi.mock('@/outbox/core', () => ({ barrier: vi.fn(), getSnapshot: vi.fn(), subscribe: vi.fn(), unlocked: vi.fn() }))
 vi.mock('@/outbox/adapters', () => ({ taskRequest: vi.fn() }))
@@ -84,6 +84,16 @@ describe('calendar move temporal shape', () => {
       due_precision: 'datetime', due_on: null, due_at: '2026-12-13T10:12:05.123456Z', starts_on: null,
     })
     expect(() => planCalendarMove(target, { starts_on: '2026-12-14', ends_on: '2026-12-13' })).toThrow('trước hoặc cùng')
+  })
+
+  it('projects only the allowed dates from an annotation range picker submission', () => {
+    const item = {
+      id: 'annotation', label: 'Dấu ngày synthetic', color: 'rose', note_md: 'Ghi chú synthetic',
+      is_private: true, starts_on: '2026-12-10', ends_on: '2026-12-15', created_at: null, updated_at: null,
+    } satisfies DayAnnotation
+    const target = { kind: 'annotation', item, grabbedDay: item.starts_on, intent: 'range' } as const
+    const operation = planCalendarMove(target, { ...item, ends_on: '2026-12-13' })
+    expect(operation.after).toEqual({ starts_on: '2026-12-10', ends_on: '2026-12-13' })
   })
 
   it('groups overlap once per requested day and clips week/month lanes', () => {

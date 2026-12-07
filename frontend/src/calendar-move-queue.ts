@@ -21,11 +21,21 @@ type Lane = {
   phase: 'saving' | 'unknown' | 'checking' | 'confirm' | 'blocked'
   queued?: CalendarMoveOperation
   observedRevision?: CalendarMoveRevision
+  newestCanonical?: CalendarMoveRevision
   retryWrite?: boolean
   keepDraft: boolean
   waitForOutbox: boolean
   allowUndo: boolean
 }
+
+type CalendarMoveObservation = {
+  id: string
+  is_private: boolean
+  updated_at?: string | null
+  version?: number
+}
+
+const ACKNOWLEDGED_EXTENSION_LIMIT = 64
 
 type AcknowledgedExtension = {
   operation: CalendarMoveOperation
@@ -58,13 +68,13 @@ function withRevision(operation: CalendarMoveOperation, revision: CalendarMoveRe
     : { ...operation, expectedUpdatedAt: revision.updatedAt }
 }
 
-function olderRevision(operation: CalendarMoveOperation, revision: CalendarMoveRevision): boolean {
-  if (operation.kind === 'task')
-    return operation.expectedVersion !== undefined && revision.version !== undefined && operation.expectedVersion < revision.version
-  if (!revision.updatedAt) return false
-  if (!operation.expectedUpdatedAt) return true
-  const delta = Date.parse(operation.expectedUpdatedAt) - Date.parse(revision.updatedAt)
-  return delta < 0 || delta === 0 && subMilliseconds(operation.expectedUpdatedAt) < subMilliseconds(revision.updatedAt)
+function newerRevision(kind: CalendarMoveKind, current: CalendarMoveRevision, previous: CalendarMoveRevision): boolean {
+  if (kind === 'task')
+    return current.version !== undefined && previous.version !== undefined && current.version > previous.version
+  if (!current.updatedAt) return false
+  if (!previous.updatedAt) return true
+  const delta = Date.parse(current.updatedAt) - Date.parse(previous.updatedAt)
+  return delta > 0 || delta === 0 && subMilliseconds(current.updatedAt) > subMilliseconds(previous.updatedAt)
 }
 
 export function createCalendarMoveQueue(dependencies: Dependencies) {
@@ -199,10 +209,14 @@ export function createCalendarMoveQueue(dependencies: Dependencies) {
 
     dependencies.refresh(operation.kind)
     const writeAcknowledged = result.undoEligible && result.updatedAt !== null
-    if (writeAcknowledged && operation.extension) {
+    acknowledgedExtensions.delete(id)
+    if (writeAcknowledged && operation.extension &&
+      !(lane.newestCanonical && newerRevision(operation.kind, lane.newestCanonical, result))) {
       acknowledgedExtensions.set(id, { operation: { ...operation, label: undefined }, principal: lane.principal, revision: result })
-    } else {
-      acknowledgedExtensions.delete(id)
+      if (acknowledgedExtensions.size > ACKNOWLEDGED_EXTENSION_LIMIT) {
+        const oldest = acknowledgedExtensions.keys().next().value
+        if (oldest !== undefined) acknowledgedExtensions.delete(oldest)
+      }
     }
     if (lane.queued && !writeAcknowledged) {
       lane.observedRevision = result
@@ -220,21 +234,57 @@ export function createCalendarMoveQueue(dependencies: Dependencies) {
     return result
   }
 
+  function observeCalendarItem(kind: CalendarMoveKind, item: CalendarMoveObservation, principal: string) {
+    const access = dependencies.access()
+    if (!principal || principal !== access.principal || item.is_private && !access.privateOpen) return
+    const id = key(kind, item.id)
+    const observed = { updatedAt: item.updated_at ?? null, version: item.version }
+    const lane = lanes.get(id)
+    if (lane?.principal === principal && (!lane.newestCanonical || newerRevision(kind, observed, lane.newestCanonical)))
+      lane.newestCanonical = observed
+    const receipt = acknowledgedExtensions.get(id)
+    if (receipt?.principal === principal &&
+      (item.is_private !== receipt.operation.isPrivate || newerRevision(kind, observed, receipt.revision))) {
+      acknowledgedExtensions.delete(id)
+      publish()
+    }
+  }
+
   function rebaseAcknowledgedExtension(operation: CalendarMoveOperation, principal: string) {
     const receipt = acknowledgedExtensions.get(key(operation.kind, operation.id))
+    const observedRevision = { updatedAt: operation.expectedUpdatedAt,
+      version: operation.kind === 'task' ? operation.expectedVersion : undefined }
     if (!operation.extension || !receipt || receipt.principal !== principal ||
-      receipt.operation.isPrivate !== operation.isPrivate || !olderRevision(operation, receipt.revision)) return operation
+      receipt.operation.isPrivate !== operation.isPrivate ||
+      !newerRevision(operation.kind, receipt.revision, observedRevision)) return { operation }
     const observed = calendarScheduleDates(operation.before)
     const acknowledged = calendarScheduleDates(receipt.operation.after)
     if (!observed || !acknowledged ||
-      observed.starts_on < acknowledged.starts_on || observed.ends_on > acknowledged.ends_on) return operation
-    return withRevision(rebaseCalendarExtension(operation, receipt.operation.after), receipt.revision)
+      observed.starts_on < acknowledged.starts_on || observed.ends_on > acknowledged.ends_on) return { operation }
+    return { operation: withRevision(rebaseCalendarExtension(operation, receipt.operation.after), receipt.revision), receipt }
+  }
+
+  async function verifyCoveredExtension(id: string, receipt: AcknowledgedExtension) {
+    try {
+      const current = await dependencies.reconcile(receipt.operation, receipt.principal)
+      const access = dependencies.access()
+      if (acknowledgedExtensions.get(id) === receipt && access.principal === receipt.principal &&
+        (!receipt.operation.isPrivate || access.privateOpen) &&
+        (receipt.operation.kind !== 'task' || current.version === receipt.revision.version) &&
+        sameTaskInstant(current.updatedAt, receipt.revision.updatedAt)) return
+    } catch { /* The saved range needs a fresh read before it can explain this drop. */ }
+    if (acknowledgedExtensions.get(id) === receipt) {
+      acknowledgedExtensions.delete(id)
+      publish()
+    }
+    dependencies.refresh(receipt.operation.kind)
+    throw Error('Chưa xác minh được lịch hiện tại. Kiểm tra lại mục trước khi kéo tiếp.')
   }
 
   function extensionRange(operation: CalendarMoveOperation, principal: string) {
     const access = dependencies.access()
     if (access.principal !== principal || operation.isPrivate && !access.privateOpen) return null
-    const rebased = rebaseAcknowledgedExtension(operation, principal)
+    const { operation: rebased } = rebaseAcknowledgedExtension(operation, principal)
     const active = lanes.get(key(operation.kind, operation.id))
     if (active && active.principal === principal && active.phase !== 'blocked') {
       try {
@@ -247,12 +297,14 @@ export function createCalendarMoveQueue(dependencies: Dependencies) {
   }
 
   async function submit(request: CalendarMoveOperation, principal: string, isUndo = false, keepDraft = false): Promise<CalendarMoveConfirmation | undefined> {
-    const operation = rebaseAcknowledgedExtension(request, principal)
+    const { operation, receipt } = rebaseAcknowledgedExtension(request, principal)
     const access = dependencies.access()
     if (access.principal !== principal || operation.isPrivate && !access.privateOpen)
       throw Error('Phiên hoặc quyền riêng tư đã đổi. Mở lại mục trước khi chuyển.')
     const id = key(operation.kind, operation.id)
     const active = lanes.get(id)
+    if (active?.phase === 'blocked' && operation.extension)
+      throw Error('Mục có khoảng ngày chưa gửi. Xử lý đích đang giữ trong Hàng đợi trước khi kéo tiếp.')
     if (active && active.phase !== 'blocked' && (active.phase !== 'confirm' || operation.extension)) {
       if (isUndo) throw Error('Mục đang có lần chuyển khác. Mở lại mục để chọn ngày.')
       if (operation.kind === 'task' && active.operation.kind === 'task' &&
@@ -267,6 +319,7 @@ export function createCalendarMoveQueue(dependencies: Dependencies) {
     }
     if (active && isUndo) throw Error('Mục đang có lần chuyển khác. Mở lại mục để chọn ngày.')
     if (isSameCalendarPosition(operation)) {
+      if (receipt && !isSameCalendarPosition(request)) await verifyCoveredExtension(id, receipt)
       if (active && !operation.extension) { lanes.delete(id); publish() }
       return
     }
@@ -365,6 +418,7 @@ export function createCalendarMoveQueue(dependencies: Dependencies) {
   return {
     submit,
     extensionRange,
+    observeCalendarItem,
     check,
     confirm,
     status,

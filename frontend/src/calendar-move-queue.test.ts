@@ -234,7 +234,7 @@ it('retains a failed follow-up for retry with the exact acknowledged predecessor
 })
 
 it.each(['task', 'annotation'] as const)('keeps successive K1 extensions on both sides of a stale %s', async kind => {
-  const { queue, execute } = setup()
+  const { queue, execute, verify } = setup()
   const first = pendingConfirmation()
   execute.mockReturnValueOnce(first.promise)
   const source = { id: 'range', is_private: false, updated_at: '2026-12-06T09:00:00Z' }
@@ -262,6 +262,7 @@ it.each(['task', 'annotation'] as const)('keeps successive K1 extensions on both
   })
   if (receipt.kind === 'task') expect(receipt.expectedVersion).toBe(2)
   expect(queue.extensionRange(drop('2026-12-13'), 'synthetic')).toEqual({ starts_on: '2026-12-09', ends_on: '2026-12-15' })
+  verify.mockResolvedValueOnce({ updatedAt: '2026-12-06T11:00:00Z', version: 3 })
   await queue.submit(drop('2026-12-14'), 'synthetic')
   expect(execute).toHaveBeenCalledTimes(2)
   await queue.submit(drop('2026-12-17'), 'synthetic')
@@ -270,4 +271,92 @@ it.each(['task', 'annotation'] as const)('keeps successive K1 extensions on both
     before: { starts_on: '2026-12-09', [kind === 'task' ? 'due_on' : 'ends_on']: '2026-12-15' },
     after: { starts_on: '2026-12-09', [kind === 'task' ? 'due_on' : 'ends_on']: '2026-12-17' },
   })
+})
+
+const firstUpdate = '2026-12-07T08:00:00.000001Z'
+const secondUpdate = '2026-12-07T08:00:00.000002Z'
+const thirdUpdate = '2026-12-07T08:00:00.000003Z'
+
+function extensionFixture(kind: 'task' | 'annotation') {
+  const task = {
+    id: 'k1-review', is_private: false, updated_at: firstUpdate, title: 'Task synthetic', version: 1,
+    due_precision: 'date', due_on: '2026-12-13', due_at: null, starts_on: null,
+  } as CalendarTask
+  const annotation = {
+    id: task.id, label: 'Dấu synthetic', is_private: false, updated_at: firstUpdate,
+    starts_on: '2026-12-13', ends_on: '2026-12-13',
+  } as DayAnnotation
+  const target = kind === 'task' ? { kind, item: task } as const : { kind, item: annotation } as const
+  const end = kind === 'task' ? 'due_on' : 'ends_on'
+  function drop(day: string, newer = false) {
+    const intent = { intent: 'extend', grabbedDay: '2026-12-13' } as const
+    if (!newer) return planCalendarMove({ ...target, ...intent }, day)
+    return target.kind === 'task'
+      ? planCalendarMove({ ...target, ...intent, item: { ...task, updated_at: thirdUpdate, version: 3 } }, day)
+      : planCalendarMove({ ...target, ...intent, item: { ...annotation, updated_at: thirdUpdate } }, day)
+  }
+  return { id: task.id, end, drop, revision2: { updatedAt: secondUpdate, version: 2, undoEligible: true } }
+}
+
+it.each(['task', 'annotation'] as const)('holds a blocked %s extension until its retained destination is handled', async kind => {
+  const { queue, execute, failed } = setup()
+  const { id, end, drop, revision2 } = extensionFixture(kind)
+  const first = pendingConfirmation()
+  execute.mockReturnValueOnce(first.promise).mockRejectedValueOnce(Error('Không gửi được đích nối tiếp.'))
+  const predecessor = queue.submit(drop('2026-12-10'), 'synthetic')
+  await queue.submit(drop('2026-12-09'), 'synthetic')
+  await queue.submit(drop('2026-12-15'), 'synthetic')
+  first.resolve(revision2)
+  await predecessor
+  await vi.waitFor(() => expect(failed).toHaveBeenCalledTimes(1))
+  const expectedDraft = { blocked: true, destination: { starts_on: '2026-12-09', [end]: '2026-12-15' } }
+  expect(queue.pending()[0]).toMatchObject(expectedDraft)
+  await expect(queue.submit(drop('2026-12-16'), 'synthetic')).rejects.toThrow(/hàng đợi/i)
+  expect(queue.pending()[0]).toMatchObject(expectedDraft)
+  expect(execute).toHaveBeenCalledTimes(2)
+
+  queue.dismiss(kind, id)
+  await queue.submit(drop('2026-12-16'), 'synthetic')
+  expect(execute.mock.calls[2][0]).toMatchObject({
+    before: { starts_on: '2026-12-10', [end]: '2026-12-13' },
+    after: { starts_on: '2026-12-10', [end]: '2026-12-16' },
+    expectedUpdatedAt: secondUpdate,
+    ...(kind === 'task' ? { expectedVersion: 2 } : {}),
+  })
+})
+
+it.each(['task', 'annotation'] as const)('uses the observed newer %s revision to invalidate an older range receipt', async kind => {
+  const { queue, execute, verify } = setup()
+  const { id, end, drop, revision2 } = extensionFixture(kind)
+  execute.mockResolvedValueOnce(revision2)
+  await queue.submit(drop('2026-12-10'), 'synthetic')
+  // The real item shrank back to one day in revision 3, then a delayed query shows revision 1.
+  queue.observeCalendarItem(kind, { id, is_private: false, updated_at: thirdUpdate, version: 3 }, 'synthetic')
+  queue.observeCalendarItem(kind, { id, is_private: false, updated_at: firstUpdate, version: 1 }, 'synthetic')
+  execute.mockRejectedValueOnce(Error('Lịch đã thay đổi.'))
+  await expect(queue.submit(drop('2026-12-11'), 'synthetic')).rejects.toThrow('Lịch đã thay đổi.')
+  expect(verify).not.toHaveBeenCalled()
+  expect(execute.mock.calls[1][0]).toMatchObject({
+    before: { [end]: '2026-12-13' }, after: { starts_on: '2026-12-11', [end]: '2026-12-13' },
+    expectedUpdatedAt: firstUpdate, ...(kind === 'task' ? { expectedVersion: 1 } : {}),
+  })
+  await queue.submit(drop('2026-12-11', true), 'synthetic')
+  expect(execute.mock.calls[2][0]).toMatchObject({
+    before: { [end]: '2026-12-13' }, after: { starts_on: '2026-12-11', [end]: '2026-12-13' },
+    expectedUpdatedAt: thirdUpdate, ...(kind === 'task' ? { expectedVersion: 3 } : {}),
+  })
+})
+
+it.each(['task', 'annotation'] as const)('verifies whether a stale %s drag outside the displayed range is really a no-op', async kind => {
+  const { queue, execute, verify } = setup()
+  const { end, drop, revision2 } = extensionFixture(kind)
+  execute.mockResolvedValueOnce(revision2)
+  await queue.submit(drop('2026-12-10'), 'synthetic')
+  verify.mockResolvedValueOnce(revision2).mockRejectedValueOnce(Error('Lịch thực tế đã thu hẹp.'))
+  await queue.submit(drop('2026-12-11'), 'synthetic')
+  expect(execute).toHaveBeenCalledTimes(1)
+  expect(verify).toHaveBeenCalledTimes(1)
+  expect(verify.mock.calls[0][0]).toMatchObject({ after: { starts_on: '2026-12-10', [end]: '2026-12-13' } })
+  await expect(queue.submit(drop('2026-12-12'), 'synthetic')).rejects.toThrow(/lịch/i)
+  expect(execute).toHaveBeenCalledTimes(1)
 })

@@ -69,10 +69,10 @@ export function shiftedTaskSchedule(task: TaskSchedule, day: string, grabbedDay?
   return shiftedTaskEnd(task, end)
 }
 
-function validateCalendarDates(dates: CalendarDateSpan): CalendarDateSpan {
-  if (![dates.starts_on, dates.ends_on].every(validMoveDay)) throw Error('Chọn ngày hợp lệ.')
-  if (dates.starts_on > dates.ends_on) throw Error('Ngày bắt đầu phải trước hoặc cùng ngày kết thúc.')
-  return dates
+function validateCalendarDates({ starts_on, ends_on }: CalendarDateSpan): CalendarDateSpan {
+  if (![starts_on, ends_on].every(validMoveDay)) throw Error('Chọn ngày hợp lệ.')
+  if (starts_on > ends_on) throw Error('Ngày bắt đầu phải trước hoặc cùng ngày kết thúc.')
+  return { starts_on, ends_on }
 }
 
 function setTaskRange(task: TaskSchedule, dates: CalendarDateSpan): TaskSchedule {
@@ -91,7 +91,7 @@ export function resizeTaskSchedule(task: TaskSchedule, endpoint: 'start' | 'end'
 }
 
 export function calendarScheduleDates(schedule: TaskSchedule | CalendarDateSpan): CalendarDateSpan | null {
-  return 'due_precision' in schedule ? taskDateRange(schedule) : schedule
+  return 'due_precision' in schedule ? taskDateRange(schedule) : { starts_on: schedule.starts_on, ends_on: schedule.ends_on }
 }
 
 export function shiftedAnnotation(annotation: CalendarDateSpan, grabbedDay: string, day: string) {

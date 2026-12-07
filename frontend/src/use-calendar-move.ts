@@ -86,6 +86,7 @@ export function useCalendarMove() {
     check: queue.check,
     confirm: queue.confirm,
     dismiss: queue.dismiss,
+    observeCalendarItem: queue.observeCalendarItem,
     pending: queue.pending(),
     extensionRange(target: CalendarMoveTarget) {
       const operation = planCalendarMove({ ...target, intent: 'extend' }, target.grabbedDay)
