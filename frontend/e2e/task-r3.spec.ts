@@ -103,6 +103,84 @@ async function selectDateAction(page: Page, action: string) {
   await expect(menu).toBeHidden()
 }
 
+test('Calendar CT-A confirms an outcome separately and keeps the form draft', async ({ page, taskApi }, testInfo) => {
+  const task = taskApi.tasks[0]
+  taskApi.tasks = [task]
+  Object.assign(task, { title: 'Rà cấu hình gateway', status: 'open',
+    starts_on: day, due_precision: 'date', due_on: next(2), due_at: null })
+  const editor = await openAgendaEditor(page, task.title)
+  const body = editor.getByLabel('Nội dung')
+  const trigger = editor.getByRole('button', { name: 'Kết quả khác', exact: true })
+  const dialog = page.getByRole('dialog', { name: 'Chọn kết quả' })
+  const group = dialog.getByRole('radiogroup')
+  const save = dialog.getByRole('button', { name: 'Lưu kết quả' })
+  await body.fill('Nội dung đang sửa')
+  await trigger.focus()
+  await page.keyboard.press('Enter')
+  await expect(dialog).toBeVisible()
+  await expect(group.getByRole('radio')).toHaveText(['Không làm', 'Một phần', 'Chưa đạt'])
+  await expect(save).toBeDisabled()
+  await group.getByRole('radio', { name: 'Không làm' }).focus()
+  await page.keyboard.press('Space')
+  await page.keyboard.down('ArrowDown')
+  try {
+    const partial = group.getByRole('radio', { name: 'Một phần' })
+    await expect(partial).toBeFocused()
+    await expect(partial).toBeChecked()
+  } finally {
+    await page.keyboard.up('ArrowDown')
+  }
+  await expect(save).toBeInViewport()
+  await page.screenshot({ path: testInfo.outputPath('ct-a-outcome.png') })
+  await page.keyboard.press('Escape')
+  await expect(dialog).toBeHidden()
+  await expect(trigger).toBeFocused()
+  expect(taskApi.taskTransitionAttempts).toHaveLength(0)
+
+  await trigger.click()
+  await group.getByRole('radio', { name: 'Một phần' }).click()
+  await save.click()
+  await expect(dialog).toBeHidden()
+  await expect(editor.getByText('Hoàn thành một phần', { exact: true })).toBeVisible()
+  await expect(body).toHaveValue('Nội dung đang sửa')
+  expect(taskApi.taskTransitionAttempts).toEqual([
+    expect.objectContaining({ target: 'partial', expected_version: 1 }),
+  ])
+  expect(taskApi.count('PATCH', '/api/tasks/' + task.id)).toBe(0)
+
+  await editor.getByRole('button', { name: 'Mở lại', exact: true }).click()
+  await expect(editor.getByRole('button', { name: 'Hoàn thành', exact: true })).toBeVisible()
+  await expect(body).toHaveValue('Nội dung đang sửa')
+  expect(taskApi.taskTransitionAttempts[1]).toMatchObject({ target: 'open', expected_version: 2 })
+  await editor.getByRole('button', { name: 'Hoàn thành', exact: true }).click()
+  await expect(editor.getByRole('button', { name: 'Mở lại', exact: true })).toBeVisible()
+  expect(taskApi.taskTransitionAttempts[2]).toMatchObject({ target: 'completed', expected_version: 3 })
+})
+
+test('Calendar CT-A retains inline Outbox feedback when an outcome is rejected', async ({ page, taskApi }) => {
+  const task = taskApi.tasks[0]
+  taskApi.tasks = [task]
+  Object.assign(task, { title: 'Kết quả cần xác nhận', status: 'open',
+    starts_on: null, due_precision: 'date', due_on: day, due_at: null })
+  const editor = await openAgendaEditor(page, task.title)
+  await editor.getByLabel('Nội dung').fill('Giữ ghi chú khi bị từ chối')
+  const trigger = editor.getByRole('button', { name: 'Kết quả khác', exact: true })
+  await trigger.click()
+  const dialog = page.getByRole('dialog', { name: 'Chọn kết quả' })
+  task.version += 1
+  await dialog.getByRole('radio', { name: 'Chưa đạt' }).click()
+  await dialog.getByRole('button', { name: 'Lưu kết quả' }).click()
+  await expect(dialog).toBeHidden()
+  await expect(editor.getByRole('button', { name: 'Bỏ yêu cầu' })).toBeVisible()
+  await expect(trigger).toBeDisabled()
+  await expect(editor.getByRole('button', { name: 'Hoàn thành', exact: true })).toBeDisabled()
+  await expect(editor.getByLabel('Nội dung')).toHaveValue('Giữ ghi chú khi bị từ chối')
+  await editor.getByRole('button', { name: 'Bỏ yêu cầu' }).click()
+  await expect(trigger).toBeEnabled()
+  expect(task.status).toBe('open')
+  expect(taskApi.count('PATCH', '/api/tasks/' + task.id)).toBe(0)
+})
+
 function taskPatch(page: Page, id: string) {
   return page.waitForRequest(request => request.method() === 'PATCH' &&
     new URL(request.url()).pathname === '/api/tasks/' + id)
