@@ -1,5 +1,5 @@
 import { useRef, useState, type DragEvent } from 'react'
-import { ArrowLeft, ArrowRight, CircleEllipsis, GripVertical, LockKeyhole } from 'lucide-react'
+import { ArrowLeft, ArrowRight, GripVertical, LockKeyhole } from 'lucide-react'
 
 import { DayCell } from '@/DayCell'
 import { CalendarTaskBand } from '@/CalendarTaskBand'
@@ -15,12 +15,11 @@ import { cn } from '@/lib/utils'
 
 const ANNOTATION_LANE_LIMIT = 2
 
-function AnnotationBar({ segment, days, isDesktop, onSelect, moveMessage }: {
+function AnnotationBar({ segment, days, isDesktop, onSelect }: {
   segment: WeekRangeSegment<DayAnnotation>
   days: string[]
   isDesktop: boolean
   onSelect: (day: string, opener: HTMLElement) => void
-  moveMessage?: string
 }) {
   const { item, lane, firstColumn, lastColumn, continuesBefore, continuesAfter } = segment
   const didDrag = useRef(false)
@@ -45,7 +44,7 @@ function AnnotationBar({ segment, days, isDesktop, onSelect, moveMessage }: {
       data-continues-before={continuesBefore}
       data-continues-after={continuesAfter}
       aria-label={label}
-      title={[label, moveMessage].filter(Boolean).join(' · ')}
+      title={label}
       draggable={isDesktop}
       onPointerDown={event => {
         didDrag.current = false
@@ -82,10 +81,6 @@ function AnnotationBar({ segment, days, isDesktop, onSelect, moveMessage }: {
       {isDesktop && !continuesBefore ? <GripVertical aria-hidden="true" className="size-3" /> : null}
       {item.is_private ? <LockKeyhole aria-hidden="true" className="size-3 text-primary" /> : null}
       <span className="min-w-0 flex-1 truncate">{item.label}</span>
-      {moveMessage ? <span role="status" className="flex shrink-0">
-        <CircleEllipsis aria-hidden="true" className="size-3" />
-        <span className="sr-only">{moveMessage}</span>
-      </span> : null}
       {continuesAfter ? <ArrowRight aria-hidden="true" className="size-3" /> : null}
     </Button>
   )
@@ -93,7 +88,7 @@ function AnnotationBar({ segment, days, isDesktop, onSelect, moveMessage }: {
 
 export function CalendarWeek({
   week, month, today, isDesktop, eventsByDay, tasksByDay, annotationsByDay, previewDisabled,
-  sourceColorOf, onSelect, onDrop, moveMessage, onOpenTask, onRequestMove,
+  sourceColorOf, onSelect, onDrop, onOpenTask, onRequestMove,
 }: {
   week: WeekRow
   month: string
@@ -106,7 +101,6 @@ export function CalendarWeek({
   sourceColorOf: (id: string) => string | null
   onSelect: (day: string, opener: HTMLElement) => void
   onDrop: (day: string, payload: CalendarDropPayload) => void
-  moveMessage?: (kind: 'task' | 'annotation', id: string) => string | undefined
   onOpenTask?: (task: CalendarTask, opener: HTMLElement) => void
   onRequestMove?: (target: CalendarMoveTarget, opener: HTMLElement) => void
 }) {
@@ -159,16 +153,14 @@ export function CalendarWeek({
           rangeLanes={layout.lanes + tasks.lanes} rangeOverflow={layout.overflow.get(day) ?? 0}
           taskRangeOverflow={tasks.overflow.get(day) ?? 0}
           sourceColorOf={sourceColorOf} onSelect={onSelect}
-          previewDisabled={previewDisabled} moveMessage={id => moveMessage?.('task', id)} />
+          previewDisabled={previewDisabled} />
       ) : null)}
       {layout.segments.map(segment => (
-        <AnnotationBar key={segment.item.id} segment={segment} days={days} isDesktop={isDesktop} onSelect={onSelect}
-          moveMessage={moveMessage?.('annotation', segment.item.id)} />
+        <AnnotationBar key={segment.item.id} segment={segment} days={days} isDesktop={isDesktop} onSelect={onSelect} />
       ))}
       {onOpenTask && onRequestMove ? tasks.segments.map(segment => (
         <CalendarTaskBand key={segment.item.id} segment={segment} week={days} lane={layout.lanes + segment.lane}
-          draggable={isDesktop} onOpen={onOpenTask} onRequestMove={onRequestMove}
-          moveMessage={moveMessage?.('task', segment.item.id)} />
+          draggable={isDesktop} onOpen={onOpenTask} onRequestMove={onRequestMove} />
       )) : null}
     </div>
   )

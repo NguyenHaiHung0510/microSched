@@ -52,11 +52,13 @@ it('preserves local outbox admission for the existing public offline move shortc
   vi.stubGlobal('navigator', { onLine: false })
   h.state.context.verified = false
   h.state.rows = [{ aggregate: 'task:own-task', principal: 'synthetic', state: 'pending' }]
-  await expect(executeCalendarMove({ ...move, allowPublicOffline: true }, principal)).rejects.toMatchObject({ waitForOutbox: true })
+  const onScheduleCommand = vi.fn()
+  await expect(executeCalendarMove({ ...move, allowPublicOffline: true }, principal, { onScheduleCommand }))
+    .rejects.toMatchObject({ waitForOutbox: true })
   expect(h.admit).toHaveBeenCalledExactlyOnceWith(task.id, {
     ...schedule, starts_on: null, expected_version: 4,
     expected_schedule: { ...before, starts_on: null, is_private: false, updated_at: null },
-  }, expect.any(Function))
+  }, expect.any(Function), onScheduleCommand)
   expect(h.read).not.toHaveBeenCalled()
   await expect(executeCalendarMove({ ...move, allowPublicOffline: true, isPrivate: true }, principal)).rejects.toThrow('Kết nối mạng')
   expect(h.admit).toHaveBeenCalledTimes(1)
@@ -177,4 +179,22 @@ it('confirms a visible annotation outcome after lost ACK without issuing an Undo
       ...annotationMove.after, expected_schedule: { ...annotationMove.before, is_private: false, updated_at: null },
     }),
   })
+})
+
+it('can retry an unknown annotation only after observing the exact predecessor', async () => {
+  const previous = { id: annotationMove.id, is_private: false, ...annotationMove.before, updated_at: null }
+  const next = { ...previous, ...annotationMove.after, updated_at: '2026-10-27T09:00:00Z' }
+  const options = { retryUnknownAnnotation: true }
+  h.read.mockResolvedValueOnce({ items: [] }).mockResolvedValueOnce({ items: [{ ...previous, updated_at: next.updated_at }] })
+  await expect(executeCalendarMove(annotationMove, principal, options)).rejects.toBeInstanceOf(CalendarMoveUnconfirmed)
+  expect(h.read.mock.calls.filter(([, init]) => init?.method === 'PATCH')).toHaveLength(0)
+  h.read.mockResolvedValueOnce({ items: [] }).mockRejectedValueOnce(Error('Cannot read predecessor'))
+  await expect(executeCalendarMove(annotationMove, principal, options)).rejects.toBeInstanceOf(CalendarMoveUnconfirmed)
+  expect(h.read.mock.calls.filter(([, init]) => init?.method === 'PATCH')).toHaveLength(0)
+  h.read.mockResolvedValueOnce({ items: [next] })
+  await expect(executeCalendarMove(annotationMove, principal, options)).resolves.toMatchObject({ undoEligible: false })
+  expect(h.read.mock.calls.filter(([, init]) => init?.method === 'PATCH')).toHaveLength(0)
+  h.read.mockResolvedValueOnce({ items: [] }).mockResolvedValueOnce({ items: [previous] }).mockResolvedValueOnce(next)
+  await expect(executeCalendarMove(annotationMove, principal, options)).resolves.toMatchObject({ undoEligible: true })
+  expect(h.read.mock.calls.filter(([, init]) => init?.method === 'PATCH')).toHaveLength(1)
 })

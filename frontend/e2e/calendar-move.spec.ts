@@ -50,6 +50,24 @@ async function calendar(page: Page, annotation = range) {
 }
 const cell = (page: Page, value: string) => page.locator(`[data-testid="calendar-day-cell"][data-day="${value}"]`)
 
+async function openOutbox(page: Page) {
+  const panel = page.getByTestId('outbox-panel')
+  await expect(panel).toBeHidden()
+  await page.getByRole('button', { name: 'Hàng đợi gửi', exact: true }).click()
+  return panel
+}
+
+async function submitAnnotationMove(page: Page, from: string, to: string) {
+  await cell(page, from).getByTestId('calendar-day-open').click({ position: { x: 8, y: 8 } })
+  await page.getByTestId('calendar-annotation-move').click()
+  const dialog = page.getByTestId('calendar-move-dialog')
+  await dialog.getByLabel('Chuyển ngày đã chọn tới').fill(to)
+  await dialog.getByRole('button', { name: 'Chuyển ngày', exact: true }).click()
+  await expect(dialog).toBeHidden()
+}
+
+const canReload = (page: Page) => page.evaluate(() => window.dispatchEvent(new Event('beforeunload', { cancelable: true })))
+
 test('tap and keyboard move datetime Task and undo the full schedule', async ({ page, taskApi }, testInfo) => {
   const task = taskApi.tasks.find(item => !item.is_private)!
   const overdue = taskApi.tasks.find(item => !item.is_private && item.id !== task.id && item.status === 'open')!
@@ -115,7 +133,9 @@ test('tap and keyboard move datetime Task and undo the full schedule', async ({ 
   await expect(dialog).toBeHidden()
   await expect.poll(() => Date.parse(task.due_at!)).toBe(Date.parse(addDays(day, 3) + 'T23:30:45.123+07:00'))
   expect(task.due_precision).toBe('datetime'); expect(task.due_on).toBeNull()
-  await page.getByRole('button', { name: 'Hoàn tác', exact: true }).click()
+  const panel = await openOutbox(page)
+  await expect(panel.getByTestId('calendar-move-result')).toContainText(longTitle)
+  await panel.getByRole('button', { name: 'Hoàn tác', exact: true }).click()
   await expect.poll(() => Date.parse(task.due_at!)).toBe(Date.parse(original))
   expect(task.due_precision).toBe('datetime'); expect(task.due_on).toBeNull()
 })
@@ -137,6 +157,9 @@ test('desktop Task drag retains datetime instead of flattening it to a date', as
   await expect(page.getByTestId('calendar-day-dialog')).toBeHidden()
   await expect.poll(() => Date.parse(task.due_at!)).toBe(Date.parse(addDays(day, 2) + 'T09:30:12.345+07:00'))
   expect(task.due_precision).toBe('datetime'); expect(task.due_on).toBeNull()
+  const panel = await openOutbox(page)
+  await expect(panel.getByText('Đã chuyển ngày', { exact: true })).toBeVisible()
+  await expect(page.locator('[data-sonner-toast]')).toHaveCount(0)
 })
 
 test('middle-day range move keeps duration, canceled/empty input sends no request and rejected write keeps retry draft', async ({ page, taskApi }) => {
@@ -175,6 +198,9 @@ test('middle-day range move keeps duration, canceled/empty input sends no reques
     send.resolve()
   }
   await expect(dialog.getByTestId('calendar-move-error')).toContainText('Ngày chưa hợp lệ')
+  await expect(page.getByTestId('outbox-panel')).toBeHidden()
+  await expect(page.getByTestId('outbox-indicator')).toHaveCount(0)
+  await expect(page.locator('[data-sonner-toast]')).toHaveCount(0)
   await expect(dialog.getByLabel('Chuyển ngày đã chọn tới')).toHaveValue(last)
   expect(state.annotation).toEqual(range)
   await dialog.getByRole('button', { name: 'Chuyển ngày', exact: true }).click()
@@ -182,12 +208,14 @@ test('middle-day range move keeps duration, canceled/empty input sends no reques
   expect(state.annotation.starts_on).toBe(addDays(last, -1))
   expect(state.annotation.ends_on).toBe(addDays(last, 1))
   expect(state.writes).toBe(2)
-  await page.getByRole('button', { name: 'Hoàn tác', exact: true }).click()
+  const panel = await openOutbox(page)
+  await expect(panel.getByText('Đã chuyển ngày', { exact: true })).toBeVisible()
+  await panel.getByRole('button', { name: 'Hoàn tác', exact: true }).click()
   await expect.poll(() => state.annotation.starts_on).toBe(range.starts_on)
   expect(state.annotation.ends_on).toBe(range.ends_on)
 })
 
-test('toast close and swipe dismiss without Undo or covering Mimi', async ({ page, taskApi, isMobile }) => {
+test('the stable keyboard-accessible Outbox lets users dismiss a result without Undo', async ({ page, taskApi }, info) => {
   taskApi.tasks = []
   const signedIn = new Date().toISOString()
   await page.route('**/api/me', route => route.fulfill({ json: {
@@ -196,90 +224,135 @@ test('toast close and swipe dismiss without Undo or covering Mimi', async ({ pag
   } }))
   const state = await calendar(page)
   const middle = day.slice(0, 8) + '27'
-  await cell(page, middle).getByTestId('calendar-day-open').click({ position: { x: 8, y: 8 } })
-  await page.getByTestId('calendar-annotation-move').click()
-  const dialog = page.getByTestId('calendar-move-dialog')
-  await dialog.getByLabel('Chuyển ngày đã chọn tới').fill(middle.slice(0, 8) + '25')
-  await dialog.getByRole('button', { name: 'Chuyển ngày', exact: true }).click()
-  await expect(dialog).toBeHidden()
-  const notice = page.locator('[data-sonner-toast]').filter({ hasText: 'Đã chuyển ngày' })
+  await cell(page, middle).scrollIntoViewIfNeeded()
+  const trigger = page.getByRole('button', { name: 'Hàng đợi gửi', exact: true })
+  const panel = page.getByTestId('outbox-panel')
+  const box = await trigger.boundingBox()
+  expect(box).toMatchObject({ width: 44, height: 44 })
+  await expect(trigger).toHaveAccessibleDescription('Hàng đợi trống')
+  await trigger.focus()
+  await trigger.press('Enter')
+  await expect(panel).toBeVisible()
+  await expect(panel.getByRole('heading', { name: 'Hàng đợi gửi' })).toBeFocused()
+  await expect(panel.getByText('Đã gửi hết', { exact: true })).toBeVisible()
+  await page.keyboard.press('Escape')
+  await expect(trigger).toBeFocused()
+  await submitAnnotationMove(page, middle, middle.slice(0, 8) + '25')
+  await expect(panel).toBeHidden()
+  await expect(trigger).toHaveAccessibleDescription('Có thay đổi cần xem')
+  expect(await trigger.boundingBox()).toEqual(box)
+  await expect(page.locator('[data-sonner-toast]')).toHaveCount(0)
+  await expect(page.getByTestId('mimi-quick-access')).toBeVisible()
+  await page.screenshot({ path: info.outputPath('outbox-closed-undo.png') })
+  await trigger.focus()
+  await trigger.press('Enter')
+  const notice = panel.getByTestId('calendar-move-result')
+  await expect(notice.getByText('Đã chuyển ngày', { exact: true })).toBeVisible()
   await expect(notice.getByRole('button', { name: 'Hoàn tác' })).toBeVisible()
-  const mimi = page.getByTestId('mimi-quick-access')
-  await expect(mimi).toBeVisible()
-  const [toastBox, mimiBox] = await Promise.all([notice.boundingBox(), mimi.boundingBox()])
-  expect(toastBox!.x + toastBox!.width <= mimiBox!.x || toastBox!.y + toastBox!.height <= mimiBox!.y).toBe(true)
-  await notice.getByRole('button', { name: 'Đóng thông báo' }).click()
+  await page.screenshot({ path: info.outputPath('outbox-open-undo.png') })
+  await notice.getByRole('button', { name: 'Bỏ thông báo' }).click()
   await expect(notice).toHaveCount(0)
+  await page.keyboard.press('Escape')
+  await expect(trigger).toBeFocused()
+  await expect(trigger).toHaveAccessibleDescription('Hàng đợi trống')
+  await expect(trigger).toHaveAttribute('aria-expanded', 'false')
+  expect(await trigger.boundingBox()).toEqual(box)
   expect(state.writes).toBe(1)
   expect(state.annotation.starts_on).toBe(middle.slice(0, 8) + '24')
-
-  await cell(page, middle.slice(0, 8) + '25').getByTestId('calendar-day-open').click({ position: { x: 8, y: 8 } })
-  await page.getByTestId('calendar-annotation-move').click()
-  await dialog.getByLabel('Chuyển ngày đã chọn tới').fill(middle)
-  await dialog.getByRole('button', { name: 'Chuyển ngày', exact: true }).click()
-  await expect(dialog).toBeHidden()
-  await expect(notice.getByRole('button', { name: 'Hoàn tác' })).toBeVisible()
-  const box = (await notice.boundingBox())!
-  const x = Math.round(box.x + 20), y = Math.round(box.y + box.height / 2)
-  if (isMobile) {
-    const touch = await page.context().newCDPSession(page)
-    await touch.send('Input.dispatchTouchEvent', { type: 'touchStart', touchPoints: [{ x, y }] })
-    for (const dx of [12, 30, 60, 90]) {
-      await touch.send('Input.dispatchTouchEvent', { type: 'touchMove', touchPoints: [{ x: x + dx, y }] })
-    }
-    await touch.send('Input.dispatchTouchEvent', { type: 'touchEnd', touchPoints: [] })
-    await touch.detach()
-  } else {
-    await page.mouse.move(x, y)
-    await page.mouse.down()
-    await page.mouse.move(x + 90, y, { steps: 8 })
-    await page.mouse.up()
-  }
-  await expect(notice).toHaveCount(0)
-  expect(state.writes).toBe(2)
-  expect(state.annotation.starts_on).toBe(range.starts_on)
 })
 
 test('keeps an unsent follow-up across navigation and requires approval when readback has no write ACK', async ({ page, taskApi }) => {
   taskApi.tasks = []
   const state = await calendar(page)
   const middle = day.slice(0, 8) + '27'
-  const submit = async (destination: string) => {
-    await cell(page, middle).getByTestId('calendar-day-open').click({ position: { x: 8, y: 8 } })
-    await page.getByTestId('calendar-annotation-move').click()
-    const dialog = page.getByTestId('calendar-move-dialog')
-    await dialog.getByLabel('Chuyển ngày đã chọn tới').fill(destination)
-    await dialog.getByRole('button', { name: 'Chuyển ngày', exact: true }).click()
-    await expect(dialog).toBeHidden()
-  }
   state.loseNext = true
-  await submit(day.slice(0, 8) + '23')
-  await submit(day.slice(0, 8) + '25')
+  await submitAnnotationMove(page, middle, day.slice(0, 8) + '23')
+  await submitAnnotationMove(page, middle, day.slice(0, 8) + '25')
   const recovery = page.getByTestId('calendar-move-recovery')
-  await expect(recovery).toContainText('có ngày chuyển tiếp chưa gửi')
+  await expect(page.getByTestId('outbox-indicator')).toBeVisible()
+  await expect(recovery).toHaveCount(0)
   expect(state.writes).toBe(1)
-  expect(await page.evaluate(() => window.dispatchEvent(new Event('beforeunload', { cancelable: true })))).toBe(false)
+  expect(await canReload(page)).toBe(false)
   await page.getByRole('tab', { name: 'Task', exact: true }).click()
   const leave = page.getByTestId('leave-draft-confirm')
   await expect(leave).toBeVisible()
   await expect(leave).toContainText('Lượt chuyển ngày đang chờ được giữ khi đổi màn hình')
   await leave.getByRole('button', { name: 'Rời màn hình', exact: true }).click()
   await expect(recovery).toHaveCount(0)
-  await page.getByRole('tab', { name: 'Lịch', exact: true }).click()
+  const panel = await openOutbox(page)
+  await expect(recovery).toContainText('có ngày chuyển tiếp chưa gửi')
+  const check = recovery.getByRole('button', { name: 'Kiểm tra lại' })
+  await expect(recovery.getByRole('button', { name: 'Thử gửi lại dấu ngày' })).toHaveCount(0)
+  await check.click()
+  await expect(check).toBeEnabled()
+  expect(state.writes).toBe(1)
   // A separate writer reached the first destination. The read agrees on dates
   // but Calendar has no receipt for the request that lost its response.
   state.annotation = { ...state.annotation, starts_on: day.slice(0, 8) + '22',
     ends_on: day.slice(0, 8) + '24', updated_at: new Date().toISOString() }
-  await recovery.getByRole('button', { name: 'Thử lại lần chuyển' }).click()
+  await check.click()
   const confirm = recovery.getByRole('button', { name: 'Xác nhận gửi đích' })
   await expect(confirm).toBeVisible()
   await expect(recovery).toContainText('Ngày đã đọc lại')
   expect(state.writes).toBe(1)
-  await expect(page.getByRole('button', { name: 'Hoàn tác', exact: true })).toHaveCount(0)
+  await expect(panel.getByRole('button', { name: 'Hoàn tác', exact: true })).toHaveCount(0)
   await confirm.click()
   await expect.poll(() => state.annotation.starts_on).toBe(day.slice(0, 8) + '24')
   await expect(recovery).toHaveCount(0)
   expect(state.writes).toBe(2)
+  await expect(panel.getByRole('button', { name: 'Hoàn tác', exact: true })).toBeVisible()
+})
+
+test('drops an unsent successor separately from the unknown write and releases the reload guard', async ({ page, taskApi }) => {
+  taskApi.tasks = []
+  const state = await calendar(page)
+  const middle = day.slice(0, 8) + '27'
+  state.loseNext = true
+  await submitAnnotationMove(page, middle, day.slice(0, 8) + '23')
+  await submitAnnotationMove(page, middle, day.slice(0, 8) + '25')
+  expect(await canReload(page)).toBe(false)
+  const panel = await openOutbox(page)
+  const recovery = panel.getByTestId('calendar-move-recovery')
+  await recovery.getByRole('button', { name: 'Bỏ đích chưa gửi' }).click()
+  await expect(recovery.getByRole('button', { name: 'Xác nhận gửi đích' })).toHaveCount(0)
+  await expect(recovery).toContainText('Chờ xác minh')
+  expect(await canReload(page)).toBe(false)
+  expect(state.writes).toBe(1)
+  await recovery.getByRole('button', { name: 'Dừng theo dõi' }).click()
+  await expect(recovery).toHaveCount(0)
+  await expect(page.getByTestId('outbox-indicator')).toHaveCount(0)
+  expect(await canReload(page)).toBe(true)
+  expect(state.writes).toBe(1)
+  expect(state.annotation).toEqual(range)
+})
+
+test('an offline DayDetail move stays in the existing durable row and settles by readback without Undo', async ({ page, taskApi, context }) => {
+  const overdue = taskApi.tasks.find(item => item.id === '019a0e2e-0000-7000-8001-000000000004')!
+  taskApi.tasks = [overdue]
+  await calendar(page)
+  await cell(page, day).getByTestId('calendar-day-open').click({ position: { x: 8, y: 8 } })
+  await page.getByTestId('calendar-day-move-task').click()
+  const choice = page.getByTestId('calendar-move-task').filter({ hasText: overdue.title })
+  await expect(choice).toBeVisible()
+  await context.setOffline(true)
+  try {
+    await choice.click()
+    await expect(page.getByRole('dialog')).toHaveCount(0)
+    const panel = await openOutbox(page)
+    const row = panel.getByTestId('outbox-row')
+    await expect(row).toHaveCount(1)
+    await expect(row.getByTestId('calendar-move-recovery')).toContainText('Chờ đồng bộ và xác minh')
+    expect(taskApi.taskScheduleAttempts).toHaveLength(0)
+    expect(await canReload(page)).toBe(false)
+    await context.setOffline(false)
+    await expect(panel.getByText('Đã xác minh ngày đã lưu', { exact: true })).toBeVisible()
+    await expect(row).toHaveCount(0)
+    await expect(panel.getByRole('button', { name: 'Hoàn tác', exact: true })).toHaveCount(0)
+    expect(taskApi.taskScheduleAttempts).toHaveLength(1)
+    expect(await canReload(page)).toBe(true)
+  } finally {
+    await context.setOffline(false)
+  }
 })
 
 test('Task ALREADY_CURRENT requires a new choice before dispatching the queued destination', async ({ page, taskApi, isMobile }) => {
@@ -305,7 +378,13 @@ test('Task ALREADY_CURRENT requires a new choice before dispatching the queued d
   try {
     await chip(day).dragTo(cell(page, firstDay))
     await expect.poll(() => writes).toBe(1)
+    let panel = await openOutbox(page)
+    await expect(panel.getByTestId('outbox-row')).toHaveCount(1)
+    await expect(panel.getByTestId('calendar-move-recovery')).toHaveCount(1)
+    await expect(panel.getByTestId('outbox-row').getByTestId('calendar-move-recovery')).toHaveCount(1)
+    await page.keyboard.press('Escape')
     await chip(firstDay).dragTo(cell(page, lastDay))
+    panel = await openOutbox(page)
     const recovery = page.getByTestId('calendar-move-recovery')
     await expect(recovery).toContainText('Ngày chuyển tiếp chưa gửi')
     pending.resolve()
@@ -313,7 +392,7 @@ test('Task ALREADY_CURRENT requires a new choice before dispatching the queued d
     await expect(approve).toBeVisible()
     expect(writes).toBe(1)
     expect(task.due_on).toBe(firstDay)
-    await expect(page.getByRole('button', { name: 'Hoàn tác', exact: true })).toHaveCount(0)
+    await expect(panel.getByRole('button', { name: 'Hoàn tác', exact: true })).toHaveCount(0)
     await approve.click()
     await expect.poll(() => task.due_on).toBe(lastDay)
     expect(writes).toBe(2)
@@ -327,23 +406,33 @@ test('private lock removes an unsent destination and shows only the generic noti
   const label = 'Dấu riêng tư synthetic canary'
   const state = await calendar(page, { ...range, label, is_private: true })
   const middle = day.slice(0, 8) + '27'
-  const submit = async (destination: string) => {
-    await cell(page, middle).getByTestId('calendar-day-open').click({ position: { x: 8, y: 8 } })
-    await page.getByTestId('calendar-annotation-move').click()
-    const dialog = page.getByTestId('calendar-move-dialog')
-    await dialog.getByLabel('Chuyển ngày đã chọn tới').fill(destination)
-    await dialog.getByRole('button', { name: 'Chuyển ngày', exact: true }).click()
-    await expect(dialog).toBeHidden()
-  }
   state.loseNext = true
-  await submit(day.slice(0, 8) + '23')
-  await submit(day.slice(0, 8) + '25')
+  await submitAnnotationMove(page, middle, day.slice(0, 8) + '23')
+  await submitAnnotationMove(page, middle, day.slice(0, 8) + '25')
+  const panel = await openOutbox(page)
   const recovery = page.getByTestId('calendar-move-recovery')
-  await expect(recovery).toContainText(label)
+  await expect(panel.getByText(label, { exact: true })).toBeVisible()
   await page.getByTestId('private-lock-now').evaluate(button => (button as HTMLButtonElement).click())
   await expect(recovery).toHaveCount(0)
   await expect(page.getByText(label, { exact: true })).toHaveCount(0)
-  await expect(page.locator('[data-sonner-toast] [data-title]').filter({ hasText: 'Đã bỏ đích chuyển chưa gửi' }))
-    .toHaveText('Đã bỏ đích chuyển chưa gửi khi khóa riêng tư.')
+  await expect(panel.getByTestId('calendar-move-result')).toHaveText(/Đã bỏ đích chuyển chưa gửi khi khóa riêng tư\./)
+  await expect(panel.getByRole('button', { name: 'Hoàn tác', exact: true })).toHaveCount(0)
+  await expect(page.locator('[data-sonner-toast]')).toHaveCount(0)
+  expect(state.writes).toBe(1)
+})
+
+test('locking private removes an acknowledged annotation and its Undo from an open Outbox', async ({ page, taskApi }) => {
+  taskApi.tasks = []
+  const label = 'Dấu riêng tư synthetic undo'
+  const state = await calendar(page, { ...range, label, is_private: true })
+  await submitAnnotationMove(page, day.slice(0, 8) + '27', day.slice(0, 8) + '25')
+  const panel = await openOutbox(page)
+  await expect(panel.getByText(label, { exact: true })).toBeVisible()
+  const undo = panel.getByRole('button', { name: 'Hoàn tác', exact: true })
+  await expect(undo).toBeVisible()
+  await page.getByTestId('private-lock-now').evaluate(button => (button as HTMLButtonElement).click())
+  await expect(panel.getByTestId('calendar-move-result')).toHaveCount(0)
+  await expect(undo).toHaveCount(0)
+  await expect(page.getByText(label, { exact: true })).toHaveCount(0)
   expect(state.writes).toBe(1)
 })
