@@ -488,37 +488,106 @@ test('K1 Task picker works by touch or keyboard and shortens to one timed day wi
   await expect(cell(page, next(1)).getByTestId('calendar-range-grip')).toBeVisible()
 })
 
-test('K1 grid gives all three alternate outcomes distinct icons and full accessible labels', async ({ page, taskApi, isMobile }) => {
+function contrastRatio(first: number[], second: number[]) {
+  const luminance = (color: number[]) => color.map(channel => {
+    const s = channel / 255
+    return s <= 0.04045 ? s / 12.92 : ((s + 0.055) / 1.055) ** 2.4
+  }).reduce((sum, channel, index) => sum + channel * [0.2126, 0.7152, 0.0722][index], 0)
+  const [dark, light] = [luminance(first), luminance(second)].sort((a, b) => a - b)
+  return (light + 0.05) / (dark + 0.05)
+}
+
+test('K1 grid gives alternate outcomes a full tint, distinct icons and room for the title', async ({ page, taskApi, isMobile }, testInfo) => {
   const template = taskApi.tasks[0]
+  const monday = (8 - new Date(day + 'T00:00:00Z').getUTCDay()) % 7
   const outcomes = [
-    ['skipped', 'Không thực hiện', 'circle-minus'],
-    ['partial', 'Hoàn thành một phần', 'circle-dot'],
-    ['unsatisfactory', 'Kết quả chưa đạt', 'circle-alert'],
+    ['skipped', 'Không thực hiện', 'circle-minus', 'Việc bỏ qua'],
+    ['partial', 'Hoàn thành một phần', 'contrast', 'Việc làm một phần'],
+    ['unsatisfactory', 'Kết quả chưa đạt', 'circle-alert', 'Việc chưa đạt'],
   ] as const
-  const tasks = outcomes.flatMap(([status, label, icon], index) => [false, true].map(band => ({
+  const tasks = outcomes.flatMap(([status, label, icon, title], index) => [false, true].map(band => ({
     task: {
-      ...template, id: uuidv7(), status, title: 'Công việc synthetic ' + 'ChuỗiDài'.repeat(10),
-      starts_on: band ? next(index * 3 + 1) : null,
-      due_on: next(index * 3 + (band ? 2 : 0)), due_precision: 'date' as const, due_at: null,
+      ...template, id: uuidv7(), status, title: title + ' · ' + 'ChuỗiDài'.repeat(10),
+      is_private: band && status === 'unsatisfactory',
+      starts_on: band ? next(monday + index * 2) : null,
+      due_on: next(monday + index * 2 + (band && status === 'unsatisfactory' ? 3 : 1)),
+      due_precision: 'date' as const, due_at: null,
     }, label, icon, band,
   })))
   taskApi.tasks = tasks.map(({ task }) => task)
   await openCalendar(page)
   const filter = page.getByTestId('calendar-show-task-outcomes')
   await expect(filter).toHaveAttribute('aria-pressed', 'true')
+  const appearances = []
   for (const { task, label, icon, band } of tasks) {
     const tile = page.locator('[data-task-id="' + task.id + '"]')
       .and(page.getByTestId(band ? 'calendar-task-range' : 'calendar-day-chip-task'))
-    const markers = tile.getByRole('img', { name: label, exact: true })
-    await expect(markers.first()).toBeVisible()
-    await expect(markers.first()).toHaveText('')
-    await expect(markers.first().locator('svg.lucide-' + icon)).toHaveCount(1)
-    const title = tile.getByRole('button', { name: 'Mở chi tiết ' + task.title }).first()
+    const mark = tile.first().getByRole('img', { name: label, exact: true })
+    const title = tile.first().getByRole('button', { name: 'Mở chi tiết ' + task.title })
     await expect(title).toBeVisible()
-    if (isMobile && !band) expect((await title.boundingBox())!.width).toBeGreaterThanOrEqual(12)
+    await expect(mark).toBeVisible()
+    await expect(mark).toHaveText('')
     await expect(tile.getByTestId('calendar-range-grip')).toHaveCount(1)
     await expect(tile.getByRole('checkbox')).toHaveCount(0)
+
+    const appearance = await tile.first().evaluate(root => {
+      const marker = root.querySelector<HTMLElement>('[data-task-outcome]')!
+      const title = root.querySelector<HTMLElement>('[data-testid="calendar-task-title"], [data-testid="calendar-task-range-body"]')!
+      const canvas = document.createElement('canvas')
+      canvas.width = canvas.height = 1
+      const paint = canvas.getContext('2d')!
+      const color = (value: string) => {
+        paint.clearRect(0, 0, 1, 1)
+        paint.fillStyle = value
+        paint.fillRect(0, 0, 1, 1)
+        return Array.from(paint.getImageData(0, 0, 1, 1).data)
+      }
+      const style = getComputedStyle(root)
+      return {
+        background: color(style.backgroundColor),
+        text: color(getComputedStyle(title).color),
+        icon: color(getComputedStyle(marker).color),
+        markerBackground: color(getComputedStyle(marker).backgroundColor),
+        titleWidth: title.getBoundingClientRect().width,
+        tileWidth: root.getBoundingClientRect().width,
+        iconInRightHalf: marker.getBoundingClientRect().x >= root.getBoundingClientRect().x + root.getBoundingClientRect().width / 2 - 2,
+        privateBorderWidth: style.borderInlineStartWidth,
+        privateBorder: color(style.borderInlineStartColor),
+        privateAccent: color(getComputedStyle(root).getPropertyValue('--primary')),
+      }
+    })
+    appearances.push({ status: task.status, band, ...appearance })
+    expect(appearance.background[3]).toBe(255)
+    expect(appearance.markerBackground[3]).toBe(0)
+    expect(appearance.titleWidth).toBeGreaterThanOrEqual(12)
+    if (isMobile && !band) expect(appearance.titleWidth / appearance.tileWidth).toBeGreaterThanOrEqual(0.85)
+    expect(appearance.iconInRightHalf).toBe(true)
+    expect(contrastRatio(appearance.text.slice(0, 3), appearance.background.slice(0, 3))).toBeGreaterThanOrEqual(4.5)
+    expect(contrastRatio(appearance.icon.slice(0, 3), appearance.background.slice(0, 3))).toBeGreaterThanOrEqual(3)
+
+    const shape = mark.locator('svg.lucide-' + icon)
+    await expect(shape).toHaveCount(1)
+    if (task.status === 'partial') await expect(shape.locator('path')).not.toHaveCSS('fill', 'none')
+    if (task.is_private) {
+      expect(appearance.privateBorderWidth).toBe('2px')
+      expect(appearance.privateBorder).toEqual(appearance.privateAccent)
+      await expect(tile.first().locator('svg.lucide-lock-keyhole')).toBeVisible()
+      await expect(tile.and(page.locator('[data-start-continues="true"]')).first()).toBeVisible()
+    }
   }
+  const backgroundOf = (status: string, band: boolean) => appearances.find(value => value.status === status && value.band === band)!.background
+  for (const [status] of outcomes) expect(backgroundOf(status, true)).toEqual(backgroundOf(status, false))
+  const [slate, amber, plum] = outcomes.map(([status]) => backgroundOf(status, false))
+  expect(new Set([slate.join(), amber.join(), plum.join()]).size).toBe(3)
+  expect(slate[2]).toBeGreaterThan(slate[0])
+  expect(amber[0]).toBeGreaterThan(amber[1])
+  expect(amber[1]).toBeGreaterThan(amber[2])
+  expect(plum[0]).toBeGreaterThan(plum[2])
+  expect(plum[2]).toBeGreaterThan(plum[1])
+  await testInfo.attach('k1-outcome-tints-and-title-widths', { body: JSON.stringify(appearances, null, 2), contentType: 'application/json' })
+  await cell(page, next(monday + 3)).scrollIntoViewIfNeeded()
+  await page.screenshot({ path: testInfo.outputPath('k1-outcome-tints.png'), scale: 'css' })
+
   await filter.click()
   await expect(page.getByTestId('calendar-task-outcome')).toHaveCount(0)
   expect(taskApi.taskScheduleAttempts).toHaveLength(0)

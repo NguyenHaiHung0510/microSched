@@ -217,6 +217,24 @@
   }
 }
 
+/* Month-grid outcomes color the whole Task and keep the icon readable on its tint. */
+@layer components {
+  [data-calendar-outcome="skipped"] {
+    --calendar-outcome-bg: color-mix(in srgb, var(--calendar-cyan) 9%, var(--n-50));
+    --calendar-outcome-ink: color-mix(in srgb, var(--calendar-cyan) 35%, var(--n-700));
+  }
+
+  [data-calendar-outcome="partial"] {
+    --calendar-outcome-bg: var(--warn-bg);
+    --calendar-outcome-ink: var(--reflection-foreground);
+  }
+
+  [data-calendar-outcome="unsatisfactory"] {
+    --calendar-outcome-ink: color-mix(in srgb, var(--rose-800) 82%, var(--calendar-indigo));
+    --calendar-outcome-bg: color-mix(in srgb, var(--calendar-outcome-ink) 14%, var(--n-0));
+  }
+}
+
 html {
   min-height: 100vh;
   background: var(--n-100);
