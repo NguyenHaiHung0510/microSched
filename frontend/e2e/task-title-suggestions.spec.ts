@@ -527,7 +527,7 @@ test('B3-1 required canonical failure retains reconciliation barrier', async ({ 
       await expect(page.getByTestId('outbox-panel').getByText('Đang đối chiếu dữ liệu vừa gửi…', { exact: true })).toBeVisible()
     })
     await page.keyboard.press('Escape')
-    await cell.click()
+    await cell.getByTestId('calendar-day-number').click()
     await row.getByTestId('calendar-task-move').click()
     const move = page.getByTestId('calendar-move-dialog')
     await move.getByLabel('Ngày mới').fill(today(1))
