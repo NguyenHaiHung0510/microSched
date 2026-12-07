@@ -11,13 +11,12 @@ import { TaskPreview } from '@/TaskPreview'
 import { TaskOutcomeBadge, TaskStatusToggle } from '@/TaskStatusActions'
 import { isTaskOutcome } from '@/task-ui'
 
-function TaskChip({ task, day, isDesktop, onSelect, previewDisabled, moveMessage, rangeGrip, active }: {
+function TaskChip({ task, day, isDesktop, onSelect, previewDisabled, rangeGrip, active }: {
   task: TaskSummary
   day: string
   onSelect: (day: string, opener: HTMLElement) => void
   isDesktop: boolean
   previewDisabled: boolean
-  moveMessage?: string
   rangeGrip: CalendarGripActions
   active: boolean
 }) {
@@ -66,7 +65,6 @@ function TaskChip({ task, day, isDesktop, onSelect, previewDisabled, moveMessage
             {task.is_private ? <LockKeyhole aria-label="Riêng tư" role="img" className="mr-1 inline size-3 text-primary" /> : null}
             {task.title}
           </span>
-          {moveMessage ? <span role="status" className="w-full truncate text-xs">{moveMessage}</span> : null}
         </Button>
       </TaskPreview>
       {isDesktop ? <TaskStatusToggle task={{ ...task, is_private: task.is_private ?? false }} testId="calendar-chip-task-toggle"
@@ -80,7 +78,7 @@ function TaskChip({ task, day, isDesktop, onSelect, previewDisabled, moveMessage
 
 export function DayCell({
   day, column, isToday, isDesktop, isDragOver, events, tasks, chipLimit, rangeLanes, rangeOverflow, taskRangeOverflow,
-  sourceColorOf, onSelect, previewDisabled, moveMessage, rangeGrip, activeTaskId, rangePreview,
+  sourceColorOf, onSelect, previewDisabled, rangeGrip, activeTaskId, rangePreview,
 }: {
   day: string
   column: number
@@ -96,7 +94,6 @@ export function DayCell({
   sourceColorOf: (sourceId: string) => string | null
   onSelect: (day: string, opener: HTMLElement) => void
   previewDisabled: boolean
-  moveMessage?: (id: string) => string | undefined
   rangeGrip: CalendarGripActions
   activeTaskId?: string
   rangePreview?: 'original' | 'extension'
@@ -179,7 +176,7 @@ export function DayCell({
             }
             const task = chip.task
             return <TaskChip key={task.id} task={task} day={day} isDesktop={isDesktop} onSelect={onSelect}
-              previewDisabled={previewDisabled} moveMessage={moveMessage?.(task.id)}
+              previewDisabled={previewDisabled}
               rangeGrip={rangeGrip} active={activeTaskId === task.id} />
           })}
           {merged.overflow > 0 ? (

@@ -1,5 +1,5 @@
 import { useRef } from 'react'
-import { ArrowLeft, ArrowRight, CircleEllipsis, LockKeyhole } from 'lucide-react'
+import { ArrowLeft, ArrowRight, LockKeyhole } from 'lucide-react'
 
 import { DayCell } from '@/DayCell'
 import { CalendarRangeGrip } from '@/CalendarRangeGrip'
@@ -16,14 +16,13 @@ import type { useCalendarGridDrag } from '@/use-calendar-grid-drag'
 
 const ANNOTATION_LANE_LIMIT = 2
 
-function AnnotationBar({ segment, days, isDesktop, onSelect, rangeGrip, active, moveMessage }: {
+function AnnotationBar({ segment, days, isDesktop, onSelect, rangeGrip, active }: {
   segment: WeekRangeSegment<DayAnnotation>
   days: string[]
   isDesktop: boolean
   onSelect: (day: string, opener: HTMLElement) => void
   rangeGrip: CalendarGripActions
   active: boolean
-  moveMessage?: string
 }) {
   const { item, lane, firstColumn, lastColumn, continuesBefore, continuesAfter } = segment
   const didDrag = useRef(false)
@@ -75,7 +74,7 @@ function AnnotationBar({ segment, days, isDesktop, onSelect, rangeGrip, active, 
         data-continues-before={continuesBefore}
         data-continues-after={continuesAfter}
         aria-label={label}
-        title={[label, moveMessage].filter(Boolean).join(' · ')}
+        title={label}
         draggable={isDesktop}
         onPointerDown={event => {
           didDrag.current = false
@@ -101,10 +100,6 @@ function AnnotationBar({ segment, days, isDesktop, onSelect, rangeGrip, active, 
         {continuesBefore ? <ArrowLeft aria-hidden="true" className="size-3" /> : null}
         {item.is_private ? <LockKeyhole aria-hidden="true" className="size-3 text-primary" /> : null}
         <span className="min-w-0 flex-1 truncate">{item.label}</span>
-        {moveMessage ? <span role="status" className="flex shrink-0">
-          <CircleEllipsis aria-hidden="true" className="size-3" />
-          <span className="sr-only">{moveMessage}</span>
-        </span> : null}
         {continuesAfter ? <ArrowRight aria-hidden="true" className="size-3" /> : null}
       </Button>
     </div>
@@ -113,7 +108,7 @@ function AnnotationBar({ segment, days, isDesktop, onSelect, rangeGrip, active, 
 
 export function CalendarWeek({
   week, month, today, isDesktop, eventsByDay, tasksByDay, annotationsByDay, previewDisabled,
-  sourceColorOf, onSelect, moveMessage, onOpenTask, rangeGrip, dragDay, rangePreview,
+  sourceColorOf, onSelect, onOpenTask, rangeGrip, dragDay, rangePreview,
 }: {
   week: WeekRow
   month: string
@@ -125,7 +120,6 @@ export function CalendarWeek({
   previewDisabled: boolean
   sourceColorOf: (id: string) => string | null
   onSelect: (day: string, opener: HTMLElement) => void
-  moveMessage?: (kind: 'task' | 'annotation', id: string) => string | undefined
   onOpenTask: (task: CalendarTask, opener: HTMLElement) => void
   rangeGrip: CalendarGripActions
   dragDay?: string | null
@@ -153,18 +147,16 @@ export function CalendarWeek({
           taskRangeOverflow={tasks.overflow.get(day) ?? 0}
           sourceColorOf={sourceColorOf} onSelect={onSelect} rangeGrip={rangeGrip}
           activeTaskId={rangePreview?.itemKind === 'task' ? rangePreview.id : undefined}
-          previewDisabled={previewDisabled} moveMessage={id => moveMessage?.('task', id)} />
+          previewDisabled={previewDisabled} />
       })}
       {layout.segments.map(segment => (
         <AnnotationBar key={segment.item.id} segment={segment} days={days} isDesktop={isDesktop} onSelect={onSelect}
-          rangeGrip={rangeGrip} active={rangePreview?.itemKind === 'annotation' && rangePreview.id === segment.item.id}
-          moveMessage={moveMessage?.('annotation', segment.item.id)} />
+          rangeGrip={rangeGrip} active={rangePreview?.itemKind === 'annotation' && rangePreview.id === segment.item.id} />
       ))}
       {tasks.segments.map(segment => (
         <CalendarTaskBand key={segment.item.id} segment={segment} week={days} lane={layout.lanes + segment.lane}
           draggable={isDesktop} onOpen={onOpenTask} rangeGrip={rangeGrip}
-          active={rangePreview?.itemKind === 'task' && rangePreview.id === segment.item.id}
-          moveMessage={moveMessage?.('task', segment.item.id)} />
+          active={rangePreview?.itemKind === 'task' && rangePreview.id === segment.item.id} />
       ))}
     </div>
   )

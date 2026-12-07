@@ -28,6 +28,10 @@ export type CalendarMoveOperation = MoveIdentity & (
 )
 export type CalendarMoveRevision = { updatedAt: string | null; version?: number }
 export type CalendarMoveConfirmation = CalendarMoveRevision & { undoEligible: boolean }
+export type CalendarMoveExecution = {
+  retryUnknownAnnotation?: boolean
+  onScheduleCommand?: (id: string) => void
+}
 
 export class CalendarMoveUnconfirmed extends Error {
   readonly waitForOutbox: boolean
@@ -311,7 +315,8 @@ export async function reconcileCalendarMove(operation: CalendarMoveOperation, pr
 }
 
 export async function executeCalendarMove(
-  operation: CalendarMoveOperation, principal: string, retryUnknownAnnotation = false,
+  operation: CalendarMoveOperation, principal: string,
+  { retryUnknownAnnotation, onScheduleCommand }: CalendarMoveExecution = {},
 ): Promise<CalendarMoveConfirmation> {
   const allowPublicOffline = operation.kind === 'task' && !operation.copyId && operation.allowPublicOffline
   assertCalendarMoveAccess(operation.isPrivate, principal, allowPublicOffline)
@@ -346,7 +351,7 @@ export async function executeCalendarMove(
         ...operation.before, starts_on: operation.before.starts_on ?? null,
         is_private: operation.isPrivate, updated_at: operation.expectedUpdatedAt,
       },
-    }, (updatedAt, version) => { ack = { updatedAt, version } })
+    }, (updatedAt, version) => { ack = { updatedAt, version } }, onScheduleCommand)
     try {
       if (navigator.onLine === false) throw new CalendarMoveUnconfirmed(true)
       const revision = await confirmTaskMove(operation, principal)
@@ -364,6 +369,12 @@ export async function executeCalendarMove(
     } catch (error) {
       if (!(error instanceof CalendarMoveUnconfirmed)) throw error
     }
+    // A failed read of the destination alone cannot establish that resending is safe.
+    const current = await readAnnotation(operation, operation.before.starts_on, principal)
+      .catch(() => { throw new CalendarMoveUnconfirmed() })
+    if (!current || current.is_private !== operation.isPrivate ||
+      !sameDates(current, operation.before) || !sameTaskInstant(current.updated_at, operation.expectedUpdatedAt))
+      throw new CalendarMoveUnconfirmed()
   }
   try {
     const row = await apiRequest<DayAnnotation>(`/api/calendar/annotations/${operation.id}/schedule`, {

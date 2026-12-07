@@ -12,12 +12,11 @@ import type { CalendarMoveTarget, TaskCalendarIntent } from '@/calendar-move'
 import { startCalendarDrag, type CalendarGripActions } from '@/calendar-drag'
 
 /** A Task-specific item for the shared week lanes. The caller owns lane placement. */
-export function CalendarTaskBand({ segment, week, lane, draggable, moveMessage, onOpen, rangeGrip, active }: {
+export function CalendarTaskBand({ segment, week, lane, draggable, onOpen, rangeGrip, active }: {
   segment: WeekRangeSegment<TaskRange>
   week: string[]
   lane: number
   draggable: boolean
-  moveMessage?: string
   onOpen: (task: CalendarTask, opener: HTMLElement) => void
   rangeGrip: CalendarGripActions
   active: boolean
@@ -63,7 +62,6 @@ export function CalendarTaskBand({ segment, week, lane, draggable, moveMessage, 
       <span className="min-w-0 truncate">{task.title}</span>
       {continuesAfter ? <span aria-label="Còn tiếp">›</span> : null}
     </Button>
-    {moveMessage ? <span className="px-1 text-xs" role="status" aria-label={moveMessage}>…</span> : null}
     <TaskOutcomeBadge status={task.status} iconOnly />
   </div>
 }

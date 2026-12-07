@@ -130,7 +130,7 @@ export function CalendarMoveDialog({ target, opener, onMove, onClose }: {
           {message ?? planError}
         </p> : null}
         {pending ? <p ref={progress} tabIndex={-1} role="status" className="text-xs text-muted-foreground">
-          Đang xử lý lần chuyển. Nếu cần xác minh thêm, Lịch sẽ hiện trạng thái sau khi đóng.
+          Đang xử lý lần chuyển. Xem trạng thái sau khi đóng trong Hàng đợi gửi.
         </p> : null}
         <div className="flex flex-wrap gap-2">
           <Button type="button" variant="outline" className="min-h-11" onClick={requestClose} disabled={pending}>Huỷ</Button>

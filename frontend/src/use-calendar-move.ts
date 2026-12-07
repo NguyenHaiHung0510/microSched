@@ -1,14 +1,12 @@
 import { type QueryClient, useQueryClient } from '@tanstack/react-query'
 import { useSyncExternalStore } from 'react'
-import { toast } from 'sonner'
-import { importErrorMessage } from '@/calendar-ui'
 import {
   assertCalendarMoveAccess, executeCalendarMove, planCalendarMove, reconcileCalendarMove,
   taskDuplicateHasOutboxWork, taskMoveHasOutboxWork, type CalendarMoveDestination, type CalendarMoveTarget,
 } from '@/calendar-move'
 import { createCalendarMoveQueue } from '@/calendar-move-queue'
 import { registerInSessionDraft } from '@/draft-baselines'
-import { getSnapshot, subscribe, unlocked } from '@/outbox/core'
+import { getSnapshot, known, maskedTaskIds, subscribe, unlocked } from '@/outbox/core'
 import { reminderKey } from '@/reminder-ui'
 import { uuidv7 } from '@/lib/uuidv7'
 
@@ -18,7 +16,16 @@ function queueFor(client: QueryClient) {
   const existing = queues.get(client)
   if (existing) return existing
   const queue = createCalendarMoveQueue({
-    access: () => ({ principal: getSnapshot().context.principal, privateOpen: unlocked() }),
+    access: () => {
+      const privateOpen = unlocked()
+      const snapshot = getSnapshot()
+      return {
+        principal: snapshot.authRequired ? '' : snapshot.context.principal,
+        privateOpen,
+        maskedTasks: privateOpen ? undefined : maskedTaskIds(),
+        taskVersion: id => known('task', id)?.version,
+      }
+    },
     execute: executeCalendarMove,
     reconcile: reconcileCalendarMove,
     hasOutboxWork: taskMoveHasOutboxWork,
@@ -30,34 +37,26 @@ function queueFor(client: QueryClient) {
       }
       void client.invalidateQueries({ queryKey: reminderKey })
     },
-    saved: (undo, copied) => {
-      if (!undo) { toast(copied ? 'Đã nhân bản task' : 'Đã xác minh ngày đã lưu'); return }
-      const toastId = toast('Đã chuyển ngày', {
-        duration: 8000,
-        action: { label: 'Hoàn tác', onClick: undo.run },
-        onDismiss: undo.release,
-        onAutoClose: undo.release,
-      })
-      return () => { toast.dismiss(toastId) }
-    },
-    unconfirmed: awaitingOutbox => {
-      toast(awaitingOutbox
-        ? 'Lần chuyển ngày đang chờ đồng bộ và xác minh.'
-        : 'Chưa xác minh được lần chuyển ngày. Xem trạng thái tại mục trên lịch.')
-    },
-    privateDraftDropped: notice => {
-      toast(notice === 'uncertain'
-        ? 'Chưa rõ lần chuyển đã lưu hay chưa. Kiểm tra lại sau khi mở khóa riêng tư.'
-        : 'Đã bỏ đích chuyển chưa gửi khi khóa riêng tư.')
-    },
-    failed: error => { toast.error(importErrorMessage(error)) },
     watch: callback => {
       const unsubscribe = subscribe(callback)
+      const unsubscribeQueries = client.getQueryCache().subscribe(event => {
+        const family = event.query.queryKey[0]
+        if (event.type === 'updated' && event.action.type === 'success' &&
+          (family === 'tasks' || family === 'calendar' && event.query.queryKey[1] === 'tasks')) callback()
+      })
+      const annotationEdited = (event: Event) => {
+        const { path, body } = (event as CustomEvent<{ path: string; body?: { is_private?: boolean } }>).detail
+        const id = /^\/api\/calendar\/annotations\/([0-9a-f-]+)$/.exec(path)?.[1]
+        if (id) queue.annotationEdited(id, body?.is_private)
+      }
       window.addEventListener('microsched:visibility', callback)
+      window.addEventListener('microsched:api', annotationEdited)
       window.addEventListener('online', callback)
       return () => {
         unsubscribe()
+        unsubscribeQueries()
         window.removeEventListener('microsched:visibility', callback)
+        window.removeEventListener('microsched:api', annotationEdited)
         window.removeEventListener('online', callback)
       }
     },
@@ -86,19 +85,34 @@ export function useCalendarMove() {
     check: queue.check,
     confirm: queue.confirm,
     dismiss: queue.dismiss,
-    observeCalendarItem: queue.observeCalendarItem,
     pending: queue.pending(),
+    observeCalendarItem: queue.observeCalendarItem,
+    notices: queue.notices(),
+    reportFailure(error: Error) {
+      queue.reportFailure(error, getSnapshot().context.principal)
+    },
     extensionRange(target: CalendarMoveTarget) {
       const operation = planCalendarMove({ ...target, intent: 'extend' }, target.grabbedDay)
       return queue.extensionRange(operation, getSnapshot().context.principal)
     },
-    async move(target: CalendarMoveTarget, destination: CalendarMoveDestination, { allowPublicOffline = false } = {}) {
-      const principal = assertCalendarMoveAccess(target.item.is_private, undefined, allowPublicOffline)
-      const copyId = target.kind === 'task' && target.intent === 'copy' ? uuidv7() : undefined
-      const operation = planCalendarMove(target, destination, copyId)
-      return queue.submit(operation.kind === 'task' && allowPublicOffline
-        ? { ...operation, allowPublicOffline: true }
-        : operation, principal)
+    async move(target: CalendarMoveTarget, destination: CalendarMoveDestination, { allowPublicOffline = false, reportToOutbox = false } = {}) {
+      let principal: string
+      let operation: ReturnType<typeof planCalendarMove>
+      try {
+        principal = assertCalendarMoveAccess(target.item.is_private, undefined, allowPublicOffline)
+        const copyId = target.kind === 'task' && target.intent === 'copy' ? uuidv7() : undefined
+        operation = planCalendarMove(target, destination, copyId)
+      } catch (error) {
+        if (!reportToOutbox) throw error
+        if (target.intent === 'extend') {
+          queue.reportFailure(Error('Không thể kéo giãn khoảng ngày. Kiểm tra kết nối và quyền hiện tại.'), getSnapshot().context.principal)
+          return
+        }
+        queue.reportFailure(error, getSnapshot().context.principal)
+        return
+      }
+      if (operation.kind === 'task' && allowPublicOffline) operation = { ...operation, allowPublicOffline: true }
+      return queue.submit(operation, principal, { reportToOutbox })
     },
   }
 }
