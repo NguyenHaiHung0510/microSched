@@ -28,6 +28,10 @@ export function taskContractAck(row: Command, body: Fields, response: unknown): 
   if (typeof task.status_transition_required !== 'boolean') return false
   // A create replay acknowledges the original UUID even if a later edit changed its fields.
   if (row.kind === 'task.create') return true
+  if (typeof body.expected_version === 'number' && task.version < body.expected_version) return false
+  if (row.kind === 'task.update' && ['title','body_md','priority','is_private'].some(
+    field => field in body && task[field] !== body[field],
+  )) return false
   return !('starts_on' in body) || task.starts_on === body.starts_on
 }
 

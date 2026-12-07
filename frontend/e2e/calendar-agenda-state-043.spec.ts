@@ -79,7 +79,7 @@ test('agenda task toggle admits once and replays the same command after transpor
   await toggle.click()
   await expect.poll(() => requests).toBe(1)
   const admitted=(await collectQueue(page)).rows[0]
-  await expect(toggle).toBeEnabled()
+  await expect(toggle).toBeDisabled()
   await expect(toggle).toBeChecked()
   await expect(page.getByTestId('outbox-trigger')).toBeVisible()
   release?.()
@@ -88,6 +88,7 @@ test('agenda task toggle admits once and replays the same command after transpor
   fail = false
   // No second user toggle: retry the same admitted absolute command.
   await expect.poll(async()=>(await collectQueue(page)).rows.length).toBe(0)
+  await expect(toggle).toBeEnabled()
   await expect(toggle).toBeChecked()
   expect(requests).toBe(2)
 })

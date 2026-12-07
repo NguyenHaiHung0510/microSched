@@ -69,7 +69,9 @@ test('calendar scrollbar stays inset inside a separate frame and scrolling still
   const scroll = page.getByTestId('calendar-scroll-container')
   await expect(scroll).toBeVisible()
   const geometry = await scroll.evaluate(el => {
-    const frame = el.parentElement!, a = el.getBoundingClientRect(), b = frame.getBoundingClientRect()
+    const frame = el.closest<HTMLElement>('[data-testid="calendar-scroll-frame"]')
+    if (!frame) throw new Error('Calendar scroll frame missing')
+    const a = el.getBoundingClientRect(), b = frame.getBoundingClientRect()
     return { left: a.left-b.left, right: b.right-a.right, top: a.top-b.top, frameOverflow: getComputedStyle(frame).overflow,
       scrollable: el.scrollHeight > el.clientHeight, gutter: getComputedStyle(el).scrollbarGutter }
   })

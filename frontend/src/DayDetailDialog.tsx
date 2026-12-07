@@ -1,4 +1,5 @@
 import { taskRequest } from '@/outbox/adapters'
+import { maskedTaskIds } from '@/outbox/core'
 import { useTaskProjection } from '@/outbox/view'
 import { useEffect, useMemo, useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
@@ -33,7 +34,7 @@ import {
   DialogTitle,
 } from '@/components/ui/dialog'
 import { EventForm } from '@/EventForm'
-import { TaskForm } from '@/TaskForm'
+import { TaskForm, type TaskPickerReceipt } from '@/TaskForm'
 import { TaskOutcomeBadge, TaskStatusActions, TaskStatusToggle } from '@/TaskStatusActions'
 import { CalendarTaskDateControls } from '@/CalendarTaskBand'
 import { cn } from '@/lib/utils'
@@ -283,6 +284,8 @@ export function DayDetailDialog({
   sourceById,
   privateLocked,
   onRequestMove,
+  pickerReceipt,
+  onCancelTaskPicker,
   onMoveTask,
   moveStatus,
   onCheckMove,
@@ -298,6 +301,8 @@ export function DayDetailDialog({
   sourceById: Map<string, CalendarSource>
   privateLocked: boolean
   onRequestMove?: (target: CalendarMoveTarget, opener: HTMLElement, retainEditor?: boolean) => void
+  pickerReceipt?: TaskPickerReceipt | null
+  onCancelTaskPicker?: (taskId: string) => void
   onMoveTask: (task: CalendarTask, day: string) => Promise<void>
   moveStatus: (kind: CalendarMoveKind, id: string) => CalendarMoveStatus | undefined
   onCheckMove: (kind: CalendarMoveKind, id: string) => void
@@ -320,13 +325,24 @@ export function DayDetailDialog({
   const [deleteEventConfirm, setDeleteEventConfirm] = useState<CalendarEvent | null>(null)
   useEffect(() => {
     const mask = () => {
-      setTaskEdit(task => task?.is_private ? null : task)
+      const masked = maskedTaskIds()
+      setTaskEdit(task => task && (task.is_private || masked.has(task.id)) ? null : task)
       setMoveTasks(tasks => tasks.filter(task => !task.is_private))
       setAnnotationForm(form => form?.mode === 'edit' && form.annotation.is_private ? null : form)
     }
     window.addEventListener('microsched:visibility', mask)
     return () => window.removeEventListener('microsched:visibility', mask)
   }, [])
+
+  function openTaskEditor(task: CalendarTask) {
+    onCancelTaskPicker?.(task.id)
+    setTaskEdit(task)
+  }
+
+  function closeTaskEditor() {
+    if (taskEdit) onCancelTaskPicker?.(taskEdit.id)
+    setTaskEdit(null)
+  }
 
   const refreshCalendar = () =>
     void queryClient.invalidateQueries({ queryKey: CALENDAR_FAMILY_KEY })
@@ -411,10 +427,11 @@ export function DayDetailDialog({
     mutationFn: ({ taskId, payload }: { taskId: string; payload: Partial<TaskWritePayload> }) =>
       taskRequest<CalendarTask>(`/api/tasks/${taskId}`, {
         method: 'PATCH',
+        awaitTaskVersionAck: true,
         body: JSON.stringify(payload),
       }),
     onSuccess: () => {
-      setTaskEdit(null)
+      closeTaskEditor()
       refreshAll()
     },
   })
@@ -503,7 +520,7 @@ export function DayDetailDialog({
     setMoveTasks([])
     setMoveCursor(null)
     setMoveError(null)
-    setTaskEdit(null)
+    closeTaskEditor()
   }
 
   const editingIcsEvent =
@@ -732,7 +749,7 @@ export function DayDetailDialog({
                             'h-auto min-w-0 max-w-full flex-col items-start justify-start whitespace-normal [overflow-wrap:anywhere] p-1 text-left text-sm font-semibold hover:bg-transparent hover:underline',
                             task.status === 'completed' && 'line-through',
                           )}
-                          onClick={() => setTaskEdit(task)}
+                          onClick={() => openTaskEditor(task)}
                         >
                           {task.title}
                           {task.is_private ? <PrivateMarker /> : null}
@@ -773,7 +790,7 @@ export function DayDetailDialog({
                 day={day}
                 open={open}
                 privateLocked={privateLocked}
-                onEditTask={(task) => setTaskEdit(task)}
+                onEditTask={openTaskEditor}
                 onMoveTask={(task) => moveTask(task)}
                 onDeleteTask={(taskId) => deleteTask.mutate(taskId)}
                 moveStatus={moveStatus}
@@ -873,7 +890,7 @@ export function DayDetailDialog({
         </DialogContent>
       </Dialog>
 
-      <Dialog open={taskEdit !== null} onOpenChange={(next) => !next && setTaskEdit(null)}>
+      <Dialog open={taskEdit !== null} onOpenChange={(next) => !next && closeTaskEditor()}>
         <DialogContent className="max-h-[85vh] overflow-y-auto sm:max-w-lg">
           <DialogHeader>
             <DialogTitle>Sửa · {taskEdit?.title}</DialogTitle>
@@ -886,19 +903,16 @@ export function DayDetailDialog({
             <TaskForm
               key={currentTaskEdit.id}
               initial={currentTaskEdit}
+              pickerReceipt={pickerReceipt}
+              submitError={editTask.error}
               submitLabel="Lưu thay đổi"
               pending={editTask.isPending}
-              onSubmit={(_, calendarPatch) =>
-                editTask.mutate({ taskId: currentTaskEdit.id, payload: calendarPatch })
+              onSubmit={(patch) =>
+                editTask.mutate({ taskId: currentTaskEdit.id, payload: patch })
               }
-              onCancel={() => setTaskEdit(null)}
+              onCancel={closeTaskEditor}
             />
           </> : null}
-          {editTask.isError ? (
-            <p className="text-sm text-bad" role="alert">
-              {importErrorMessage(editTask.error)}
-            </p>
-          ) : null}
         </DialogContent>
       </Dialog>
 

@@ -800,6 +800,7 @@ const TaskCard = memo(function TaskCard({
     ) =>
       apiRequest<Task>(`/api/tasks/${task.id}`, {
         method: 'PATCH',
+        awaitTaskVersionAck: true,
         body: JSON.stringify({
           ...payload,
           ...(isTaskOutcome(task.status) && { expected_version: payload.expected_version ?? task.version }),
@@ -1157,6 +1158,7 @@ const TaskCard = memo(function TaskCard({
               initial={task}
               submitLabel="Lưu thay đổi"
               pending={update.isPending}
+              submitError={update.error}
               onSubmit={(payload) => update.mutate(payload)}
               onCancel={() => setEditing(false)}
             />

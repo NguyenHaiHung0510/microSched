@@ -10,25 +10,33 @@ function task(id: string, before: string, after: string): CalendarMoveOperation 
   }
 }
 
+function pendingConfirmation() {
+  let resolve!: (value: CalendarMoveConfirmation) => void
+  const promise = new Promise<CalendarMoveConfirmation>(done => { resolve = done })
+  return { promise, resolve }
+}
+
 function setup() {
   const access = { principal: 'synthetic', privateOpen: true }
   let environmentChanged = () => {}
   const execute = vi.fn<(_operation: CalendarMoveOperation, _principal: string) => Promise<CalendarMoveConfirmation>>()
-    .mockResolvedValue({ updatedAt: null, undoEligible: true })
+    .mockResolvedValue({ updatedAt: '2026-12-06T10:00:00Z', version: 2, undoEligible: true })
   const verify = vi.fn<(_operation: CalendarMoveOperation, _principal: string) => Promise<CalendarMoveRevision>>()
     .mockResolvedValue({ updatedAt: null })
   const saved = vi.fn<(_undo?: { run: () => void; release: () => void }) => void>()
   const hasOutboxWork = vi.fn(() => false)
   const failed = vi.fn()
+  const privateDraftDropped = vi.fn()
   const queue = createCalendarMoveQueue({
     access: () => access, execute, reconcile: verify, saved, hasOutboxWork, failed,
-    refresh: vi.fn(), unconfirmed: vi.fn(),
+    refresh: vi.fn(), unconfirmed: vi.fn(), privateDraftDropped,
     watch: callback => {
       environmentChanged = callback
       return () => { environmentChanged = () => {} }
     },
   })
-  return { queue, execute, verify, saved, hasOutboxWork, failed, access, environmentChanged: () => environmentChanged() }
+  return { queue, execute, verify, saved, hasOutboxWork, failed, access, privateDraftDropped,
+    environmentChanged: () => environmentChanged() }
 }
 
 it('accepts a different item during an unknown ACK and coalesces the same item until its existing outbox settles', async () => {
@@ -49,14 +57,58 @@ it('accepts a different item during an unknown ACK and coalesces the same item u
   expect(saved).toHaveBeenCalledTimes(1)
 
   hasOutboxWork.mockReturnValue(false)
-  verify.mockResolvedValueOnce({ updatedAt: null, version: 3 })
+  verify.mockResolvedValue({ updatedAt: null, version: 3 })
   environmentChanged()
-  await vi.waitFor(() => expect(saved).toHaveBeenCalledTimes(2))
-  expect(execute.mock.calls.map(([op]) => op)).toEqual([first, other])
-  expect(saved.mock.calls[1][0]).toBeUndefined()
-  expect(queue.pending()[0]).toMatchObject({ blocked: true, destination: { due_on: '2026-12-09' } })
-  queue.check('task', 'a', true)
+  await vi.waitFor(() => expect(queue.pending()[0].confirmationSource).toMatchObject({ due_on: '2026-12-07' }))
   expect(execute).toHaveBeenCalledTimes(2)
+  expect(execute.mock.calls.map(([op]) => op)).toEqual([first, other])
+  expect(saved).toHaveBeenCalledTimes(1)
+  await queue.confirm('task', 'a')
+  expect(execute).toHaveBeenLastCalledWith({
+    ...task('a', '07', '09'), expectedVersion: 3,
+  }, 'synthetic')
+})
+
+it('does not send 7→9 or offer Undo when another writer made 6→7 already current', async () => {
+  const { queue, execute, saved, verify } = setup()
+  const revision = '2026-12-06T12:00:00Z'
+  const first = pendingConfirmation()
+  execute.mockReturnValueOnce(first.promise)
+  const moving = queue.submit(task('a', '06', '07'), 'synthetic')
+  await queue.submit(task('a', '07', '09'), 'synthetic')
+  first.resolve({ updatedAt: revision, version: 2, undoEligible: false })
+  await moving
+  expect(execute).toHaveBeenCalledTimes(1)
+  expect(saved.mock.calls.every(([undo]) => undo === undefined)).toBe(true)
+  expect(queue.pending()[0]).toMatchObject({
+    destination: { due_on: '2026-12-09' }, confirmationSource: { due_on: '2026-12-07' },
+  })
+  // The dates and timestamp can match while the aggregate version advances.
+  verify.mockResolvedValue({ updatedAt: revision, version: 3 })
+  await queue.confirm('task', 'a')
+  expect(execute).toHaveBeenCalledTimes(1)
+  await queue.confirm('task', 'a')
+  expect(execute).toHaveBeenLastCalledWith({
+    ...task('a', '07', '09'), expectedUpdatedAt: revision, expectedVersion: 3,
+  }, 'synthetic')
+})
+
+it('automatically sends the latest queued destination after the predecessor receives an exact write ACK', async () => {
+  const { queue, execute, saved, verify } = setup()
+  const stamp = '2026-12-06T11:30:00Z'
+  const first = pendingConfirmation()
+  execute.mockReturnValueOnce(first.promise)
+  const moving = queue.submit(task('a', '06', '07'), 'synthetic')
+  await queue.submit(task('a', '07', '08'), 'synthetic')
+  await queue.submit(task('a', '07', '09'), 'synthetic')
+  first.resolve({ updatedAt: stamp, version: 4, undoEligible: true })
+  await moving
+  await vi.waitFor(() => expect(saved).toHaveBeenCalledTimes(1))
+  expect(execute).toHaveBeenCalledTimes(2)
+  expect(execute).toHaveBeenLastCalledWith({
+    ...task('a', '07', '09'), expectedUpdatedAt: stamp, expectedVersion: 4,
+  }, 'synthetic')
+  expect(verify).not.toHaveBeenCalled()
 })
 
 it('checks each unknown annotation without reissuing it or admitting a newer move too early', async () => {
@@ -74,10 +126,14 @@ it('checks each unknown annotation without reissuing it or admitting a newer mov
   expect(saved).not.toHaveBeenCalled()
   expect(execute).toHaveBeenCalledTimes(1)
   queue.check('annotation', 'range')
+  await vi.waitFor(() => expect(queue.pending()[0].confirmationSource).toEqual(first.after))
+  expect(execute).toHaveBeenCalledTimes(1)
+  expect(saved).not.toHaveBeenCalled()
+  await queue.confirm('annotation', 'range')
   await vi.waitFor(() => expect(saved).toHaveBeenCalledTimes(1))
   expect(verify).toHaveBeenLastCalledWith(first, 'synthetic')
-  expect(execute).toHaveBeenCalledTimes(1)
-  expect(queue.pending()[0]).toMatchObject({ blocked: true, destination: last.after })
+  expect(execute).toHaveBeenCalledTimes(2)
+  expect(execute).toHaveBeenLastCalledWith({ ...last, before: first.after }, 'synthetic')
 })
 
 it('revokes the old Undo when a newer move starts, and reverses only the last confirmed position', async () => {
@@ -90,12 +146,14 @@ it('revokes the old Undo when a newer move starts, and reverses only the last co
   expect(execute).toHaveBeenCalledTimes(2)
   saved.mock.calls[1][0]!.run()
   await vi.waitFor(() => expect(saved).toHaveBeenCalledTimes(3))
-  expect(execute).toHaveBeenLastCalledWith({ ...task('a', '09', '07'), expectedUpdatedAt: null, allowPublicOffline: false }, 'synthetic')
+  expect(execute).toHaveBeenLastCalledWith({
+    ...task('a', '09', '07'), expectedUpdatedAt: '2026-12-06T10:00:00Z', expectedVersion: 2, allowPublicOffline: false,
+  }, 'synthetic')
   expect(saved).toHaveBeenLastCalledWith()
 })
 
 it('purges the private in-session intent on lock and discards a late readback', async () => {
-  const { queue, execute, verify, saved, access, hasOutboxWork, environmentChanged } = setup()
+  const { queue, execute, verify, saved, access, hasOutboxWork, privateDraftDropped, environmentChanged } = setup()
   const first = { ...task('private', '06', '07'), isPrivate: true }
   hasOutboxWork.mockReturnValue(true)
   execute.mockRejectedValueOnce(new CalendarMoveUnconfirmed(true))
@@ -109,6 +167,9 @@ it('purges the private in-session intent on lock and discards a late readback', 
   await vi.waitFor(() => expect(queue.status('task', 'private')).toBeUndefined())
   expect(execute).toHaveBeenCalledTimes(1)
   expect(saved).not.toHaveBeenCalled()
+  expect(privateDraftDropped.mock.calls).toEqual([[]])
+  environmentChanged()
+  expect(privateDraftDropped).toHaveBeenCalledTimes(1)
 })
 
 it('cancels the queued destination when the latest choice is already in flight', async () => {

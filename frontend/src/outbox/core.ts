@@ -30,6 +30,7 @@ const cancelled = new Map<string,Command[]>()
 let admitting = 0
 const reconciling = new Map<string,Command[]>()
 const calendarScheduleAcks = new Map<string, (updatedAt: string, version: number) => void>()
+const taskEditAcks = new Map<string, (row: Fields) => void>()
 export const getSnapshot = () => snapshot
 export const subscribe = (fn:() => void) => { listeners.add(fn); return () => listeners.delete(fn) }
 export const unlocked = () => context.privateUntil > Date.now()
@@ -102,6 +103,38 @@ export function effectivePrivate(row:Pick<Command,'kind'|'parent'|'requires_priv
   const sourceCreate = ref ? snapshot.rows.find(r => r.kind==='entry.create' && r.entity===ref && r.principal===context.principal) : undefined
   const sourceParent = known('tracker',String(source?.tracker_id??sourceCreate?.parent??''))
   return row.requires_private || Boolean(ref && sourceParent?.is_private !== false) || (parent ? parent.is_private !== false : row.kind==='task.create' ? false : !pendingParent)
+}
+
+function recoverableTaskHold(row: Command, owner: string, now: number): boolean {
+  return (row.kind === 'task.schedule' || needsTaskContract(row)) && row.version === 1 && row.principal === owner &&
+    row.state === 'held' && row.reason === unsupportedCommandReason && !row.invalid &&
+    row.requires_private === false && (row.kind === 'task.create' || known('task', row.parent)?.is_private === false) &&
+    Number.isSafeInteger(row.operation_id) && row.operation_id! > 0 &&
+    Number.isSafeInteger(row.attempt) && row.attempt >= 0 && row.attempt < Number.MAX_SAFE_INTEGER &&
+    typeof row.attempted === 'boolean' &&
+    Number.isFinite(row.expires_at) && row.expires_at > now &&
+    Number.isFinite(row.next_due) && (row.transport_until === undefined || Number.isFinite(row.transport_until))
+}
+
+function unchangedHeldCommand(current: Command, checked: Command): boolean {
+  const fields = [
+    'id', 'kind', 'principal', 'entity', 'parent', 'aggregate', 'payload', 'digest', 'envelope_digest', 'byte_length',
+    'predecessor', 'dependency', 'expires_at', 'requires_private', 'attempt', 'attempted', 'next_due', 'transport_until',
+  ] as const
+  return fields.every(field => current[field] === checked[field])
+}
+
+function canSendRecoveredTask(row: Command, owner: string): boolean {
+  const now = Date.now()
+  return navigator.onLine && context.verified && context.principal === owner && context.expires > now &&
+    (!needsTaskContract(row) || context.taskContractVersion === 2) &&
+    recoverableTaskHold(row, owner, now)
+}
+
+function hasTaskHoldToSend(): boolean {
+  const now = Date.now()
+  return snapshot.rows.some(row => recoverableTaskHold(row, context.principal, now) &&
+    row.next_due <= now && (row.transport_until ?? 0) <= now)
 }
 export function visibleCommands(state = snapshot):Command[] {
   return [...state.rows,...[...reconciling.values()].flat()].filter(row =>
@@ -209,6 +242,7 @@ export async function startOutbox(queryClient:QueryClient):Promise<void> {
           if(key.startsWith('tracker:') && !ids.has(String(row.id)) || key.startsWith('entry:') && !ids.has(String(row.tracker_id))) confirmed.delete(key)
       }
       if (path.startsWith('/api/tasks') || path.startsWith('/api/tracker/')) remember(body)
+      if (path.startsWith('/api/tasks') && hasTaskHoldToSend()) wake()
       if (path === '/api/private/lock') { lockRequested=false;lockLocal() }
       if (path === '/api/private/unlock') { lockRequested=false;privateEpoch++;checkedGeneration=-1; wake() }
     })
@@ -243,6 +277,52 @@ export async function admitCalendarTaskSchedule(
   } catch (error) {
     release()
     throw error
+  }
+}
+
+export class RejectedTaskEdit extends ApiError {
+  readonly commandId: string
+
+  constructor(commandId: string, message: string) {
+    super(409, message)
+    this.commandId = commandId
+  }
+}
+
+/** Keep the editor draft until this versioned PATCH has a write acknowledgement. */
+export async function admitVersionedTaskEdit(taskId: string, body: Fields): Promise<Fields> {
+  const owner = context.principal
+  const id = uuidv7()
+  let acknowledgement: Fields | undefined
+  taskEditAcks.set(id, row => { acknowledgement = row })
+  try {
+    const command = await admit('task.update', taskId, taskId, body, id)
+    return await new Promise<Fields>((resolve, reject) => {
+      const waiting = () => new ApiError(0, 'Thay đổi đang được giữ trong hàng đợi. Bản nháp vẫn mở để bạn kiểm tra.')
+      const finish = (error?: Error) => {
+        clearTimeout(timer)
+        unsubscribe()
+        window.removeEventListener('offline', check)
+        if (error) reject(error)
+        else resolve(acknowledgement!)
+      }
+      const check = () => {
+        if (context.principal !== owner || command.requires_private && !unlocked()) {
+          finish(new ApiError(0, 'Phiên hoặc quyền riêng tư đã đổi.'))
+          return
+        }
+        if (acknowledgement) { finish(); return }
+        const row = snapshot.rows.find(row => row.id === id && row.principal === owner)
+        if (row?.state === 'rejected') finish(new RejectedTaskEdit(id, row.reason))
+        else if (!navigator.onLine || !row || row.state === 'held' || row.state === 'unknown') finish(waiting())
+      }
+      const timer = setTimeout(() => finish(waiting()), 20000)
+      const unsubscribe = subscribe(check)
+      window.addEventListener('offline', check)
+      check()
+    })
+  } finally {
+    taskEditAcks.delete(id)
   }
 }
 
@@ -432,50 +512,74 @@ export async function flush():Promise<void> {
   if (!navigator.locks) { publish({capability:'Trình duyệt chưa hỗ trợ đồng bộ an toàn; đang giữ'}); return }
   running = true
   try {
-    await navigator.locks.request('microsched-outbox-flush',{ifAvailable:true},async lock => {
+    // A legacy tab may broadcast its hold before releasing the flush lock.
+    // Queue for that same lock when repair is ready instead of losing the wake.
+    await navigator.locks.request('microsched-outbox-flush',{ifAvailable:!hasTaskHoldToSend()},async lock => {
       if (!lock) return
       const current = await db.rows.where('principal').equals(context.principal).toArray()
       if(!current.length)return
       const notBefore=Math.max(0,...current.map(r => r.transport_until??0))
       if(notBefore>Date.now()){schedule(notBefore);return}
       if(!await capability())return
-      // An older open bundle can hold a valid new envelope before this bundle
-      // takes the existing cross-tab flush lock. Only recover that exact case.
-      for (const row of current) {
-        if (row.state !== 'held' || row.reason !== unsupportedCommandReason ||
-          (row.kind !== 'task.schedule' && !needsTaskContract(row))) continue
-        try { await decode(row) } catch { continue }
-        await db.rows.update(row.operation_id!,{state:row.attempted?'unknown':'pending',reason:''})
-      }
+      const checkedHolds = new Set<string>()
       while (navigator.onLine && context.verified && capable) {
         const owner = context.principal
         const all = (await db.rows.toArray()).sort(byOrder)
         const dangling = all.filter(r => r.principal===owner && (r.predecessor && !all.some(p => p.id===r.predecessor) || r.dependency && !all.some(p => p.id===r.dependency)))
         for (const broken of dangling) await hold(broken,'Thiếu lệnh tiền nhiệm; cần kiểm tra')
         const ids = new Set(all.map(r => r.id))
-        const row = all.find(r => r.principal===owner && r.state!=='rejected' && r.state!=='held' &&
+        const now = Date.now()
+        const canRecover = (row: Command) => !checkedHolds.has(row.id) && row.state === 'held' &&
+          recoverableTaskHold(row, owner, now)
+        const row = all.find(r => r.principal===owner && r.state!=='rejected' && (r.state!=='held' || canRecover(r)) &&
           (!needsFunding(r) || fundingCapable) &&
           (!needsTaskContract(r) || context.taskContractVersion===2) &&
           (!r.predecessor || !ids.has(r.predecessor)) && (!r.dependency || !ids.has(r.dependency)) &&
-          r.next_due<=Date.now() && (!effectivePrivate(r) || unlocked()))
+          r.next_due<=now && (!effectivePrivate(r) || unlocked()))
         if (!row) {
           if (!fundingCapable && all.some(needsFunding)) publish({capability:'Máy chủ chưa hỗ trợ nguồn thu; đang giữ khoản chi. Thử đồng bộ lại sau khi cập nhật.'})
           if (context.taskContractVersion!==2 && all.some(r => r.principal===owner && needsTaskContract(r))) publish({capability:'Máy chủ chưa hỗ trợ khoảng ngày và kết quả Task. Thay đổi đang được giữ.'})
-          const due = all.filter(r => r.principal===owner && r.next_due>Date.now() && r.state!=='held' && r.state!=='rejected').map(r => r.next_due)
+          const due = all.filter(r => r.principal===owner && r.next_due>now && r.state!=='rejected' &&
+            (r.state!=='held' || canRecover(r))).map(r => r.next_due)
           if (due.length) schedule(Math.min(...due))
           break
         }
+        const recovered = row.state === 'held'
+        if (recovered) checkedHolds.add(row.id)
         let body:Fields
-        try { body=await decode(row) } catch { await hold(row,unsupportedCommandReason);await changed();continue }
-        if (row.expires_at<=Date.now()) { await hold(row,'Lệnh hết hạn; cần đối chiếu, không tự xoá');await changed();continue }
+        try { body=await decode(row) } catch {
+          if (!recovered) { await hold(row,unsupportedCommandReason); await changed() }
+          continue
+        }
+        if (recovered && (body.is_private === true ||
+          row.kind === 'task.schedule' && (body.expected_schedule as Fields).is_private !== false ||
+          !canSendRecoveredTask(row, owner))) continue
+        if (row.expires_at<=Date.now()) {
+          if (!recovered) { await hold(row,'Lệnh hết hạn; cần đối chiếu, không tự xoá'); await changed() }
+          continue
+        }
         const claim = await db.transaction('rw',db.rows,async () => {
           const current = await db.rows.get(row.operation_id!)
-          if (!current || current.id!==row.id || current.state==='rejected' || current.state==='held') return false
-          await db.rows.update(row.operation_id!,{state:'sending',attempted:true,attempt:row.attempt+1})
+          if (!current || current.id!==row.id || current.state==='rejected') return false
+          if (recovered ? !unchangedHeldCommand(current, row) ||
+            !canSendRecoveredTask(current, owner) : current.state==='held') return false
+          // Claim the held envelope directly. No intermediate pending state for an old tab to re-hold.
+          await db.rows.update(row.operation_id!,{state:'sending',attempted:true,attempt:current.attempt+1})
           return true
         })
         if (!claim) continue
         await refresh()
+        if (recovered && !canSendRecoveredTask(row, owner)) {
+          await db.transaction('rw',db.rows,async () => {
+            const current = await db.rows.get(row.operation_id!)
+            if (current?.state === 'sending' &&
+              unchangedHeldCommand(current, { ...row, attempted: true, attempt: row.attempt+1 })) {
+              await db.rows.update(row.operation_id!,{state:'held',attempted:row.attempted,attempt:row.attempt})
+            }
+          })
+          await changed()
+          continue
+        }
         try {
           const sentVisibility = privateEpoch
           const target = route(row)
@@ -549,6 +653,9 @@ export async function flush():Promise<void> {
             if (result?.id===row.entity && typeof result.updated_at==='string' && typeof result.version==='number')
               calendarScheduleAcks.get(row.id)?.(result.updated_at,result.version)
           }
+          if (row.kind==='task.update' && context.principal===owner &&
+            sentVisibility===privateEpoch && (!privateTask || privateAllowed && unlocked()) &&
+            typeof body.expected_version==='number') taskEditAcks.get(row.id)?.(response as Fields)
           await changed()
           if (!privateTask || privateAllowed) void reconcile(row,sameVisibility ? response : undefined,owner,privateAllowed)
         } catch (error) {

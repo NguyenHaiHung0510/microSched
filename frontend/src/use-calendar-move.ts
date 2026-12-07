@@ -45,6 +45,7 @@ function queueFor(client: QueryClient) {
         ? 'Lần chuyển ngày đang chờ đồng bộ và xác minh.'
         : 'Chưa xác minh được lần chuyển ngày. Xem trạng thái tại mục trên lịch.')
     },
+    privateDraftDropped: () => { toast('Đã bỏ đích chuyển chưa gửi khi khóa riêng tư.') },
     failed: error => { toast.error(importErrorMessage(error)) },
     watch: callback => {
       const unsubscribe = subscribe(callback)
@@ -79,13 +80,14 @@ export function useCalendarMove() {
         ? { message: 'Bản sao đang chờ đồng bộ', canCheck: false } : undefined)
     },
     check: queue.check,
+    confirm: queue.confirm,
     dismiss: queue.dismiss,
     pending: queue.pending(),
     async move(target: CalendarMoveTarget, day: string, { allowPublicOffline = false } = {}) {
       const principal = assertCalendarMoveAccess(target.item.is_private, undefined, allowPublicOffline)
       const copyId = target.kind === 'task' && target.intent === 'copy' ? uuidv7() : undefined
       const operation = planCalendarMove(target, day, copyId)
-      await queue.submit(operation.kind === 'task' && allowPublicOffline
+      return queue.submit(operation.kind === 'task' && allowPublicOffline
         ? { ...operation, allowPublicOffline: true }
         : operation, principal)
     },

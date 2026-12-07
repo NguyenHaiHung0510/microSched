@@ -1,6 +1,7 @@
 import { useTaskProjection } from '@/outbox/view'
 import { taskRequest as apiRequest } from '@/outbox/adapters'
-import { type FormEvent, useEffect, useId, useState } from 'react'
+import { discardRejected, getSnapshot, known, maskedTaskIds, RejectedTaskEdit, unlocked } from '@/outbox/core'
+import { type FormEvent, useEffect, useId, useRef, useState } from 'react'
 import { ReminderButton } from '@/ReminderEditor'
 import { useMutation, useQueryClient } from '@tanstack/react-query'
 import { Edit3, Plus, Trash2 } from 'lucide-react'
@@ -30,6 +31,7 @@ import {
   type TaskStatus,
   taskInvalidationKey,
   taskPayload,
+  taskReadPath,
   transitionTaskDuePrecision,
 } from '@/task-ui'
 import { todayInVietnam, toVietnamDateTimeInput } from '@/calendar-ui'
@@ -42,8 +44,8 @@ export type TaskItem = {
   position: number
 }
 
-type InitialTask = {
-  id?: string
+export type EditableTask = {
+  id: string
   title: string
   body_md: string | null
   priority: TaskPriority | null
@@ -57,6 +59,22 @@ type InitialTask = {
   items?: TaskItem[]
 }
 
+export type TaskPickerReceipt = { taskId: string; fromVersion: number; version: number }
+
+type TaskFormProps = {
+  submitLabel: string
+  pending: boolean
+  onCancel?: () => void
+} & (
+  | { initial?: undefined; onSubmit: (payload: TaskWritePayload) => void }
+  | {
+      initial: EditableTask
+      onSubmit: (patch: Partial<TaskWritePayload>) => void
+      pickerReceipt?: TaskPickerReceipt | null
+      submitError?: unknown
+    }
+)
+
 const priorityLabels: Record<TaskPriority, string> = {
   p1: 'P1',
   p2: 'P2',
@@ -69,7 +87,7 @@ const duePrecisionLabels: Record<TaskDuePrecision, string> = {
   none: 'Chưa xếp lịch',
 }
 
-function initialDue(initial?: InitialTask): { precision: TaskDuePrecision; day: string; time: string } {
+function initialDue(initial?: EditableTask): { precision: TaskDuePrecision; day: string; time: string } {
   if (!initial) return { precision: 'date', day: todayInVietnam(), time: '' }
   if (initial.due_precision === 'date') {
     return { precision: 'date', day: initial.due_on ?? '', time: '' }
@@ -368,44 +386,36 @@ function PersistedChecklistSection({
   )
 }
 
-export function TaskForm({
-  initial,
-  submitLabel,
-  pending,
-  onSubmit,
-  onCancel,
-}: {
-  initial?: InitialTask
-  submitLabel: string
-  pending: boolean
-  onSubmit: (payload: TaskWritePayload, calendarPatch: Partial<TaskWritePayload>) => void
-  onCancel?: () => void
-}) {
+export function TaskForm(props: TaskFormProps) {
+  const { initial, submitLabel, pending, onCancel } = props
   const taskId = initial?.id
   const titleId = useId()
 
   const [title, setTitle] = useState(initial?.title ?? '')
   const [body, setBody] = useState(initial?.body_md ?? '')
   const [priority, setPriority] = useState<TaskPriority | ''>(initial?.priority ?? '')
-  const [dueInitial] = useState(() => initialDue(initial))
-  const [openedSchedule] = useState(() => ({
-    starts_on: initial?.starts_on ?? null,
-    due_precision: initial?.due_precision,
-    due_on: initial?.due_on,
-    due_at: initial?.due_at,
-    version: initial?.version,
-  }))
+  const [base, setBase] = useState(initial)
+  const dueInitial = initialDue(base)
   const [duePrecision, setDuePrecision] = useState<TaskDuePrecision>(dueInitial.precision)
   const [dueOn, setDueOn] = useState(dueInitial.day)
   const [dueTime, setDueTime] = useState(dueInitial.time)
   const [rangeMode, setRangeMode] = useState(Boolean(initial?.starts_on))
   const [startsOn, setStartsOn] = useState(initial?.starts_on ?? '')
   const [isPrivate, setIsPrivate] = useState(initial?.is_private ?? false)
+  const [conflict, setConflict] = useState<string | null>(null)
+  const [resolvedError, setResolvedError] = useState<unknown>(null)
+  const submitError = props.initial && props.submitError !== resolvedError ? props.submitError : null
+  const draftMessage = conflict ?? (submitError ? errorMessage(submitError) : null)
+  const [refreshing, setRefreshing] = useState(false)
+  const refreshingRef = useRef(false)
+  const busy = pending || refreshing
   useEffect(() => {
-    const mask = () => { if (isPrivate) onCancel?.() }
+    const mask = () => {
+      if (isPrivate || base?.is_private || initial?.is_private || taskId && maskedTaskIds().has(taskId)) onCancel?.()
+    }
     window.addEventListener('microsched:visibility',mask)
     return () => window.removeEventListener('microsched:visibility',mask)
-  }, [isPrivate, onCancel])
+  }, [base?.is_private, initial?.is_private, isPrivate, onCancel, taskId])
 
   // Checklist state for Create mode (draft items before parent exists)
   const [draftItems, setDraftItems] = useState<string[]>([])
@@ -450,8 +460,8 @@ export function TaskForm({
 
   function submit(event: FormEvent) {
     event.preventDefault()
-    if (pending || childPending || (duePrecision !== 'none' && rangeMode && !startsOn)
-      || !canSubmitTask(title, pending, { duePrecision, dueOn, dueTime, startsOn: rangeMode ? startsOn : '' })) return
+    if (busy || refreshingRef.current || childPending || (duePrecision !== 'none' && rangeMode && !startsOn)
+      || !canSubmitTask(title, busy, { duePrecision, dueOn, dueTime, startsOn: rangeMode ? startsOn : '' })) return
     const state: TaskFormState = {
       title,
       body,
@@ -459,32 +469,103 @@ export function TaskForm({
       duePrecision,
       dueOn,
       dueTime,
-      startsOn: duePrecision !== 'none' && rangeMode ? startsOn : initial?.starts_on ? '' : undefined,
+      startsOn: duePrecision !== 'none' && rangeMode ? startsOn : base?.starts_on ? '' : undefined,
       isPrivate,
     }
     const payload = taskPayload(state)
     // The date and time inputs display minutes. Preserve a stored exact instant
     // when only the beginning of a range or another field is edited.
-    if (duePrecision === 'datetime' && initial?.due_precision === 'datetime'
-      && dueOn === dueInitial.day && dueTime === dueInitial.time) payload.due_at = openedSchedule.due_at ?? null
-    if (initial && (isTaskOutcome(initial.status) || (payload.starts_on ?? null) !== openedSchedule.starts_on ||
-      openedSchedule.starts_on !== null && (payload.due_precision !== openedSchedule.due_precision ||
-        payload.due_on !== openedSchedule.due_on || payload.due_at !== openedSchedule.due_at))) {
-      payload.expected_version = openedSchedule.version
-    }
-    if (!taskId) {
+    if (duePrecision === 'datetime' && base?.due_precision === 'datetime'
+      && dueOn === dueInitial.day && dueTime === dueInitial.time) payload.due_at = base.due_at
+    if (!props.initial) {
       const validDraftItems = draftItems.map((item) => item.trim()).filter(Boolean)
-      const create = { ...payload, items: validDraftItems }
-      onSubmit(create, create)
-    } else {
-      const changedSchedule = !sameTaskSchedule(payload, openedSchedule)
-      // A picker can save a separate schedule while this text draft is open.
-      // Only send the form's dates when the user edited them in this form.
-      const calendarPatch = changedSchedule ? { ...payload, expected_version: openedSchedule.version } : {
-        title: payload.title, body_md: payload.body_md, priority: payload.priority, is_private: payload.is_private,
-        expected_version: payload.expected_version,
+      props.onSubmit({ ...payload, items: validDraftItems })
+      return
+    }
+    if (!base) return
+    const changedSchedule = !sameTaskSchedule(payload, base)
+    const changedPrivacy = payload.is_private !== base.is_private
+    const patch: Partial<TaskWritePayload> = {
+      ...(payload.title !== base.title && { title: payload.title }),
+      ...(body !== (base.body_md ?? '') && { body_md: payload.body_md }),
+      ...(payload.priority !== base.priority && { priority: payload.priority }),
+      ...(changedPrivacy && { is_private: payload.is_private }),
+      ...(changedSchedule && {
+        starts_on: payload.starts_on ?? null,
+        due_precision: payload.due_precision, due_on: payload.due_on, due_at: payload.due_at,
+      }),
+    }
+    if (!Object.keys(patch).length) {
+      onCancel?.()
+      return
+    }
+    if (submitError instanceof RejectedTaskEdit) {
+      setConflict('Tải lại Task để bỏ lượt lưu bị từ chối. Nội dung đang nhập vẫn được giữ.')
+      return
+    }
+    const current = known('task', base.id)
+    const outcome = isTaskOutcome(base.status) || isTaskOutcome(props.initial.status) || isTaskOutcome(current?.status)
+    if (changedSchedule || changedPrivacy || outcome) {
+      const receipt = props.pickerReceipt
+      let version = base.version
+      // The picker receipt belongs to this editor and to the exact version
+      // from which it moved. Only the text/priority draft can use its ACK.
+      if (!changedSchedule && !changedPrivacy && receipt && receipt.taskId === base.id &&
+        receipt.fromVersion === version && current?.version === receipt.version &&
+        current.status === base.status && current.is_private === base.is_private) version = receipt.version
+      const latest = Math.max(typeof current?.version === 'number' ? current.version : 0, props.initial.version ?? 0)
+      if (!version || latest > version ||
+        (version === base.version && current?.version === version && current?.is_private !== base.is_private)) {
+        setConflict('Task đã thay đổi hoặc chưa có phiên bản xác nhận. Bản nháp vẫn được giữ.')
+        return
       }
-      onSubmit(payload, calendarPatch)
+      const state = getSnapshot()
+      const aggregate = 'task:' + base.id
+      if (state.reconciling.includes(aggregate) || state.rows.some(row =>
+        row.principal === state.context.principal && row.aggregate === aggregate)) {
+        setConflict('Task còn thay đổi đang chờ. Đợi đồng bộ rồi kiểm tra lại bản nháp.')
+        return
+      }
+      patch.expected_version = version
+    }
+    setConflict(null)
+    props.onSubmit(patch)
+  }
+
+  async function refreshDraftBase() {
+    if (!base || pending || childPending || refreshingRef.current) return
+    refreshingRef.current = true
+    setRefreshing(true)
+    const { principal } = getSnapshot().context
+    try {
+      const latest = await apiRequest<EditableTask>(taskReadPath(`/api/tasks/${base.id}`), { cache: 'no-store' })
+      if (latest.id !== base.id || !latest.version || getSnapshot().context.principal !== principal ||
+        latest.is_private && !unlocked()) throw Error('Task is not visible')
+      const newest = known('task', base.id)
+      if (typeof newest?.version === 'number' && newest.version > latest.version) throw Error('Task changed')
+      if (submitError instanceof RejectedTaskEdit &&
+        getSnapshot().rows.some(row => row.id === submitError.commandId && row.principal === principal)) {
+        await discardRejected(submitError.commandId)
+      }
+      if (getSnapshot().context.principal !== principal || latest.is_private && !unlocked()) return
+      setTitle(value => value === base.title ? latest.title : value)
+      setBody(value => value === (base.body_md ?? '') ? latest.body_md ?? '' : value)
+      setPriority(value => value === (base.priority ?? '') ? latest.priority ?? '' : value)
+      const schedule = initialDue(latest)
+      setDuePrecision(schedule.precision)
+      setDueOn(schedule.day)
+      setDueTime(schedule.time)
+      setRangeMode(Boolean(latest.starts_on))
+      setStartsOn(latest.starts_on ?? '')
+      setIsPrivate(latest.is_private)
+      setBase(latest)
+      setResolvedError(submitError)
+      setConflict(null)
+    } catch {
+      setConflict('Chưa tải được phiên bản Task hiện tại. Bạn vẫn có thể giữ hoặc sao chép nội dung đang nhập.')
+    } finally {
+      refreshingRef.current = false
+      setRefreshing(false)
     }
   }
 
@@ -511,13 +592,13 @@ export function TaskForm({
         {taskId ? <TaskTitleInput
           id={titleId}
           value={title}
-          disabled={pending || childPending}
+          disabled={busy || childPending}
           onChange={setTitle}
         /> : <TaskTitleCombobox
           multiline
           id={titleId}
           value={title}
-          disabled={pending || childPending}
+          disabled={busy || childPending}
           onChange={setTitle}
         />}
       </div>
@@ -527,7 +608,7 @@ export function TaskForm({
         <Textarea
           className="min-h-24 bg-card font-normal"
           value={body}
-          disabled={pending || childPending}
+          disabled={busy || childPending}
           onChange={(event) => setBody(event.target.value)}
         />
       </label>
@@ -537,7 +618,7 @@ export function TaskForm({
           <span className="text-sm font-semibold">Ưu tiên</span>
           <Select
             value={priority || 'none'}
-            disabled={pending || childPending}
+            disabled={busy || childPending}
             onValueChange={(value) =>
               setPriority(value === 'none' ? '' : (value as TaskPriority))
             }
@@ -558,7 +639,7 @@ export function TaskForm({
 
         <div className="space-y-1.5">
           <span className="text-sm font-semibold">Lịch</span>
-          <Select value={duePrecision} disabled={pending || childPending} onValueChange={changeDuePrecision}>
+          <Select value={duePrecision} disabled={busy || childPending} onValueChange={changeDuePrecision}>
             <SelectTrigger size="lg" className="w-full bg-card" aria-label="Kiểu lịch">
               <span data-selected-due-precision={duePrecision}>
                 {duePrecisionLabels[duePrecision]}
@@ -577,9 +658,9 @@ export function TaskForm({
         <>
         <div className="flex flex-wrap gap-2" role="group" aria-label="Số ngày của task">
           <Button type="button" variant={rangeMode ? 'outline' : 'selected'} aria-pressed={!rangeMode}
-            disabled={pending || childPending} onClick={() => setRangeMode(false)}>Một ngày</Button>
+            disabled={busy || childPending} onClick={() => setRangeMode(false)}>Một ngày</Button>
           <Button type="button" variant={rangeMode ? 'selected' : 'outline'} aria-pressed={rangeMode}
-            disabled={pending || childPending} onClick={() => {
+            disabled={busy || childPending} onClick={() => {
               if (!startsOn) setStartsOn(dueOn)
               setRangeMode(true)
             }}>Khoảng ngày</Button>
@@ -588,19 +669,19 @@ export function TaskForm({
           {rangeMode ? <label className="block min-w-0 space-y-1.5 text-sm font-semibold">
             <span>Từ ngày</span>
             <Input type="date" required max={dueOn || undefined} value={startsOn}
-              className="h-11 min-w-0 bg-card" disabled={pending || childPending}
+              className="h-11 min-w-0 bg-card" disabled={busy || childPending}
               aria-invalid={invalidRange || undefined} aria-describedby={invalidRange ? rangeErrorId : undefined}
               onChange={event => setStartsOn(event.target.value)} />
           </label> : null}
           <label className="block space-y-1.5 text-sm font-semibold">
             <span>{rangeMode ? 'Đến ngày' : 'Ngày'}</span>
             <Input className="h-11 min-w-0 bg-card" type="date" required min={rangeMode ? startsOn || undefined : undefined}
-              value={dueOn} disabled={pending || childPending} onChange={(event) => setDueOn(event.target.value)} />
+              value={dueOn} disabled={busy || childPending} onChange={(event) => setDueOn(event.target.value)} />
           </label>
           {duePrecision === 'datetime' ? (
             <label className="block space-y-1.5 text-sm font-semibold">
               <span>{rangeMode ? 'Giờ đến hạn' : 'Giờ'}</span>
-              <Input className="h-11 bg-card" type="time" value={dueTime} disabled={pending || childPending} onChange={(event) => setDueTime(event.target.value)} />
+              <Input className="h-11 bg-card" type="time" value={dueTime} disabled={busy || childPending} onChange={(event) => setDueTime(event.target.value)} />
             </label>
           ) : null}
         </div>
@@ -633,7 +714,7 @@ export function TaskForm({
                     data-testid="task-item-edit-input"
                     className="h-8 flex-1 bg-card md:text-sm"
                     value={editingDraftContent}
-                    disabled={pending}
+                    disabled={busy}
                     autoFocus
                     onChange={(e) => setEditingDraftContent(e.target.value)}
                     onKeyDown={(e) => {
@@ -661,7 +742,7 @@ export function TaskForm({
                     size="xs"
                     type="button"
                     variant="outline"
-                    disabled={pending}
+                    disabled={busy}
                     onClick={cancelEditDraftItem}
                   >
                     Huỷ
@@ -684,7 +765,7 @@ export function TaskForm({
                      type="button"
                       className="size-11 min-h-11 min-w-11 sm:size-8 sm:min-h-8 sm:min-w-8"
                       aria-label={`Sửa mục ${item}`}
-                      disabled={pending}
+                      disabled={busy}
                       onClick={() => startEditDraftItem(idx)}
                     >
                       <Edit3 className="size-4" />
@@ -696,7 +777,7 @@ export function TaskForm({
                       type="button"
                       className="size-11 min-h-11 min-w-11 sm:size-8 sm:min-h-8 sm:min-w-8 text-bad hover:text-bad"
                       aria-label={`Xoá mục ${item}`}
-                      disabled={pending}
+                      disabled={busy}
                       onClick={() => removeDraftItem(idx)}
                     >
                       <Trash2 className="size-4" />
@@ -712,7 +793,7 @@ export function TaskForm({
                 className="h-10 bg-card"
                 placeholder="Thêm checklist…"
                 value={newDraftContent}
-                disabled={pending}
+                disabled={busy}
                 onChange={(e) => setNewDraftContent(e.target.value)}
                 onKeyDown={(e) => {
                   if (e.key === 'Enter') {
@@ -747,7 +828,7 @@ export function TaskForm({
         <PersistedChecklistSection
           taskId={taskId}
           initialItems={initial?.items ?? []}
-          disabled={pending}
+          disabled={busy}
           onPendingChange={setChildPending}
         />
       )}
@@ -756,24 +837,37 @@ export function TaskForm({
         <Checkbox
           className="size-5 rounded-md"
           checked={isPrivate}
-          disabled={pending || childPending}
+          disabled={busy || childPending}
           onCheckedChange={(checked) => setIsPrivate(checked === true)}
         />
         <span>Riêng tư</span>
       </label>
 
+      {draftMessage ? (
+        <div className="space-y-2 rounded-lg border border-border p-3">
+          <p className="text-sm text-bad" role="alert">{draftMessage}</p>
+          <p className="text-sm text-muted-foreground">
+            Tải lại sẽ giữ tiêu đề, nội dung và ưu tiên đã sửa. Hãy chọn lại lịch hoặc quyền riêng tư nếu cần.
+          </p>
+          <Button type="button" size="lg" variant="outline" disabled={busy || childPending}
+            onClick={() => void refreshDraftBase()}>
+            {refreshing ? 'Đang tải task…' : submitError instanceof RejectedTaskEdit
+              ? 'Bỏ lượt gửi và tải lại task' : 'Tải lại task và giữ nội dung'}
+          </Button>
+        </div>
+      ) : null}
      <div className="flex flex-wrap gap-2 pt-1">
        {taskId && (!initial?.status || initial.status === 'open') && <ReminderButton kind="task" sourceId={taskId} />}
        <Button
          size="lg"
          type="submit"
-         disabled={pending || childPending || (duePrecision !== 'none' && rangeMode && !startsOn) ||
-           !canSubmitTask(title, pending, { duePrecision, dueOn, dueTime, startsOn: rangeMode ? startsOn : '' })}
+         disabled={busy || childPending || (duePrecision !== 'none' && rangeMode && !startsOn) ||
+           !canSubmitTask(title, busy, { duePrecision, dueOn, dueTime, startsOn: rangeMode ? startsOn : '' })}
        >
          {pending ? 'Đang lưu…' : submitLabel}
        </Button>
         {onCancel ? (
-          <Button size="lg" variant="outline" type="button" disabled={pending || childPending} onClick={onCancel}>
+          <Button size="lg" variant="outline" type="button" disabled={busy || childPending} onClick={onCancel}>
             Huỷ
           </Button>
         ) : null}

@@ -192,11 +192,21 @@ test('Calendar grid has no interval fanout after its initial fetches', async (
   })
 
   await page.goto('/')
-  await page.getByRole('tab', { name: 'Lịch' }).click()
+  const [lastDatedPage] = await Promise.all([
+    page.waitForResponse(async (response) => {
+      const url = new URL(response.url())
+      if (!response.ok() || response.request().method() !== 'GET' || url.pathname !== '/api/tasks' ||
+        url.searchParams.get('bucket') !== 'dated') return false
+      const body = await response.json() as { next_cursor: string | null }
+      return body.next_cursor === null
+    }),
+    page.getByRole('tab', { name: 'Lịch' }).click(),
+  ])
   await expect(page.getByTestId('calendar-scroll-container')).toBeVisible()
   await expect.poll(() => calendarGets).toBeGreaterThan(0)
-  // Do not count the tail of the initial bounded page/month fetch as an
-  // interval poll; the assertion below still watches the full probe window.
+  // The navigation's network-idle state can predate the Calendar click.
+  // Wait for the end of the bounded Task scan before starting the full probe.
+  expect(await lastDatedPage.finished()).toBeNull()
   await page.waitForLoadState('networkidle')
 
   calendarGets = 0

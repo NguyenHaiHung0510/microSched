@@ -89,6 +89,158 @@ async function openCalendar(page: Page) {
   await page.getByRole('tab',{name:'Lịch',exact:true}).click()
 }
 
+async function openAgendaEditor(page: Page, title: string) {
+  await openCalendar(page)
+  await page.getByTestId('calendar-mode-toggle-agenda').click()
+  await page.getByTestId('calendar-agenda-task-title').filter({hasText:title}).click()
+  return page.getByRole('dialog',{name:'Sửa · '+title})
+}
+
+function taskPatch(page: Page, id: string) {
+  return page.waitForRequest(request => request.method() === 'PATCH' &&
+    new URL(request.url()).pathname === '/api/tasks/' + id)
+}
+
+async function lockFromOtherTab(page: Page) {
+  const peer = await page.context().newPage()
+  try {
+    await peer.route('**/r3-lock-fixture', route => route.fulfill({
+      contentType:'text/html',body:'<!doctype html><title>Cross-tab private lock</title>',
+    }))
+    await peer.goto('/r3-lock-fixture')
+    await peer.evaluate(() => {
+      const channel = new BroadcastChannel('microsched-outbox-v1')
+      channel.postMessage({type:'lock',pending:false})
+      channel.close()
+    })
+  } finally {
+    await peer.close()
+  }
+}
+
+test('an open public metadata draft leaves newer Task privacy and schedule intact', async ({ page, taskApi }) => {
+  const task = taskApi.tasks[0]
+  taskApi.tasks = [task]
+  Object.assign(task, {title:'Task đổi riêng tư',status:'open',is_private:false,
+    starts_on:null,due_precision:'date',due_on:day,due_at:null})
+  const editor = await openAgendaEditor(page,task.title)
+  await editor.getByLabel('Nội dung').fill('Ghi chú từ bản nháp cũ')
+  Object.assign(task, {is_private:true,due_on:next(1),version:2})
+  const request = taskPatch(page,task.id)
+  await editor.getByRole('button',{name:'Lưu thay đổi',exact:true}).click()
+  expect((await request).postDataJSON()).toEqual({body_md:'Ghi chú từ bản nháp cũ'})
+  await expect.poll(() => task.body_md).toBe('Ghi chú từ bản nháp cũ')
+  expect([task.is_private,task.due_on]).toEqual([true,next(1)])
+})
+
+test('a stale explicit privacy edit uses its original version and keeps the draft after a conflict', async ({ page, taskApi }) => {
+  const task = taskApi.tasks[0]
+  taskApi.tasks = [task]
+  Object.assign(task, {title:'Task không công khai lại',status:'partial',is_private:true,
+    starts_on:day,due_precision:'date',due_on:next(1),due_at:null})
+  const editor = await openAgendaEditor(page,task.title)
+  const body = editor.getByLabel('Nội dung')
+  const privacy = editor.getByRole('checkbox',{name:'Riêng tư'})
+  const save = editor.getByRole('button',{name:'Lưu thay đổi',exact:true})
+  await body.fill('Giữ nội dung mới')
+  await privacy.click()
+  await expect(privacy).not.toBeChecked()
+  Object.assign(task,{due_on:next(2),version:2})
+  const denied = taskPatch(page,task.id)
+  await save.click()
+  expect((await denied).postDataJSON()).toEqual({
+    is_private:false,expected_version:1,body_md:'Giữ nội dung mới',
+  })
+  await expect(editor.getByRole('alert')).toContainText('Task đã thay đổi')
+  await expect(body).toHaveValue('Giữ nội dung mới')
+  expect(task.is_private).toBe(true)
+
+  await editor.getByRole('button',{name:'Bỏ lượt gửi và tải lại task'}).click()
+  await expect(privacy).toBeChecked()
+  await expect(body).toHaveValue('Giữ nội dung mới')
+  const reapplied = taskPatch(page,task.id)
+  await save.click()
+  expect((await reapplied).postDataJSON()).toEqual({expected_version:2,body_md:'Giữ nội dung mới'})
+  await expect(editor).toBeHidden()
+  expect([task.is_private,task.due_on,task.body_md]).toEqual([true,next(2),'Giữ nội dung mới'])
+})
+
+test('a public Calendar editor keeps its draft through another tab locking Private', async ({ page, taskApi }) => {
+  const task = taskApi.tasks[0]
+  taskApi.tasks = [task]
+  Object.assign(task,{title:'Task công khai đang soạn',status:'open',is_private:false,
+    starts_on:null,due_precision:'date',due_on:day,due_at:null})
+  const editor = await openAgendaEditor(page,task.title)
+  const title = editor.getByLabel('Tiêu đề')
+  const body = editor.getByLabel('Nội dung')
+  await title.fill('Tên đang nhập')
+  await body.fill('Nội dung đang nhập')
+  const locked = page.evaluate(() => new Promise<void>(resolve =>
+    window.addEventListener('microsched:visibility',() => resolve(),{once:true})))
+  taskApi.privateUntil = null
+  await lockFromOtherTab(page)
+  await locked
+  await expect(title).toHaveValue('Tên đang nhập')
+  await expect(body).toHaveValue('Nội dung đang nhập')
+  const request = taskPatch(page,task.id)
+  await editor.getByRole('button',{name:'Lưu thay đổi',exact:true}).click()
+  expect((await request).postDataJSON()).toEqual({title:'Tên đang nhập',body_md:'Nội dung đang nhập'})
+})
+
+test('locking Private clears a tentatively private Calendar draft and its open picker', async ({ page, taskApi }) => {
+  const task = taskApi.tasks[0]
+  taskApi.tasks = [task]
+  Object.assign(task,{title:'Task dự định riêng tư',status:'open',is_private:false,
+    starts_on:null,due_precision:'date',due_on:day,due_at:null})
+  const editor = await openAgendaEditor(page,task.title)
+  await editor.getByLabel('Nội dung').fill('Nội dung nháp cần xoá khi khoá')
+  await editor.getByRole('checkbox',{name:'Riêng tư'}).click()
+  await editor.getByRole('button',{name:'Chỉnh ngày kết thúc',exact:true}).click()
+  const picker = page.getByTestId('calendar-move-dialog')
+  await expect(picker).toBeVisible()
+  taskApi.privateUntil = null
+  await lockFromOtherTab(page)
+  await expect(editor).toHaveCount(0)
+  await expect(picker).toHaveCount(0)
+  expect(taskApi.count('PATCH','/api/tasks/'+task.id)).toBe(0)
+  expect(taskApi.taskScheduleAttempts).toHaveLength(0)
+})
+
+for (const lostAck of [false,true]) {
+  test(`closed Task metadata survives a picker move with ${lostAck ? 'readback only' : 'an exact write ACK'}`, async ({ page, taskApi }) => {
+    const task = taskApi.tasks[0]
+    taskApi.tasks = [task]
+    Object.assign(task,{title:'Task đã đóng đang sửa',status:'partial',is_private:false,
+      starts_on:day,due_precision:'date',due_on:next(1),due_at:null})
+    const editor = await openAgendaEditor(page,task.title)
+    const body = editor.getByLabel('Nội dung')
+    await body.fill('Giữ nội dung sau picker')
+    taskApi.loseNextTaskScheduleAck = lostAck
+    await editor.getByRole('button',{name:'Chỉnh ngày kết thúc',exact:true}).click()
+    const picker = page.getByTestId('calendar-move-dialog')
+    await picker.getByLabel('Ngày mới').fill(next(2))
+    await picker.getByRole('button',{name:'Chỉnh ngày kết thúc',exact:true}).click()
+    await expect(picker).toBeHidden()
+    await expect(page.getByText(lostAck ? 'Đã xác minh ngày đã lưu' : 'Đã chuyển ngày',{exact:true})).toBeVisible()
+    await expect(body).toHaveValue('Giữ nội dung sau picker')
+    const save = editor.getByRole('button',{name:'Lưu thay đổi',exact:true})
+    if (lostAck) {
+      await save.click()
+      await expect(editor.getByRole('alert')).toContainText('Bản nháp vẫn được giữ')
+      expect(taskApi.count('PATCH','/api/tasks/'+task.id)).toBe(0)
+      await editor.getByRole('button',{name:'Tải lại task và giữ nội dung'}).click()
+      await expect(editor.getByRole('alert')).toBeHidden()
+      await expect(body).toHaveValue('Giữ nội dung sau picker')
+    }
+    const request = taskPatch(page,task.id)
+    await save.click()
+    expect((await request).postDataJSON()).toEqual({body_md:'Giữ nội dung sau picker',expected_version:2})
+    await expect(editor).toBeHidden()
+    expect([task.status,task.starts_on,task.due_on,task.body_md,task.version])
+      .toEqual(['partial',day,next(2),'Giữ nội dung sau picker',3])
+  })
+}
+
 for (const surface of ['Calendar', 'DayDetail'] as const) {
   test(`keeps the ${surface} TaskForm draft through move, resize and copy pickers`, async ({ page, taskApi }) => {
     const task = taskApi.tasks[0]

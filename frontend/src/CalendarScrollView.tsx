@@ -53,7 +53,7 @@ import { CalendarMoveDialog } from '@/CalendarMoveDialog'
 import type { CalendarMoveTarget } from '@/calendar-move'
 import { useCalendarMove } from '@/use-calendar-move'
 import { MiniNav } from '@/MiniNav'
-import { TaskForm } from '@/TaskForm'
+import { TaskForm, type TaskPickerReceipt } from '@/TaskForm'
 import { TaskOutcomeBadge, TaskStatusActions, TaskStatusToggle } from '@/TaskStatusActions'
 import { importErrorMessage } from '@/calendar-ui'
 import { isTaskOutcome, scheduleDay, taskReadPath, type TaskWritePayload } from '@/task-ui'
@@ -76,7 +76,6 @@ type Envelope<T> = { items: T[] }
 const EMPTY_TASKS: CalendarTask[] = []
 type SessionLite = { private_until: string | null }
 
-const HEADER_HEIGHT = 56
 const EDGE_EXTEND_PX = 80
 const EXTEND_MONTHS = 6
 const CALENDAR_MODE_KEY = 'microsched:calendar-mode'
@@ -209,8 +208,7 @@ export function CalendarScrollView({ viewSwitch }: { viewSwitch?: ReactNode }) {
   const todayMonthKey = today.slice(0, 7)
   const isDesktop = useIsDesktop()
   const containerRef = useRef<HTMLDivElement>(null)
-  const headerRef = useRef<HTMLDivElement>(null)
-  const [headerHeight, setHeaderHeight] = useState(HEADER_HEIGHT)
+  const [scrollbarWidth, setScrollbarWidth] = useState(0)
   const quickDraft = useRef<CalendarQuickTaskDraft>(null)
   const [calendarMode, setCalendarMode] = useState<'grid' | 'agenda'>(getSavedCalendarMode)
   const [showTaskOutcomes, setShowTaskOutcomes] = useState(true)
@@ -240,13 +238,20 @@ export function CalendarScrollView({ viewSwitch }: { viewSwitch?: ReactNode }) {
   const [selectedDay, setSelectedDay] = useState<string | null>(null)
   const [openedTask, setOpenedTask] = useState<CalendarTask | null>(null)
   const taskOpener = useRef<HTMLElement | null>(null)
-  const [movePicker, setMovePicker] = useState<{ target: CalendarMoveTarget; opener: HTMLElement | null } | null>(null)
+  const [movePicker, setMovePicker] = useState<{
+    target: CalendarMoveTarget; opener: HTMLElement | null; retainEditor: boolean
+  } | null>(null)
+  const [pickerReceipt, setPickerReceipt] = useState<TaskPickerReceipt | null>(null)
   const moveTarget = movePicker?.target
   const movement = useCalendarMove()
   useEffect(() => {
     const mask = () => {
-      setOpenedTask(null)
-      setMovePicker(picker => picker?.target.item.is_private ? null : picker)
+      const masked = maskedTaskIds()
+      setOpenedTask(task => task && (task.is_private || masked.has(task.id)) ? null : task)
+      setMovePicker(picker => picker && (
+        picker.target.item.is_private || picker.target.kind === 'task' && masked.has(picker.target.item.id)
+      ) ? null : picker)
+      setPickerReceipt(receipt => receipt && masked.has(receipt.taskId) ? null : receipt)
     }
     window.addEventListener('microsched:visibility', mask)
     return () => window.removeEventListener('microsched:visibility', mask)
@@ -341,10 +346,12 @@ export function CalendarScrollView({ viewSwitch }: { viewSwitch?: ReactNode }) {
     mutationFn: ({ taskId, payload }: { taskId: string; payload: Partial<TaskWritePayload> }) =>
       taskRequest<CalendarTask>(`/api/tasks/${taskId}`, {
         method: 'PATCH',
+        awaitTaskVersionAck: true,
         body: JSON.stringify(payload),
       }),
     onSuccess: () => {
       setOpenedTask(null)
+      setPickerReceipt(null)
       refreshAll()
     },
   })
@@ -370,7 +377,28 @@ export function CalendarScrollView({ viewSwitch }: { viewSwitch?: ReactNode }) {
       setSelectedDay(null)
       setOpenedTask(null)
     }
-    setMovePicker({ target, opener: opener ?? null })
+    setMovePicker({ target, opener: opener ?? null, retainEditor })
+  }
+
+  async function moveFromPicker(day: string) {
+    if (!movePicker) return
+    const { target, opener, retainEditor } = movePicker
+    const receipt = await movement.move(target, day)
+    if (!retainEditor || !opener?.isConnected || target.kind !== 'task' || target.intent === 'copy' ||
+      !receipt?.undoEligible || typeof receipt.version !== 'number' || typeof target.item.version !== 'number') return
+    const { id, version } = target.item
+    const appliedVersion = receipt.version
+    setPickerReceipt(previous => ({
+      taskId: id,
+      fromVersion: previous?.taskId === id && previous.version === version ? previous.fromVersion : version,
+      version: appliedVersion,
+    }))
+  }
+
+  function cancelEditorPicker(taskId: string) {
+    setMovePicker(picker => picker?.retainEditor && picker.target.kind === 'task' &&
+      picker.target.item.id === taskId ? null : picker)
+    setPickerReceipt(receipt => receipt?.taskId === taskId ? null : receipt)
   }
 
   const createAgendaTask = useMutation({
@@ -472,7 +500,7 @@ export function CalendarScrollView({ viewSwitch }: { viewSwitch?: ReactNode }) {
   )
 
   const headerMonth = useMemo(() => {
-    // Navigation centers its target week below the measured sticky controls.
+    // Navigation centers its target week in the scrollable calendar.
     // Name that central week, rather than a preceding month at the top edge.
     const visible = new Set(visibleWeekKeys)
     const first = weekRows.find((row) => row.key === centerWeekKey) ?? weekRows.find((row) => visible.has(row.key))
@@ -481,13 +509,14 @@ export function CalendarScrollView({ viewSwitch }: { viewSwitch?: ReactNode }) {
   }, [visibleWeekKeys, centerWeekKey, weekRows, today])
 
   useLayoutEffect(() => {
-    const header = headerRef.current
-    if (!header) return
-    const measure = () => setHeaderHeight(Math.ceil(header.getBoundingClientRect().height))
+    const container = containerRef.current
+    if (!container) return
+    // Match the weekday columns to the scrollport on devices with classic scrollbars.
+    const measure = () => setScrollbarWidth(container.offsetWidth - container.clientWidth)
     measure()
     if (typeof ResizeObserver === 'undefined') return
     const observer = new ResizeObserver(measure)
-    observer.observe(header)
+    observer.observe(container)
     return () => observer.disconnect()
   }, [])
 
@@ -530,7 +559,7 @@ export function CalendarScrollView({ viewSwitch }: { viewSwitch?: ReactNode }) {
         setVisibleWeekKeys((previous) =>
           previous.join(',') === next.join(',') ? previous : next,
         )
-        const center = container.getBoundingClientRect().top + (headerHeight + container.clientHeight) / 2
+        const center = container.getBoundingClientRect().top + container.clientHeight / 2
         const nearest = next.map((key) => {
           const row = container.querySelector<HTMLElement>(`[data-week-key="${key}"]`)
           const bounds = row?.getBoundingClientRect()
@@ -538,19 +567,18 @@ export function CalendarScrollView({ viewSwitch }: { viewSwitch?: ReactNode }) {
         }).sort((a, b) => a.distance - b.distance)[0]
         setCenterWeekKey(nearest?.key ?? null)
       },
-      { root: container, threshold: [0, 0.5, 1], rootMargin: `-${headerHeight}px 0px 0px 0px` },
+      { root: container, threshold: [0, 0.5, 1] },
     )
     for (const row of container.querySelectorAll<HTMLElement>('[data-week-key]')) {
       observer.observe(row)
     }
     return () => observer.disconnect()
-  }, [weekRows, calendarMode, headerHeight])
+  }, [weekRows, calendarMode])
 
   function scrollToRow(row: HTMLElement) {
     const container = containerRef.current
     if (!container) return
-    const centered =
-      row.offsetTop - (container.clientHeight - row.clientHeight) / 2 - headerHeight / 2
+    const centered = row.offsetTop - (container.clientHeight - row.clientHeight) / 2
     container.scrollTop = Math.max(0, centered)
   }
 
@@ -655,19 +683,11 @@ export function CalendarScrollView({ viewSwitch }: { viewSwitch?: ReactNode }) {
   return (
     <div className="-mx-3 flex gap-4 sm:mx-0">
       <div data-testid="calendar-scroll-frame" className="min-w-0 flex-1 overflow-hidden rounded-xl border bg-card p-1 shadow-1">
-      <div
-        data-testid="calendar-scroll-container"
-        ref={containerRef}
-        onScroll={handleScroll}
-        style={{ scrollPaddingTop: headerHeight }}
-        className="relative h-[calc(100dvh-13rem)] min-h-80 min-w-0 overflow-y-auto rounded-lg bg-card [scrollbar-gutter:stable] lg:h-[calc(100dvh-8rem)]"
-     >
+      <div className="flex h-[calc(100dvh-13rem)] min-h-80 min-w-0 flex-col overflow-hidden rounded-lg bg-card lg:h-[calc(100dvh-8rem)]">
+        {/* Keep toolbar focus and activation independent of the saved scroll position. */}
        <div
-         ref={headerRef}
-         className={cn(
-           'sticky top-0 z-10 border-b bg-background px-3 py-2',
-           'flex flex-col gap-2',
-         )}
+          style={{ marginInlineEnd: scrollbarWidth }}
+          className="relative z-10 flex shrink-0 flex-col gap-2 border-b bg-background px-3 py-2"
        >
          <div className="flex flex-wrap items-center justify-between gap-2 w-full">
             <div className="flex min-w-0 flex-wrap items-center gap-2">
@@ -753,6 +773,12 @@ export function CalendarScrollView({ viewSwitch }: { viewSwitch?: ReactNode }) {
           ) : null}
        </div>
 
+        <div
+          data-testid="calendar-scroll-container"
+          ref={containerRef}
+          onScroll={handleScroll}
+          className="relative min-h-0 min-w-0 flex-1 overflow-y-auto [scrollbar-gutter:stable]"
+        >
        {staleWithData ? (
           <p
             data-testid="calendar-stale-indicator"
@@ -1139,6 +1165,7 @@ export function CalendarScrollView({ viewSwitch }: { viewSwitch?: ReactNode }) {
                         )}
                       onClick={event => {
                         taskOpener.current = event.currentTarget
+                        setPickerReceipt(null)
                         setOpenedTask(task)
                       }}
                       >
@@ -1191,6 +1218,7 @@ export function CalendarScrollView({ viewSwitch }: { viewSwitch?: ReactNode }) {
                   previewDisabled={selectedDay !== null || openedTask !== null}
                   onOpenTask={(task, opener) => {
                     taskOpener.current = opener
+                    setPickerReceipt(null)
                     setOpenedTask(task)
                   }}
                   onRequestMove={requestCalendarMove}
@@ -1201,6 +1229,7 @@ export function CalendarScrollView({ viewSwitch }: { viewSwitch?: ReactNode }) {
             </div>
           )
         }))}
+        </div>
       </div>
 
       </div>
@@ -1235,13 +1264,21 @@ export function CalendarScrollView({ viewSwitch }: { viewSwitch?: ReactNode }) {
         }}
         moveStatus={movement.status}
         onCheckMove={movement.check}
-        onMoveTask={(item, destination) => movement.move(
-          { kind: 'task', item, grabbedDay: scheduleDay(item) ?? '' }, destination, { allowPublicOffline: true },
-        )}
+        onMoveTask={async (item, destination) => {
+          await movement.move(
+            { kind: 'task', item, grabbedDay: scheduleDay(item) ?? '' }, destination, { allowPublicOffline: true },
+          )
+        }}
         onRequestMove={requestCalendarMove}
+        pickerReceipt={pickerReceipt}
+        onCancelTaskPicker={cancelEditorPicker}
       />
 
-      <Dialog open={Boolean(agendaTaskEdit)} onOpenChange={(next) => !next && setOpenedTask(null)}>
+      <Dialog open={Boolean(agendaTaskEdit)} onOpenChange={(next) => {
+        if (next) return
+        setOpenedTask(null)
+        if (agendaTaskEdit) cancelEditorPicker(agendaTaskEdit.id)
+      }}>
         <DialogContent className="max-h-[85vh] overflow-y-auto sm:max-w-lg" onCloseAutoFocus={event => {
           if (!taskOpener.current?.isConnected) return
           event.preventDefault()
@@ -1259,26 +1296,23 @@ export function CalendarScrollView({ viewSwitch }: { viewSwitch?: ReactNode }) {
             <TaskForm
               key={agendaTaskEdit.id}
               initial={agendaTaskEdit}
+              pickerReceipt={pickerReceipt}
+              submitError={editAgendaTask.error}
               submitLabel="Lưu thay đổi"
               pending={editAgendaTask.isPending}
-              onSubmit={(_, calendarPatch) =>
-                editAgendaTask.mutate({ taskId: agendaTaskEdit.id, payload: calendarPatch })
+              onSubmit={(patch) =>
+                editAgendaTask.mutate({ taskId: agendaTaskEdit.id, payload: patch })
               }
-              onCancel={() => setOpenedTask(null)}
+              onCancel={() => { setOpenedTask(null); cancelEditorPicker(agendaTaskEdit.id) }}
             />
           </> : null}
-          {editAgendaTask.isError ? (
-            <p className="text-sm text-bad" role="alert">
-              {importErrorMessage(editAgendaTask.error)}
-            </p>
-          ) : null}
         </DialogContent>
       </Dialog>
       {movePicker && moveTarget ? <CalendarMoveDialog key={`${moveTarget.kind}:${moveTarget.item.id}:${moveTarget.grabbedDay}:${moveTarget.kind==='task' ? moveTarget.intent : ''}`}
         target={moveTarget}
         opener={movePicker.opener}
         onClose={() => setMovePicker(current => current === movePicker ? null : current)}
-        onMove={day => movement.move(moveTarget, day)} /> : null}
+        onMove={moveFromPicker} /> : null}
     </div>
   )
 }

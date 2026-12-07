@@ -280,7 +280,8 @@ export async function executeCalendarMove(
     try {
       if (navigator.onLine === false) throw new CalendarMoveUnconfirmed(true)
       const revision = await confirmTaskMove(operation, principal)
-      return { ...revision, undoEligible: Boolean(ack && revision.updatedAt && revision.version === ack.version &&
+      return { ...revision, undoEligible: Boolean(ack && revision.updatedAt &&
+        !sameTaskInstant(revision.updatedAt, operation.expectedUpdatedAt) && revision.version === ack.version &&
         sameTaskInstant(revision.updatedAt, ack.updatedAt)) }
     } finally {
       release()
@@ -306,7 +307,7 @@ export async function executeCalendarMove(
     assertCalendarMoveAccess(operation.isPrivate, principal)
     if (row?.id === operation.id && row.is_private === operation.isPrivate && sameDates(row, operation.after)) {
       const updatedAt = row.updated_at ?? null
-      return { updatedAt, undoEligible: updatedAt !== null }
+      return { updatedAt, undoEligible: updatedAt !== null && updatedAt !== operation.expectedUpdatedAt }
     }
   } catch (error) {
     if (error instanceof UnauthenticatedError || error instanceof ApiError && error.status === 401)

@@ -1,5 +1,5 @@
 /** V1 persists typed intent, never a request URL or credentials. */
-import { isTaskOutcome } from '@/task-ui'
+import { isTaskOutcome, scheduleDay } from '@/task-ui'
 
 export const KINDS = ['task.create','task.update','task.schedule','task.delete','task.restore','task.transition',
   'task_item.create','task_item.update','task_item.delete',
@@ -46,18 +46,26 @@ function isSchedule(fields: Fields): boolean {
   const day = fields.due_on
   const time = fields.due_at
   const start = fields.starts_on
-  if (start !== undefined && start !== null && (typeof start !== 'string' || !/^\d{4}-\d{2}-\d{2}$/.test(start)))
+  if (start !== undefined && start !== null && !isCivilDay(start))
     return false
   switch (fields.due_precision) {
     case 'none': return start == null && day === null && time === null
-    case 'date': return typeof day === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(day) && time === null
-    case 'datetime': return day === null && isOffsetInstant(time)
+    case 'date': return isCivilDay(day) && time === null && (start == null || start <= day)
+    case 'datetime': return day === null && isOffsetInstant(time) &&
+      (start == null || start <= (scheduleDay({ due_precision:'datetime', due_on:null, due_at:time }) ?? ''))
     default: return false
   }
 }
 
+function isCivilDay(value: unknown): value is string {
+  return typeof value === 'string' && /^\d{4}-\d{2}-\d{2}$/.test(value) && !value.startsWith('0000-') &&
+    Number.isFinite(Date.parse(value)) && new Date(value).toISOString().slice(0, 10) === value
+}
+
 function isOffsetInstant(value: unknown): value is string {
-  return typeof value === 'string' && /(?:Z|[+-]\d{2}:\d{2})$/i.test(value) && Number.isFinite(Date.parse(value))
+  if (typeof value !== 'string') return false
+  const shape = /^(\d{4}-\d{2}-\d{2})T(?:[01]\d|2[0-3]):[0-5]\d(?::[0-5]\d(?:\.\d{1,6})?)?(?:Z|[+-](?:[01]\d|2[0-3]):[0-5]\d)$/i
+  return shape.test(value) && isCivilDay(value.slice(0, 10)) && Number.isFinite(Date.parse(value))
 }
 
 function scheduleHasPrecondition(body: Fields): boolean {

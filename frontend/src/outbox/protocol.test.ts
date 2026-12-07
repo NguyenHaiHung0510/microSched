@@ -123,6 +123,10 @@ describe('pure canonical plus pending projection',()=>{
   expect(await decode(row)).toEqual(payload)
   expect(route(row)).toEqual({path:'/api/tasks/'+task+'/schedule',method:'PATCH'})
   expect(()=>validatePayload('task.schedule',task,task,{...before})).toThrow()
+  expect(()=>validatePayload('task.schedule',task,task,{...payload,due_on:'2026-02-31'})).toThrow()
+  expect(()=>validatePayload('task.schedule',task,task,{...payload,expected_schedule:{
+    ...payload.expected_schedule,updated_at:'2026-02-29T09:30:00Z',
+  }})).toThrow()
   const baseline=[{id:task,...before,is_private:false,updated_at:payload.expected_schedule.updated_at}]
   expect(projectTasks(baseline,[row])).toEqual([{...baseline[0],starts_on:null,due_on:'2026-12-07',items:[]}])
   expect(projectTasks(baseline,[{...row,state:'rejected'}])).toEqual([{...baseline[0],items:[]}])
