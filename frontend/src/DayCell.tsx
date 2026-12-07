@@ -9,12 +9,11 @@ import { cn } from '@/lib/utils'
 import { TaskPreview } from '@/TaskPreview'
 import { TaskOutcomeBadge, TaskStatusToggle } from '@/TaskStatusActions'
 
-function TaskChip({ task, day, onSelect, previewDisabled, moveMessage }: {
+function TaskChip({ task, day, onSelect, previewDisabled }: {
   task: TaskSummary
   day: string
   onSelect: (day: string, opener: HTMLElement) => void
   previewDisabled: boolean
-  moveMessage?: string
 }) {
   const [dragging, setDragging] = useState(false)
   const didDrag = useRef(false)
@@ -52,7 +51,6 @@ function TaskChip({ task, day, onSelect, previewDisabled, moveMessage }: {
             {task.is_private ? <LockKeyhole aria-label="Riêng tư" role="img" className="mr-1 inline size-3 text-primary" /> : null}
             {task.title}
           </span>
-          {moveMessage ? <span role="status" className="w-full truncate text-xs">{moveMessage}</span> : null}
         </Button>
       </TaskPreview>
       <TaskStatusToggle task={{...task,is_private:task.is_private ?? false}} testId="calendar-chip-task-toggle"
@@ -64,7 +62,7 @@ function TaskChip({ task, day, onSelect, previewDisabled, moveMessage }: {
 
 export function DayCell({
   day, column, isToday, isDesktop, isDragOver, events, tasks, chipLimit, rangeLanes, rangeOverflow, taskRangeOverflow,
-  sourceColorOf, onSelect, previewDisabled, moveMessage,
+  sourceColorOf, onSelect, previewDisabled,
 }: {
   day: string
   column: number
@@ -80,7 +78,6 @@ export function DayCell({
   sourceColorOf: (sourceId: string) => string | null
   onSelect: (day: string, opener: HTMLElement) => void
   previewDisabled: boolean
-  moveMessage?: (id: string) => string | undefined
 }) {
   const merged = mergeDayChips(events, tasks, chipLimit)
   const dateLabel = formatFullVietnameseDate(day)
@@ -153,10 +150,9 @@ export function DayCell({
               )
             }
             const task = chip.task
-            const message = moveMessage?.(task.id)
             return isDesktop ? (
               <TaskChip key={task.id} task={task} day={day} onSelect={onSelect}
-                previewDisabled={previewDisabled} moveMessage={message} />
+                previewDisabled={previewDisabled} />
             ) : (
               <Button
                 type="button"
@@ -177,7 +173,6 @@ export function DayCell({
                   {task.title}
                 </span>
                 <TaskOutcomeBadge status={task.status} compact />
-                {message ? <span role="status" className="block truncate">{message}</span> : null}
               </Button>
             )
           })}

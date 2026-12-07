@@ -221,7 +221,14 @@ for (const lostAck of [false,true]) {
     await picker.getByLabel('Ngày mới').fill(next(2))
     await picker.getByRole('button',{name:'Chỉnh ngày kết thúc',exact:true}).click()
     await expect(picker).toBeHidden()
-    await expect(page.getByText(lostAck ? 'Đã xác minh ngày đã lưu' : 'Đã chuyển ngày',{exact:true})).toBeVisible()
+    // The picker can close while a lost ACK is still being reconciled. Wait
+    // for the in-session move guard to clear before editing the next revision.
+    await expect.poll(() => page.evaluate(() =>
+      window.dispatchEvent(new Event('beforeunload', { cancelable: true })),
+    )).toBe(true)
+    await expect(page.getByTestId('outbox-indicator')).toBeVisible()
+    await expect(page.getByTestId('outbox-panel')).toBeHidden()
+    await expect(page.locator('[data-sonner-toast]')).toHaveCount(0)
     await expect(body).toHaveValue('Giữ nội dung sau picker')
     const save = editor.getByRole('button',{name:'Lưu thay đổi',exact:true})
     if (lostAck) {
@@ -238,6 +245,10 @@ for (const lostAck of [false,true]) {
     await expect(editor).toBeHidden()
     expect([task.status,task.starts_on,task.due_on,task.body_md,task.version])
       .toEqual(['partial',day,next(2),'Giữ nội dung sau picker',3])
+    await page.getByTestId('outbox-trigger').click()
+    const panel = page.getByTestId('outbox-panel')
+    await expect(panel.getByText(lostAck ? 'Đã xác minh ngày đã lưu' : 'Đã chuyển ngày',{exact:true})).toBeVisible()
+    await expect(panel.getByRole('button',{name:'Hoàn tác',exact:true})).toHaveCount(0)
   })
 }
 
@@ -316,10 +327,15 @@ test('a lost range resize ACK reuses the exact CAS and confirms canonical dates 
     expected_schedule:{starts_on:day,due_at:end,updated_at:stamp,is_private:false},
   })
   expect(taskApi.taskScheduleAttempts[1]).toEqual(taskApi.taskScheduleAttempts[0])
-  await expect(page.getByText('Đã xác minh ngày đã lưu',{exact:true})).toBeVisible()
+  await expect(picker).toBeHidden()
+  await page.keyboard.press('Escape')
+  await expect(page.getByRole('dialog')).toHaveCount(0)
+  await page.getByTestId('outbox-trigger').click()
+  const panel = page.getByTestId('outbox-panel')
+  await expect(panel.getByText('Đã xác minh ngày đã lưu',{exact:true})).toBeVisible()
   expect([task.starts_on,task.due_at,task.version]).toEqual([next(1),end,2])
   expect(taskApi.count('GET','/api/tasks/' + task.id)).toBeGreaterThan(0)
-  await expect(page.getByRole('button',{name:'Hoàn tác',exact:true})).toHaveCount(0)
+  await expect(panel.getByRole('button',{name:'Hoàn tác',exact:true})).toHaveCount(0)
 })
 
 test('a supported tab recovers a valid R2 schedule held by an older outbox bundle', async ({ page, taskApi }) => {
@@ -412,7 +428,10 @@ test('Ctrl pressed after native dragstart copies a cross-day band without changi
   expect(copy.items[0].id).not.toBe(task.items[0].id)
   expect(taskApi.taskScheduleAttempts).toHaveLength(0)
   expect(taskApi.count('POST','/api/tasks')).toBe(1)
-  await expect(page.getByText('Đã nhân bản task',{exact:true})).toBeVisible()
+  await page.getByTestId('outbox-trigger').click()
+  const panel = page.getByTestId('outbox-panel')
+  await expect(panel.getByText('Đã nhân bản task',{exact:true})).toBeVisible()
+  await expect(panel.getByRole('button',{name:'Hoàn tác',exact:true})).toHaveCount(0)
 })
 
 test('desktop endpoint drags resize only that side and keep the timed end precision', async ({ page, taskApi, isMobile }) => {
@@ -428,7 +447,11 @@ test('desktop endpoint drags resize only that side and keep the timed end precis
   await startHandle.dragTo(cell(page,next(-1)))
   await expect.poll(() => task.starts_on).toBe(next(-1))
   expect(task.due_at).toBe(end)
-  await expect(page.getByRole('button',{name:'Hoàn tác',exact:true})).toBeVisible()
+  await page.getByTestId('outbox-trigger').click()
+  const panel = page.getByTestId('outbox-panel')
+  await expect(panel.getByRole('button',{name:'Hoàn tác',exact:true})).toBeVisible()
+  await page.keyboard.press('Escape')
+  await expect(panel).toBeHidden()
 
   await endHandle.dragTo(cell(page,next(3)))
   await expect.poll(() => task.version).toBe(3)

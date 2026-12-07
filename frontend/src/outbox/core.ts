@@ -303,8 +303,10 @@ function createdEntities(row:Command):string[] {
 }
 export async function admitCalendarTaskSchedule(
   taskId: string, body: Fields, acknowledged: (updatedAt: string, version: number) => void,
+  onCommand?: (id: string) => void,
 ): Promise<() => void> {
   const id = uuidv7()
+  onCommand?.(id)
   calendarScheduleAcks.set(id, acknowledged)
   const release = () => { calendarScheduleAcks.delete(id) }
   try {

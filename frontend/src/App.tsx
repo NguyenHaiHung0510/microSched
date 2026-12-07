@@ -134,7 +134,7 @@ function SignedIn({ session, onLogoutFailure, trackerPush, onTrackerPush, naviga
   const queryClient = useQueryClient()
   const savingGarden = useIsMutating({ mutationKey: gardenConfigMutation }) > 0
   function leave(action:()=>void) {
-    if(hasUnsavedFormChanges()||getSnapshot().admitting>0||queryClient.isMutating({ mutationKey: gardenConfigMutation })>0){
+    if(hasUnsavedFormChanges()||currentTab==='calendar'&&hasInSessionDrafts()||getSnapshot().admitting>0||queryClient.isMutating({ mutationKey: gardenConfigMutation })>0){
       setPendingNavigation(() => () => {
         if (isGardenRoute) setConfigVersion(version => version + 1)
         action()
@@ -202,7 +202,7 @@ function SignedIn({ session, onLogoutFailure, trackerPush, onTrackerPush, naviga
           <div data-testid="app-header-actions" className="flex min-w-0 max-w-full flex-wrap items-center justify-end gap-1">
             <ReminderCenter notification={notification} onCloseNotification={closeNotification}
               onRequestUnlock={setUnlockOpen} onOpenTrackerEntry={openTrackerEntry}/>
-            <OutboxPanel compact/>
+            <OutboxPanel/>
             <PrivateGate session={session} compact manageOpen={pinManageOpen} onManageOpenChange={setPinManageOpen}
               unlockOpen={unlockOpen} onUnlockOpenChange={setUnlockOpen}/>
             <ApplicationMenu current={selectedTab} gardenAvailable={gardenAvailable} mimiAvailable={session.mimi_available} onSelect={selectTab} onChat={openMimi} onPin={()=>setPinManageOpen(true)} onHome={()=>leave(()=>window.location.assign('/home'))} onSubscription={()=>leave(()=>navigate('/subscription'))} onLogout={()=>leave(()=>logout.mutate())} loggingOut={logout.isPending}/>

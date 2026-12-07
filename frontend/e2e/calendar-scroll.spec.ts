@@ -294,14 +294,17 @@ test.describe('mobile (390x844, touch)', () => {
     await expect(page.getByRole('dialog')).toHaveCount(0)
     await expect(todayCell.getByTestId('calendar-day-open')).toBeFocused()
 
-    await expect(page.getByRole('button', { name: 'Hoàn tác' })).toBeVisible()
+    await expect(page.getByTestId('outbox-panel')).toBeHidden()
+    await page.getByTestId('outbox-trigger').tap()
+    const undo = page.getByTestId('outbox-panel').getByRole('button', { name: 'Hoàn tác', exact: true })
+    await expect(undo).toBeVisible()
     await expect.poll(() => ({ ...moved, due_at: Date.parse(moved.due_at ?? '') })).toMatchObject({
       due_precision: 'datetime',
       due_on: null,
       due_at: movedInstant,
     })
 
-    await page.getByRole('button', { name: 'Hoàn tác' }).tap()
+    await undo.tap()
     await expect
       .poll(() => ({
         due_precision: moved.due_precision,
