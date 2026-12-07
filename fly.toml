@@ -9,6 +9,7 @@ swap_size_mb = 512
 
 [env]
   APP_ENV = 'production'
+  TASK_OUTCOMES_ENABLED = 'true'
   ENABLE_INPROCESS_CRON = 'true'
   MIGARDEN_ENABLED = 'true'
   MIGARDEN_PUBLIC_ORIGIN = 'https://microsched.fly.dev'
