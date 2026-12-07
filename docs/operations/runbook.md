@@ -36,6 +36,11 @@ chạy theo prompt sẵn có. Khi cần rút v2, tắt flag trong bản sửa qu
 để ticket mới về v1, và kiểm tra lại readiness. Việc rút v2 không hoàn tác các
 thay đổi đã ghi; dùng receipt tương ứng. Xem [Voice](../mimi/voice.md).
 
+`TASK_OUTCOMES_ENABLED=true` cho phép production ghi ba kết quả Task riêng.
+Áp dụng sau khi schema 0025 và bản ứng dụng hỗ trợ đã qua readiness. Khi cần
+tạm dừng ghi kết quả mới, đặt cờ về `false` qua quy trình release trên bản
+ứng dụng hỗ trợ R3. Giữ schema 0025 và các kết quả đã lưu.
+
 ## miGarden v2.1.0
 
 Mốc app `366265714abecd3d4d1f73025f81d338c602da39` và source firmware `9ee5047b81e9de9764921be4122a3ac0117e429c` trên `miGarden/develop` (PR #6). Khi qualification, ghi riêng exact app SHA, firmware source/build, wire negotiation, schema và readiness. Cho app nhận marker recovery trước khi firmware phát marker. Dùng [runbook miGarden](../migarden/n01-runbook.vi.md) cho cutover và rollback.
