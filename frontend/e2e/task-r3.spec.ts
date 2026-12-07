@@ -96,11 +96,15 @@ async function openAgendaEditor(page: Page, title: string) {
   return page.getByRole('dialog',{name:'Sửa · '+title})
 }
 
-async function selectDateAction(page: Page, action: string) {
-  await page.getByRole('button', { name: 'Thao tác lịch', exact: true }).click()
-  const menu = page.getByRole('menu', { name: 'Thao tác lịch', exact: true })
-  await menu.getByRole('menuitem', { name: action, exact: true }).click()
-  await expect(menu).toBeHidden()
+async function selectDateAction(page: Page, action: string, isMobile: boolean) {
+  const opener = page.getByRole('button', { name: 'Thao tác lịch', exact: true })
+  if (isMobile) await opener.tap()
+  else await opener.click()
+  const actions = page.getByRole(isMobile ? 'dialog' : 'menu', { name: 'Thao tác lịch', exact: true })
+  const command = actions.getByRole(isMobile ? 'button' : 'menuitem', { name: action, exact: true })
+  if (isMobile) await command.tap()
+  else await command.click()
+  await expect(actions).toBeHidden()
 }
 
 test('Calendar CT-A confirms an outcome separately and keeps the form draft', async ({ page, taskApi }, testInfo) => {
@@ -272,7 +276,7 @@ test('a public Calendar editor keeps its draft through another tab locking Priva
   expect((await request).postDataJSON()).toEqual({title:'Tên đang nhập',body_md:'Nội dung đang nhập'})
 })
 
-test('locking Private clears a tentatively private Calendar draft and its open picker', async ({ page, taskApi }) => {
+test('locking Private clears a tentatively private Calendar draft and its open picker', async ({ page, taskApi, isMobile }) => {
   const task = taskApi.tasks[0]
   taskApi.tasks = [task]
   Object.assign(task,{title:'Task dự định riêng tư',status:'open',is_private:false,
@@ -280,7 +284,7 @@ test('locking Private clears a tentatively private Calendar draft and its open p
   const editor = await openAgendaEditor(page,task.title)
   await editor.getByLabel('Nội dung').fill('Nội dung nháp cần xoá khi khoá')
   await editor.getByRole('checkbox',{name:'Riêng tư'}).click()
-  await selectDateAction(page, 'Chỉnh ngày kết thúc')
+  await selectDateAction(page, 'Chỉnh ngày kết thúc', isMobile)
   const picker = page.getByTestId('calendar-move-dialog')
   await expect(picker).toBeVisible()
   taskApi.privateUntil = null
@@ -292,7 +296,7 @@ test('locking Private clears a tentatively private Calendar draft and its open p
 })
 
 for (const lostAck of [false,true]) {
-  test(`closed Task metadata survives a picker move with ${lostAck ? 'readback only' : 'an exact write ACK'}`, async ({ page, taskApi }) => {
+  test(`closed Task metadata survives a picker move with ${lostAck ? 'readback only' : 'an exact write ACK'}`, async ({ page, taskApi, isMobile }) => {
     const task = taskApi.tasks[0]
     taskApi.tasks = [task]
     Object.assign(task,{title:'Task đã đóng đang sửa',status:'partial',is_private:false,
@@ -301,7 +305,7 @@ for (const lostAck of [false,true]) {
     const body = editor.getByLabel('Nội dung')
     await body.fill('Giữ nội dung sau picker')
     taskApi.loseNextTaskScheduleAck = lostAck
-    await selectDateAction(page, 'Chỉnh ngày kết thúc')
+    await selectDateAction(page, 'Chỉnh ngày kết thúc', isMobile)
     const picker = page.getByTestId('calendar-move-dialog')
     await picker.getByLabel('Ngày mới').fill(next(2))
     await picker.getByRole('button',{name:'Chỉnh ngày kết thúc',exact:true}).click()
@@ -327,7 +331,7 @@ for (const lostAck of [false,true]) {
 }
 
 for (const surface of ['Calendar', 'DayDetail'] as const) {
-  test(`keeps the ${surface} TaskForm draft through move, resize and copy pickers`, async ({ page, taskApi }) => {
+  test(`keeps the ${surface} TaskForm draft through move, resize and copy pickers`, async ({ page, taskApi, isMobile }) => {
     const task = taskApi.tasks[0]
     taskApi.tasks = [task]
     Object.assign(task, {
@@ -351,7 +355,7 @@ for (const surface of ['Calendar', 'DayDetail'] as const) {
     const picker = page.getByTestId('calendar-move-dialog')
     const opener = editor.getByRole('button',{name:'Thao tác lịch',exact:true})
     for (const name of ['Chuyển ngày','Chỉnh ngày bắt đầu','Chỉnh ngày kết thúc','Nhân bản sang ngày…']) {
-      await selectDateAction(page, name)
+      await selectDateAction(page, name, isMobile)
       await expect(picker).toBeVisible()
       await picker.getByLabel('Ngày mới').fill(next(name === 'Chỉnh ngày bắt đầu' ? -1 : 2))
       await picker.getByRole('button',{name:'Huỷ',exact:true}).click()
@@ -365,7 +369,7 @@ for (const surface of ['Calendar', 'DayDetail'] as const) {
     expect(taskApi.count('POST','/api/tasks')).toBe(0)
     expect(task.title).toBe('Task cần giữ nội dung')
 
-    await selectDateAction(page, 'Chỉnh ngày kết thúc')
+    await selectDateAction(page, 'Chỉnh ngày kết thúc', isMobile)
     await picker.getByLabel('Ngày mới').fill(next(2))
     await picker.getByRole('button',{name:'Chỉnh ngày kết thúc',exact:true}).click()
     await expect(picker).toBeHidden()
@@ -378,7 +382,7 @@ for (const surface of ['Calendar', 'DayDetail'] as const) {
   })
 }
 
-test('a lost range resize ACK reuses the exact CAS and confirms canonical dates without Undo', async ({ page, taskApi }) => {
+test('a lost range resize ACK reuses the exact CAS and confirms canonical dates without Undo', async ({ page, taskApi, isMobile }) => {
   const task = taskApi.tasks[0]
   taskApi.tasks = [task]
   const end = next(2) + 'T00:00:05.123456+07:00'
@@ -390,7 +394,7 @@ test('a lost range resize ACK reuses the exact CAS and confirms canonical dates 
   await openCalendar(page)
   await page.getByTestId('calendar-mode-toggle-agenda').click()
   await page.getByTestId('calendar-agenda-task-title').click()
-  await selectDateAction(page, 'Chỉnh ngày bắt đầu')
+  await selectDateAction(page, 'Chỉnh ngày bắt đầu', isMobile)
   const picker = page.getByTestId('calendar-move-dialog')
   await picker.getByLabel('Ngày mới').fill(next(1))
   await picker.getByRole('button',{name:'Chỉnh ngày bắt đầu',exact:true}).click()

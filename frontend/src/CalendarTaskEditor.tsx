@@ -64,7 +64,7 @@ export function CalendarTaskEditor({
           calendar={{
             statusActions: disabled => <CalendarTaskStatusActions task={task} disabled={disabled} />,
             dateActions: onRequestMove && range && grabbedDay ? disabled => (
-              <CalendarActionMenu name="Thao tác lịch" label="Thao tác lịch" disabled={disabled} actions={[
+              <CalendarActionMenu name="Thao tác lịch" label="Thao tác lịch" disabled={disabled} mobileSheet actions={[
                 { label: 'Chuyển ngày', icon: Calendar,
                   select: opener => onRequestMove({ kind: 'task', item: task, grabbedDay, intent: 'move' }, opener) },
                 { label: 'Chỉnh ngày bắt đầu', icon: CalendarArrowUp,
