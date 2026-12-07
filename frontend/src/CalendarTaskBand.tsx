@@ -1,60 +1,44 @@
 import { useRef } from 'react'
-import { ArrowLeftToLine, ArrowRightToLine, LockKeyhole } from 'lucide-react'
+import { LockKeyhole } from 'lucide-react'
+import { CalendarRangeGrip } from '@/CalendarRangeGrip'
 import { Button } from '@/components/ui/button'
 import { cn } from '@/lib/utils'
 import { TaskOutcomeBadge } from '@/TaskStatusActions'
 import type { CalendarTask } from '@/calendar-scroll'
 import type { TaskRange } from '@/calendar-task-ranges'
 import { columnAtPointer, type WeekRangeSegment } from '@/calendar-ranges'
-import type { CalendarMoveTarget } from '@/calendar-move'
-import { startCalendarDrag } from '@/calendar-drag'
+import { startCalendarDrag, type CalendarGripActions } from '@/calendar-drag'
 
 /** A Task-specific item for the shared week lanes. The caller owns lane placement. */
-export function CalendarTaskBand({ segment, week, lane, draggable, moveMessage, onOpen, onRequestMove }: {
+export function CalendarTaskBand({ segment, week, lane, draggable, onOpen, rangeGrip, active }: {
   segment: WeekRangeSegment<TaskRange>
   week: string[]
   lane: number
   draggable: boolean
-  moveMessage?: string
   onOpen: (task: CalendarTask, opener: HTMLElement) => void
-  onRequestMove: (target: CalendarMoveTarget, opener: HTMLElement) => void
+  rangeGrip: CalendarGripActions
+  active: boolean
 }) {
   const { item: { task }, firstColumn, lastColumn, continuesBefore, continuesAfter } = segment
   const bodyDay = useRef<string | null>(null)
   const dragged = useRef(false)
   const first = week[firstColumn]
-  const last = week[lastColumn]
-  const endpoint = (edge: 'start' | 'end', day: string) => (
-    <Button type="button" variant="ghost" size="icon-sm" className="size-6 min-h-6 min-w-6 rounded-none"
-      aria-label={edge === 'start' ? `Chỉnh ngày bắt đầu của ${task.title}` : `Chỉnh ngày kết thúc của ${task.title}`}
-      data-testid={`calendar-task-range-${edge}`}
-      draggable={draggable}
-      onDragStart={event => {
-        dragged.current = true
-        startCalendarDrag(event, { kind: 'reschedule-task', taskId: task.id, fromDay: day, intent: edge })
-      }}
-      onPointerDown={() => { dragged.current = false }}
-      onClick={event => {
-        if (dragged.current) { dragged.current = false; return }
-        onRequestMove({ kind: 'task', item: task, grabbedDay: day, intent: edge }, event.currentTarget)
-      }}
-    >
-      {edge === 'start' ? <ArrowLeftToLine aria-hidden="true" /> : <ArrowRightToLine aria-hidden="true" />}
-    </Button>
-  )
+
   return <div data-testid="calendar-task-range" data-task-id={task.id} data-private={task.is_private}
     data-start-continues={continuesBefore} data-end-continues={continuesAfter}
+    data-calendar-range-active={active || undefined}
     style={{
       gridColumn: `${firstColumn + 1} / ${lastColumn + 2}`, gridRow: 1,
       marginBlockStart: `calc(1.75rem + ${lane} * var(--calendar-range-step))`,
     }}
-    className={cn('z-[1] mx-0.5 flex h-6 min-w-0 items-center gap-0.5 self-start rounded-md border border-primary/25 bg-accent text-accent-foreground',
+    className={cn('z-[1] mx-0.5 flex h-6 min-w-0 items-center self-start rounded-md sm:gap-0.5 border border-primary/25 bg-accent text-accent-foreground',
       continuesBefore && 'rounded-s-none border-s-0', continuesAfter && 'rounded-e-none border-e-0',
-      task.is_private && 'border-s-2 border-s-primary')}>
-    {!continuesBefore ? endpoint('start', first) : null}
+      task.is_private && 'border-s-2 border-s-primary', active && 'ring-2 ring-primary')}>
+    {!continuesBefore ? <CalendarRangeGrip title={task.title} draggable={draggable} actions={rangeGrip}
+      source={{ itemKind: 'task', id: task.id, day: first }} /> : null}
     <Button type="button" variant="ghost" draggable={draggable}
       data-testid="calendar-task-range-body" aria-label={`Mở chi tiết ${task.title}`}
-      className={cn('h-auto min-h-6 min-w-0 flex-1 justify-start gap-1 px-1 text-xs',
+      className={cn('h-auto min-h-6 min-w-0 flex-1 justify-start gap-0 px-0 text-xs sm:gap-1 sm:px-1',
         draggable && 'cursor-grab active:cursor-grabbing', task.status === 'completed' && 'line-through')}
       onPointerDown={event => {
         dragged.current = false
@@ -76,8 +60,6 @@ export function CalendarTaskBand({ segment, week, lane, draggable, moveMessage, 
       <span className="min-w-0 truncate">{task.title}</span>
       {continuesAfter ? <span aria-label="Còn tiếp">›</span> : null}
     </Button>
-    {moveMessage ? <span className="px-1 text-xs" role="status" aria-label={moveMessage}>…</span> : null}
-    <TaskOutcomeBadge status={task.status} compact />
-    {!continuesAfter ? endpoint('end', last) : null}
+    <TaskOutcomeBadge status={task.status} iconOnly />
   </div>
 }

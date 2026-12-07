@@ -310,7 +310,14 @@ for (const lostAck of [false,true]) {
     await picker.getByLabel('Ngày mới').fill(next(2))
     await picker.getByRole('button',{name:'Chỉnh ngày kết thúc',exact:true}).click()
     await expect(picker).toBeHidden()
-    await expect(page.getByText(lostAck ? 'Đã xác minh ngày đã lưu' : 'Đã chuyển ngày',{exact:true})).toBeVisible()
+    // The picker can close while a lost ACK is still being reconciled. Wait
+    // for the in-session move guard to clear before editing the next revision.
+    await expect.poll(() => page.evaluate(() =>
+      window.dispatchEvent(new Event('beforeunload', { cancelable: true })),
+    )).toBe(true)
+    await expect(page.getByTestId('outbox-indicator')).toBeVisible()
+    await expect(page.getByTestId('outbox-panel')).toBeHidden()
+    await expect(page.locator('[data-sonner-toast]')).toHaveCount(0)
     await expect(body).toHaveValue('Giữ nội dung sau picker')
     const save = editor.getByRole('button',{name:'Lưu thay đổi',exact:true})
     if (lostAck) {
@@ -327,6 +334,10 @@ for (const lostAck of [false,true]) {
     await expect(editor).toBeHidden()
     expect([task.status,task.starts_on,task.due_on,task.body_md,task.version])
       .toEqual(['partial',day,next(2),'Giữ nội dung sau picker',3])
+    await page.getByTestId('outbox-trigger').click()
+    const panel = page.getByTestId('outbox-panel')
+    await expect(panel.getByText(lostAck ? 'Đã xác minh ngày đã lưu' : 'Đã chuyển ngày',{exact:true})).toBeVisible()
+    await expect(panel.getByRole('button',{name:'Hoàn tác',exact:true})).toHaveCount(0)
   })
 }
 
@@ -404,10 +415,15 @@ test('a lost range resize ACK reuses the exact CAS and confirms canonical dates 
     expected_schedule:{starts_on:day,due_at:end,updated_at:stamp,is_private:false},
   })
   expect(taskApi.taskScheduleAttempts[1]).toEqual(taskApi.taskScheduleAttempts[0])
-  await expect(page.getByText('Đã xác minh ngày đã lưu',{exact:true})).toBeVisible()
+  await expect(picker).toBeHidden()
+  await page.keyboard.press('Escape')
+  await expect(page.getByRole('dialog')).toHaveCount(0)
+  await page.getByTestId('outbox-trigger').click()
+  const panel = page.getByTestId('outbox-panel')
+  await expect(panel.getByText('Đã xác minh ngày đã lưu',{exact:true})).toBeVisible()
   expect([task.starts_on,task.due_at,task.version]).toEqual([next(1),end,2])
   expect(taskApi.count('GET','/api/tasks/' + task.id)).toBeGreaterThan(0)
-  await expect(page.getByRole('button',{name:'Hoàn tác',exact:true})).toHaveCount(0)
+  await expect(panel.getByRole('button',{name:'Hoàn tác',exact:true})).toHaveCount(0)
 })
 
 test('a supported tab recovers a valid R2 schedule held by an older outbox bundle', async ({ page, taskApi }) => {
@@ -500,28 +516,99 @@ test('Ctrl pressed after native dragstart copies a cross-day band without changi
   expect(copy.items[0].id).not.toBe(task.items[0].id)
   expect(taskApi.taskScheduleAttempts).toHaveLength(0)
   expect(taskApi.count('POST','/api/tasks')).toBe(1)
-  await expect(page.getByText('Đã nhân bản task',{exact:true})).toBeVisible()
+  await page.getByTestId('outbox-trigger').click()
+  const panel = page.getByTestId('outbox-panel')
+  await expect(panel.getByText('Đã nhân bản task',{exact:true})).toBeVisible()
+  await expect(panel.getByRole('button',{name:'Hoàn tác',exact:true})).toHaveCount(0)
 })
 
-test('desktop endpoint drags resize only that side and keep the timed end precision', async ({ page, taskApi, isMobile }) => {
+test('one desktop K1 grip grows a timed Task on both sides without changing its clock', async ({ page, taskApi, isMobile }) => {
   test.skip(isMobile, 'Mobile uses the in-dialog endpoint controls')
   const task = taskApi.tasks[0]
   taskApi.tasks = [task]
   const end = next(2)+'T00:00:05.123456+07:00'
-  Object.assign(task,{title:'Hai đầu khoảng',status:'open',starts_on:day,due_precision:'datetime',due_on:null,due_at:end})
+  Object.assign(task,{title:'Hai đầu khoảng',status:'open',starts_on:null,due_precision:'datetime',due_on:null,due_at:end})
   await openCalendar(page)
   const band = page.locator(`[data-testid="calendar-task-range"][data-task-id="${task.id}"]`)
-  const startHandle = band.getByRole('button',{name:'Chỉnh ngày bắt đầu của '+task.title})
-  const endHandle = band.getByRole('button',{name:'Chỉnh ngày kết thúc của '+task.title})
-  await startHandle.dragTo(cell(page,next(-1)))
+  const oneDay = page.locator('[data-testid="calendar-day-chip-task"][data-task-id="' + task.id + '"]')
+  const grip = band.getByTestId('calendar-range-grip')
+  await expect(oneDay.getByTestId('calendar-range-grip')).toHaveAccessibleName('Chỉnh khoảng ngày · ' + task.title)
+  await oneDay.getByTestId('calendar-range-grip').dragTo(cell(page,next(-1)))
   await expect.poll(() => task.starts_on).toBe(next(-1))
   expect(task.due_at).toBe(end)
-  await expect(page.getByRole('button',{name:'Hoàn tác',exact:true})).toBeVisible()
+  await page.getByTestId('outbox-trigger').click()
+  const panel = page.getByTestId('outbox-panel')
+  await expect(panel.getByRole('button',{name:'Hoàn tác',exact:true})).toBeVisible()
+  await page.keyboard.press('Escape')
+  await expect(panel).toBeHidden()
 
-  await endHandle.dragTo(cell(page,next(3)))
+  await expect(grip).toHaveCount(1)
+  await grip.dragTo(cell(page,next(3)))
   await expect.poll(() => task.version).toBe(3)
   expect(task.starts_on).toBe(next(-1))
   expect(task.due_at).toBe(next(2)+'T17:00:05.123456Z')
   expect(taskApi.taskScheduleAttempts.map(body => body.expected_version)).toEqual([1,2])
   expect(taskApi.tasks).toHaveLength(1)
+})
+
+test('K1 Task picker works by touch or keyboard and shortens to one timed day with one write', async ({ page, taskApi, isMobile }) => {
+  const task = taskApi.tasks[0]
+  taskApi.tasks = [task]
+  Object.assign(task, {
+    title: 'Task hẹn giờ synthetic', status: 'open', starts_on: day,
+    due_precision: 'datetime', due_on: null, due_at: next(2) + 'T08:01:12.123456+07:00',
+  })
+  await openCalendar(page)
+  const grip = page.getByRole('button', { name: 'Chỉnh khoảng ngày · ' + task.title })
+  if (isMobile) await grip.tap()
+  else await grip.press('Enter')
+  const picker = page.getByTestId('calendar-move-dialog')
+  await expect(picker.getByLabel('Ngày bắt đầu')).toHaveValue(day)
+  await expect(picker.getByLabel('Ngày kết thúc')).toHaveValue(next(2))
+  await picker.getByLabel('Ngày bắt đầu').fill(next(1))
+  await picker.getByLabel('Ngày kết thúc').fill(next(1))
+  await picker.getByRole('button', { name: 'Lưu khoảng ngày' }).click()
+  await expect(picker).toBeHidden()
+  await expect.poll(() => task.version).toBe(2)
+  expect(task).toMatchObject({ starts_on: null, due_precision: 'datetime', due_on: null, due_at: next(1) + 'T01:01:12.123456Z' })
+  expect(taskApi.taskScheduleAttempts).toHaveLength(1)
+  expect(taskApi.taskScheduleAttempts[0]).toMatchObject({ expected_version: 1 })
+  await expect(cell(page, next(1)).getByTestId('calendar-range-grip')).toBeVisible()
+})
+
+test('K1 grid gives all three alternate outcomes distinct icons and full accessible labels', async ({ page, taskApi, isMobile }) => {
+  const template = taskApi.tasks[0]
+  const outcomes = [
+    ['skipped', 'Không thực hiện', 'circle-minus'],
+    ['partial', 'Hoàn thành một phần', 'circle-dot'],
+    ['unsatisfactory', 'Kết quả chưa đạt', 'circle-alert'],
+  ] as const
+  const tasks = outcomes.flatMap(([status, label, icon], index) => [false, true].map(band => ({
+    task: {
+      ...template, id: uuidv7(), status, title: 'Công việc synthetic ' + 'ChuỗiDài'.repeat(10),
+      starts_on: band ? next(index * 3 + 1) : null,
+      due_on: next(index * 3 + (band ? 2 : 0)), due_precision: 'date' as const, due_at: null,
+    }, label, icon, band,
+  })))
+  taskApi.tasks = tasks.map(({ task }) => task)
+  await openCalendar(page)
+  const filter = page.getByTestId('calendar-show-task-outcomes')
+  await expect(filter).toHaveAttribute('aria-pressed', 'true')
+  for (const { task, label, icon, band } of tasks) {
+    const tile = page.locator('[data-task-id="' + task.id + '"]')
+      .and(page.getByTestId(band ? 'calendar-task-range' : 'calendar-day-chip-task'))
+    const markers = tile.getByRole('img', { name: label, exact: true })
+    await expect(markers.first()).toBeVisible()
+    await expect(markers.first()).toHaveText('')
+    await expect(markers.first().locator('svg.lucide-' + icon)).toHaveCount(1)
+    const title = tile.getByRole('button', { name: 'Mở chi tiết ' + task.title }).first()
+    await expect(title).toBeVisible()
+    if (isMobile && !band) expect((await title.boundingBox())!.width).toBeGreaterThanOrEqual(12)
+    await expect(tile.getByTestId('calendar-range-grip')).toHaveCount(1)
+    await expect(tile.getByRole('checkbox')).toHaveCount(0)
+  }
+  await filter.click()
+  await expect(page.getByTestId('calendar-task-outcome')).toHaveCount(0)
+  expect(taskApi.taskScheduleAttempts).toHaveLength(0)
+  expect(taskApi.taskTransitionAttempts).toHaveLength(0)
 })

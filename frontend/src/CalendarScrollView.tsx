@@ -1,5 +1,5 @@
 import { taskRequest } from '@/outbox/adapters'
-import { maskedTaskIds, sessionRequest, unlocked } from '@/outbox/core'
+import { getSnapshot, maskedTaskIds, sessionRequest, unlocked } from '@/outbox/core'
 import { useTaskProjection } from '@/outbox/view'
 import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { useMutation, useQuery, useQueries, useQueryClient } from '@tanstack/react-query'
@@ -47,15 +47,15 @@ import { CalendarWeek } from '@/CalendarWeek'
 import { CalendarTaskEditor } from '@/CalendarTaskEditor'
 import { tasksByOccupiedDay } from '@/calendar-task-ranges'
 import { CalendarQuickTaskBar, type CalendarQuickTaskDraft } from '@/CalendarQuickTaskBar'
-import { type CalendarDropPayload } from '@/calendar-drag'
+import type { CalendarDropPayload, CalendarGripActions, CalendarGripSource } from '@/calendar-drag'
 import { DayDetailDialog } from '@/DayDetailDialog'
 import { CalendarMoveDialog } from '@/CalendarMoveDialog'
-import type { CalendarMoveTarget } from '@/calendar-move'
+import { calendarScheduleDates, validMoveDay, type CalendarMoveDestination, type CalendarMoveTarget } from '@/calendar-move'
+import { useCalendarGridDrag } from '@/use-calendar-grid-drag'
 import { useCalendarMove } from '@/use-calendar-move'
 import { MiniNav } from '@/MiniNav'
 import type { TaskPickerReceipt } from '@/TaskForm'
 import { TaskOutcomeBadge, TaskStatusToggle } from '@/TaskStatusActions'
-import { importErrorMessage } from '@/calendar-ui'
 import { isTaskOutcome, scheduleDay, taskDateRange, taskReadPath } from '@/task-ui'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
@@ -295,11 +295,21 @@ export function CalendarScrollView({ viewSwitch }: { viewSwitch?: ReactNode }) {
   }, [months])
   const annotationsQuery = useQuery({
     ...annotationsQuerySpec(annotationRange.from, annotationRange.to),
-    queryFn: () => getAnnotations(annotationRange.from, annotationRange.to),
+    queryFn: async () => {
+      const { principal } = getSnapshot().context
+      const result = await getAnnotations(annotationRange.from, annotationRange.to)
+      for (const item of result.items) movement.observeCalendarItem('annotation', item, principal)
+      return result
+    },
   })
   const allTasksQuery = useQuery({
     ...calendarTasksQuerySpec('all', taskRange),
-    queryFn: () => fetchTaskPages('all', taskRange),
+    queryFn: async () => {
+      const { principal } = getSnapshot().context
+      const tasks = await fetchTaskPages('all', taskRange)
+      for (const task of tasks) movement.observeCalendarItem('task', task, principal)
+      return tasks
+    },
   })
 
   const refreshCalendar = () =>
@@ -334,19 +344,17 @@ export function CalendarScrollView({ viewSwitch }: { viewSwitch?: ReactNode }) {
     },
   })
 
-  function handleDropTask(day: string, payload: CalendarDropPayload) {
+  function handleDropTask(day: string, payload: Exclude<CalendarDropPayload, { kind: 'extend-range' }>) {
     if (payload.kind === 'quick-new-task') {
       createQuickTask.mutate({ title: payload.title, due_on: day, draftRevision: payload.draftRevision })
     } else if (payload.kind === 'reschedule-task') {
       const item = projectedCalendarTasks.find(task => task.id === payload.taskId && (!task.is_private || !privateLocked))
-      if (item) void movement.move({ kind: 'task', item, grabbedDay: payload.fromDay, intent: payload.intent }, day)
-        .catch(error => toast.error(importErrorMessage(error)))
-      else toast.error('Không tìm thấy việc trong phạm vi hiện tại. Tải lại rồi thử lại.')
+      if (item) void movement.move({ kind: 'task', item, grabbedDay: payload.fromDay, intent: payload.intent }, day, { reportToOutbox: true })
+      else movement.reportFailure(Error('Không tìm thấy việc trong phạm vi hiện tại. Tải lại rồi thử lại.'))
     } else if (payload.kind === 'move-annotation') {
       const item = annotationsQuery.data?.items.find(annotation => annotation.id === payload.annotationId && (!annotation.is_private || !privateLocked))
-      if (item) void movement.move({ kind: 'annotation', item, grabbedDay: payload.fromDay }, day)
-        .catch(error => toast.error(importErrorMessage(error)))
-      else toast.error('Không tìm thấy dấu ngày trong phạm vi hiện tại. Tải lại rồi thử lại.')
+      if (item) void movement.move({ kind: 'annotation', item, grabbedDay: payload.fromDay }, day, { reportToOutbox: true })
+      else movement.reportFailure(Error('Không tìm thấy dấu ngày trong phạm vi hiện tại. Tải lại rồi thử lại.'))
     }
   }
 
@@ -358,10 +366,10 @@ export function CalendarScrollView({ viewSwitch }: { viewSwitch?: ReactNode }) {
     setMovePicker({ target, opener: opener ?? null, retainEditor })
   }
 
-  async function moveFromPicker(day: string) {
+  async function moveFromPicker(destination: CalendarMoveDestination) {
     if (!movePicker) return
     const { target, opener, retainEditor } = movePicker
-    const receipt = await movement.move(target, day)
+    const receipt = await movement.move(target, destination)
     if (!retainEditor || !opener?.isConnected || target.kind !== 'task' || target.intent === 'copy' ||
       !receipt?.undoEligible || typeof receipt.version !== 'number' || typeof target.item.version !== 'number') return
     const { id, version } = target.item
@@ -421,6 +429,7 @@ export function CalendarScrollView({ viewSwitch }: { viewSwitch?: ReactNode }) {
       }
       if (!agendaDay) setAgendaDay(today)
     }
+    gridDrag.cancel()
     setCalendarMode(mode)
     saveCalendarMode(mode)
   }
@@ -455,12 +464,43 @@ export function CalendarScrollView({ viewSwitch }: { viewSwitch?: ReactNode }) {
     [allEvents, annotationRange],
   )
   const privateLocked = !unlocked() || !sessionQuery.data || remainingSeconds(sessionQuery.data.private_until) === 0
-  const annotationsByDayMap = annotationsByDay(
-    (annotationsQuery.data?.items ?? []).filter(annotation => !annotation.is_private || !privateLocked),
-    annotationRange,
-  )
+  const authorizedAnnotations = (annotationsQuery.data?.items ?? []).filter(annotation => !annotation.is_private || !privateLocked)
+  const annotationsByDayMap = annotationsByDay(authorizedAnnotations, annotationRange)
   const projectedCalendarTasks = useTaskProjection(allTasksQuery.data ?? EMPTY_TASKS)
   const authorizedTasks = projectedCalendarTasks.filter(task => !task.is_private || !privateLocked)
+
+  function gripTarget(source: CalendarGripSource, intent: 'extend' | 'range'): CalendarMoveTarget | null {
+    if (!validMoveDay(source.day)) return null
+    if (source.itemKind === 'task') {
+      const item = authorizedTasks.find(task => task.id === source.id && (showTaskOutcomes || !isTaskOutcome(task.status)))
+      return item ? { kind: 'task', item, grabbedDay: source.day, intent } : null
+    }
+    const item = authorizedAnnotations.find(annotation => annotation.id === source.id)
+    return item ? { kind: 'annotation', item, grabbedDay: source.day, intent } : null
+  }
+
+  const gridDrag = useCalendarGridDrag(containerRef, isDesktop && calendarMode === 'grid', privateLocked, handleDropTask,
+    (day, target, principal) => {
+      if (getSnapshot().context.principal !== principal || !validMoveDay(day)) return
+      const current = gripTarget({ itemKind: target.kind, id: target.item.id, day: target.grabbedDay }, 'extend')
+      if (!current || current.item.is_private !== target.item.is_private) return
+      void movement.move(target, day, { reportToOutbox: true })
+    })
+  const rangeGrip: CalendarGripActions = {
+    start(source) {
+      const target = gripTarget(source, 'extend')
+      if (!target || !calendarScheduleDates(target.item)) return false
+      const original = movement.extensionRange(target)
+      if (!original) return false
+      gridDrag.start(target, original, getSnapshot().context.principal)
+      return true
+    },
+    open(source, opener) {
+      const target = gripTarget(source, 'range')
+      if (target && calendarScheduleDates(target.item)) requestCalendarMove(target, opener)
+    },
+  }
+
   const agendaTaskEdit = openedTask
     ? authorizedTasks.find(task => task.id === openedTask.id) ??
       (privateLocked && (openedTask.is_private || maskedTaskIds().has(openedTask.id)) ? null : openedTask)
@@ -755,6 +795,7 @@ export function CalendarScrollView({ viewSwitch }: { viewSwitch?: ReactNode }) {
           data-testid="calendar-scroll-container"
           ref={containerRef}
           onScroll={handleScroll}
+          {...gridDrag.handlers}
           className="relative min-h-0 min-w-0 flex-1 overflow-y-auto [scrollbar-gutter:stable]"
         >
        {staleWithData ? (
@@ -1004,9 +1045,6 @@ export function CalendarScrollView({ viewSwitch }: { viewSwitch?: ReactNode }) {
                       {ann.note_md ? (
                         <span className="min-w-0 break-words text-muted-foreground">· {ann.note_md}</span>
                       ) : null}
-                      {movement.status('annotation', ann.id) ? (
-                        <span role="status" className="basis-full text-muted-foreground">{movement.status('annotation', ann.id)?.message}</span>
-                      ) : null}
                     </div>
                   ))}
                 </div>
@@ -1149,9 +1187,6 @@ export function CalendarScrollView({ viewSwitch }: { viewSwitch?: ReactNode }) {
                       >
                       <span data-testid="calendar-agenda-task-title">{task.title}</span>
                         <TaskOutcomeBadge status={task.status} />
-                        {movement.status('task', task.id) ? (
-                          <span role="status" className="mt-1 block text-xs text-muted-foreground">{movement.status('task', task.id)?.message}</span>
-                        ) : null}
                         {task.is_private ? <span className="mt-1 block"><PrivateMarker /></span> : null}
                     </Button>
                       {task.due_at ? (
@@ -1199,9 +1234,9 @@ export function CalendarScrollView({ viewSwitch }: { viewSwitch?: ReactNode }) {
                     setPickerReceipt(null)
                     setOpenedTask(task)
                   }}
-                  onRequestMove={requestCalendarMove}
-                  onDrop={handleDropTask}
-                  moveMessage={(kind, id) => movement.status(kind, id)?.message}
+                  rangeGrip={rangeGrip}
+                  dragDay={gridDrag.day}
+                  rangePreview={gridDrag.preview}
                 />
               ))}
             </div>
@@ -1244,7 +1279,7 @@ export function CalendarScrollView({ viewSwitch }: { viewSwitch?: ReactNode }) {
         onCheckMove={movement.check}
         onMoveTask={async (item, destination) => {
           await movement.move(
-            { kind: 'task', item, grabbedDay: scheduleDay(item) ?? '' }, destination, { allowPublicOffline: true },
+            { kind: 'task', item, grabbedDay: scheduleDay(item) ?? '' }, destination, { allowPublicOffline: true, reportToOutbox: true },
           )
         }}
         onRequestMove={requestCalendarMove}
@@ -1277,7 +1312,7 @@ export function CalendarScrollView({ viewSwitch }: { viewSwitch?: ReactNode }) {
           onSaved={refreshAll}
         />
       ) : null}
-      {movePicker && moveTarget ? <CalendarMoveDialog key={`${moveTarget.kind}:${moveTarget.item.id}:${moveTarget.grabbedDay}:${moveTarget.kind==='task' ? moveTarget.intent : ''}`}
+      {movePicker && moveTarget ? <CalendarMoveDialog key={`${moveTarget.kind}:${moveTarget.item.id}:${moveTarget.grabbedDay}:${moveTarget.intent ?? ''}`}
         target={moveTarget}
         opener={movePicker.opener}
         onClose={() => setMovePicker(current => current === movePicker ? null : current)}

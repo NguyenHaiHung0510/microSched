@@ -3,7 +3,7 @@ import { maskedTaskIds } from '@/outbox/core'
 import { useTaskProjection } from '@/outbox/view'
 import { useEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
-import { Bell, Calendar, Edit3, Hourglass, ListTodo, Plus, Tag, Trash2, type LucideIcon } from 'lucide-react'
+import { Bell, Calendar, CalendarRange, Edit3, Hourglass, ListTodo, Plus, Tag, Trash2, type LucideIcon } from 'lucide-react'
 import { toast } from 'sonner'
 
 import { apiRequest } from '@/api'
@@ -678,10 +678,16 @@ export function DayDetailDialog({
                       { label: 'Xoá dấu ngày', icon: Trash2, disabled: deleteAnnotation.isPending, destructive: true,
                         select: () => deleteAnnotation.mutate(annotation.id) },
                     ]
-                    if (onRequestMove) actions.unshift({
-                      label: 'Chuyển ngày', icon: Calendar, testId: 'calendar-annotation-move',
-                      select: opener => onRequestMove({ kind: 'annotation', item: annotation, grabbedDay: day }, opener),
-                    })
+                    if (onRequestMove) actions.unshift(
+                      {
+                        label: 'Chuyển ngày', icon: Calendar, testId: 'calendar-annotation-move',
+                        select: opener => onRequestMove({ kind: 'annotation', item: annotation, grabbedDay: day }, opener),
+                      },
+                      {
+                        label: 'Chỉnh khoảng ngày', icon: CalendarRange, testId: 'calendar-annotation-range',
+                        select: opener => onRequestMove({ kind: 'annotation', item: annotation, grabbedDay: day, intent: 'range' }, opener),
+                      },
+                    )
                     return (
                       <li
                         key={annotation.id}

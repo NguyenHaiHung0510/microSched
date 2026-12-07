@@ -21,19 +21,29 @@ import {
 } from '@/task-ui'
 
 const outcomeIcons = { skipped: CircleMinus, partial: CircleDot, unsatisfactory: CircleAlert }
-const shortOutcomeLabels: Record<TaskOutcome, string> = {
-  skipped: 'Bỏ qua',
+const calendarOutcomeLabels: Record<TaskOutcome, string> = {
+  skipped: 'Không làm',
   partial: 'Một phần',
   unsatisfactory: 'Chưa đạt',
 }
+const outcomeTints: Record<TaskOutcome, string> = {
+  skipped: 'bg-muted text-muted-foreground',
+  partial: 'bg-warn-bg text-warn',
+  unsatisfactory: 'bg-bad-bg text-bad',
+}
 
-export function TaskOutcomeBadge({ status, compact = false }: { status: TaskStatus; compact?: boolean }) {
+export function TaskOutcomeBadge({ status, iconOnly = false }: { status: TaskStatus; iconOnly?: boolean }) {
   if (!isTaskOutcome(status)) return null
   const Icon = outcomeIcons[status]
-  return <Badge variant="outline" className={compact ? 'min-w-0 gap-0.5 overflow-hidden px-1 text-xs' : 'max-w-full gap-1 text-xs'}
-    title={taskOutcomeLabels[status]}>
+  const label = taskOutcomeLabels[status]
+  if (iconOnly) return <span role="img" aria-label={label} title={label}
+    data-testid="calendar-task-outcome" data-task-outcome={status}
+    className={`flex size-4 shrink-0 items-center justify-center rounded-sm ${outcomeTints[status]}`}>
+    <Icon aria-hidden="true" className="size-3" />
+  </span>
+  return <Badge variant="outline" className="max-w-full gap-1 text-xs" title={label}>
     <Icon aria-hidden="true" className="shrink-0" />
-    {compact ? <><span className="sr-only">{taskOutcomeLabels[status]}</span><span aria-hidden="true" className="hidden min-w-0 truncate sm:inline">{shortOutcomeLabels[status]}</span></> : taskOutcomeLabels[status]}
+    {label}
   </Badge>
 }
 
@@ -238,7 +248,7 @@ export function CalendarTaskStatusActions({ task, disabled = false }: {
                     className="flex min-h-11 w-full items-center gap-3 px-3 py-2 text-left text-sm font-semibold outline-none focus-visible:ring-2 focus-visible:ring-inset focus-visible:ring-ring data-[state=checked]:bg-accent data-[state=checked]:text-accent-foreground disabled:opacity-50"
                   >
                     <Icon aria-hidden="true" className="size-5 shrink-0" />
-                    <span className="flex-1">{outcome === 'skipped' ? 'Không làm' : shortOutcomeLabels[outcome]}</span>
+                    <span className="flex-1">{calendarOutcomeLabels[outcome]}</span>
                     <span aria-hidden="true" className="grid size-5 shrink-0 place-items-center rounded-full border border-input">
                       <RadioGroup.Indicator className="size-3 rounded-full bg-primary" />
                     </span>

@@ -41,7 +41,7 @@ for (const entrypoint of ['list', 'day'] as const) {
       await page.getByTestId('calendar-view-toggle-list').click()
       await page.getByRole('button', { name: `Sửa buổi ${event.title}`, exact: true }).click()
     } else {
-      await page.locator(`[data-testid="calendar-day-cell"][data-day="${day}"]`).click()
+      await page.locator(`[data-testid="calendar-day-cell"][data-day="${day}"]`).getByTestId('calendar-day-number').click()
       await page.locator(`[data-testid="calendar-day-event"][data-event-id="${event.id}"]`).click()
     }
     const form = page.getByTestId('calendar-event-form')
