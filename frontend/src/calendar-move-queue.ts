@@ -419,7 +419,18 @@ export function createCalendarMoveQueue(dependencies: Dependencies) {
     const hadNotice = notices.has(id)
     if (hadNotice) removeNotice(id)
     const visibilityChanged = lane && lane.operation.isPrivate !== isPrivate
-    if (visibilityChanged) lanes.delete(id)
+    if (visibilityChanged) {
+      lanes.delete(id)
+      const droppedDestination = lane.queued || (lane.phase === 'blocked' && lane.keepDraft)
+      const message = droppedDestination
+        ? 'Đã bỏ đích chuyển chưa gửi.'
+        : 'Đã dừng theo dõi lần chuyển ngày.'
+      setNotice('annotation-changed', {
+        principal: lane.principal,
+        tone: 'status',
+        message: lane.phase === 'blocked' ? message : `${message} Lần chuyển đã gửi trước đó vẫn có thể hoàn tất.`,
+      })
+    }
     if (hadNotice || visibilityChanged) publish()
   }
 

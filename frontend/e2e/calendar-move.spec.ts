@@ -15,7 +15,7 @@ function holdResponse() {
 async function calendar(page: Page, annotation = range) {
   const state = {
     annotation: { ...annotation } as Omit<typeof range, 'updated_at'> & { updated_at: string | null },
-    writes: 0, rejectNext: false, loseNext: false,
+    writes: 0, rejectNext: false, loseNext: false, deleted: false,
     beforeWrite: undefined as Promise<void> | undefined,
   }
   await page.route('**/api/calendar/**', async route => {
@@ -24,9 +24,19 @@ async function calendar(page: Page, annotation = range) {
     if (path === '/api/calendar/events') return route.fulfill({ json: { items: [] } })
     if (path === '/api/calendar/annotations' && request.method() === 'GET') {
       const { searchParams } = new URL(request.url())
-      const items = state.annotation.starts_on <= searchParams.get('to')! && state.annotation.ends_on >= searchParams.get('from')!
+      const items = !state.deleted && state.annotation.starts_on <= searchParams.get('to')! && state.annotation.ends_on >= searchParams.get('from')!
         ? [state.annotation] : []
       return route.fulfill({ json: { items } })
+    }
+    if (path === '/api/calendar/annotations/' + range.id) {
+      if (request.method() === 'PATCH') {
+        state.annotation = { ...state.annotation, is_private: request.postDataJSON().is_private, updated_at: new Date().toISOString() }
+        return route.fulfill({ json: state.annotation })
+      }
+      if (request.method() === 'DELETE') {
+        state.deleted = true
+        return route.fulfill({ status: 204 })
+      }
     }
     if (path === '/api/calendar/annotations/' + range.id + '/schedule' && request.method() === 'PATCH') {
       state.writes++
@@ -420,6 +430,50 @@ test('private lock removes an unsent destination and shows only the generic noti
   await expect(page.locator('[data-sonner-toast]')).toHaveCount(0)
   expect(state.writes).toBe(1)
 })
+
+for (const change of ['privacy edit', 'delete'] as const) {
+  test(`an annotation ${change} drops the unsent successor but leaves a generic Outbox notice`, async ({ page, taskApi }) => {
+    taskApi.tasks = []
+    const label = 'Dấu mẫu synthetic để kiểm quyền xem'
+    const state = await calendar(page, { ...range, label, is_private: change === 'delete' })
+    const month = day.slice(0, 8)
+    const middle = month + '27'
+    state.loseNext = true
+    await submitAnnotationMove(page, middle, month + '23')
+    await submitAnnotationMove(page, middle, month + '25')
+    expect(await canReload(page)).toBe(false)
+
+    await cell(page, middle).getByTestId('calendar-day-open').click({ position: { x: 8, y: 8 } })
+    const detail = page.getByTestId('calendar-day-dialog')
+    if (change === 'privacy edit') {
+      await detail.getByRole('button', { name: `Sửa dấu ${label}`, exact: true }).click()
+      await detail.getByRole('checkbox', { name: 'Riêng tư', exact: true }).click()
+      const save = detail.getByRole('button', { name: 'Lưu dấu ngày', exact: true })
+      await save.click()
+      await expect(save).toBeHidden()
+      expect(state.annotation.is_private).toBe(true)
+    } else {
+      await detail.getByRole('button', { name: `Xoá dấu ${label}`, exact: true }).click()
+      await expect(detail.getByTestId('calendar-annotation-detail')).toHaveCount(0)
+      expect(state.deleted).toBe(true)
+    }
+    await page.keyboard.press('Escape')
+    await expect(detail).toBeHidden()
+    await expect.poll(() => canReload(page)).toBe(true)
+    await expect(page.getByTestId('outbox-indicator')).toBeVisible()
+    await expect(page.locator('[data-sonner-toast]')).toHaveCount(0)
+
+    const panel = await openOutbox(page)
+    const notice = panel.getByTestId('calendar-move-result')
+    await expect(notice.getByRole('status')).toHaveText('Đã bỏ đích chuyển chưa gửi. Lần chuyển đã gửi trước đó vẫn có thể hoàn tất.')
+    await expect(notice).not.toContainText(label)
+    await expect(panel.getByTestId('calendar-move-recovery')).toHaveCount(0)
+    await expect(panel.getByRole('button', { name: 'Hoàn tác', exact: true })).toHaveCount(0)
+    expect(state.writes).toBe(1)
+    await notice.getByRole('button', { name: 'Bỏ thông báo', exact: true }).click()
+    await expect(page.getByTestId('outbox-indicator')).toHaveCount(0)
+  })
+}
 
 test('locking private removes an acknowledged annotation and its Undo from an open Outbox', async ({ page, taskApi }) => {
   taskApi.tasks = []

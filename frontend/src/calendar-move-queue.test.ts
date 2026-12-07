@@ -140,6 +140,46 @@ it('checks each unknown annotation without reissuing it or admitting a newer mov
   expect(execute).toHaveBeenLastCalledWith({ ...last, before: first.after }, 'synthetic', expect.objectContaining({ retryUnknownAnnotation: false }))
 })
 
+it.each([
+  { change: 'privacy edit', isPrivate: false, savedPrivacy: true },
+  { change: 'delete', isPrivate: true, savedPrivacy: undefined },
+])('drops the successor after an annotation $change and ignores late readback', async ({ isPrivate, savedPrivacy }) => {
+  const { queue, execute, verify } = setup()
+  const source: CalendarMoveOperation = {
+    kind: 'annotation', id: 'synthetic-private-id', isPrivate, label: 'Synthetic private label', expectedUpdatedAt: null,
+    before: { starts_on: '2026-12-06', ends_on: '2026-12-08' },
+    after: { starts_on: '2026-12-08', ends_on: '2026-12-10' },
+  }
+  const readback = pendingConfirmation()
+  execute.mockRejectedValueOnce(new CalendarMoveUnconfirmed())
+  verify.mockReturnValueOnce(readback.promise)
+  await queue.submit(source, 'synthetic')
+  await queue.submit({ ...source, after: { starts_on: '2026-12-09', ends_on: '2026-12-11' } }, 'synthetic')
+  expect(verify).toHaveBeenCalledExactlyOnceWith(source, 'synthetic')
+  expect(queue.pending()[0]).toMatchObject({ queued: true })
+  expect(queue.hasUnsaved()).toBe(true)
+
+  queue.annotationEdited(source.id, isPrivate)
+  expect(queue.hasUnsaved()).toBe(true)
+  queue.annotationEdited(source.id, savedPrivacy)
+  expect(queue.pending()).toEqual([])
+  expect(queue.hasUnsaved()).toBe(false)
+  expect(queue.notices()).toEqual([expect.objectContaining({
+    tone: 'status',
+    message: 'Đã bỏ đích chuyển chưa gửi. Lần chuyển đã gửi trước đó vẫn có thể hoàn tất.',
+    label: undefined, destination: undefined, undo: undefined,
+  })])
+  expect(JSON.stringify(queue.notices())).not.toContain(source.id)
+  const revision = queue.getRevision()
+
+  readback.resolve({ updatedAt: '2026-12-06T11:30:00Z', undoEligible: false })
+  await readback.promise
+  expect(queue.getRevision()).toBe(revision)
+  expect(queue.pending()).toEqual([])
+  expect(queue.hasUnsaved()).toBe(false)
+  expect(execute).toHaveBeenCalledTimes(1)
+})
+
 it('revokes the old Undo when a newer move starts, and reverses only the last confirmed position', async () => {
   const { queue, execute } = setup()
   await queue.submit(task('a', '06', '07'), 'synthetic')
