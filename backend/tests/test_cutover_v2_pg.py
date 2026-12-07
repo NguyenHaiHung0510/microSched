@@ -394,8 +394,29 @@ def cutover_approved_schema():
     for table in cutover_v2.SQLModel.metadata.tables.values():
         table.to_metadata(historical)
     task = historical.tables["microsched.task"]
-    task.constraints = {c for c in task.constraints if c.name != "ck_task_collection_version"}
-    task._columns.remove(task.c.collection_version)
+    # The approved 0012 attestation does not include the later collection
+    # version or the range, outcome and transition receipt fields from 0025.
+    later_task_constraints = {
+        "ck_task_collection_version",
+        "ck_task_range_shape",
+        "ck_task_terminal_outcome_shape",
+        "ck_task_transition_receipt_shape",
+    }
+    task.constraints = {
+        constraint
+        for constraint in task.constraints
+        if constraint.name not in later_task_constraints
+    }
+    for column_name in (
+        "collection_version",
+        "starts_on",
+        "terminal_outcome",
+        "outcome_at",
+        "last_transition_id",
+        "last_transition_from_version",
+        "last_transition_target",
+    ):
+        task._columns.remove(task.c[column_name])
     child = historical.tables["microsched.task_item"]
     child.indexes = {i for i in child.indexes if i.name != "ix_task_item_active_position"}
     child._columns.remove(child.c.deleted_at)
