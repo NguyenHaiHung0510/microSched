@@ -918,7 +918,25 @@ export function TaskForm(props: TaskFormProps) {
     <form className={calendar ? 'grid min-h-0 grid-rows-[minmax(0,1fr)_auto]' : 'space-y-4'} onSubmit={submit}>
       {calendar ? (
         <>
-          <div className="min-h-0 space-y-4 overflow-y-auto overscroll-contain px-4 pt-1 pb-3">{fields}</div>
+          <div
+            className="min-h-0 space-y-4 overflow-y-auto overscroll-contain px-4 pt-1 pb-3"
+            onFocus={event => {
+              const scrollport = event.currentTarget
+              const field = event.target
+              if (!scrollport.contains(field)) return
+              requestAnimationFrame(() => {
+                if (document.activeElement !== field || !scrollport.isConnected) return
+                const view = scrollport.getBoundingClientRect()
+                const target = field.getBoundingClientRect()
+                const padding = 8
+                if (target.top < view.top + padding) {
+                  scrollport.scrollTop += target.top - view.top - padding
+                } else if (target.bottom > view.bottom - padding) {
+                  scrollport.scrollTop += target.bottom - view.bottom + padding
+                }
+              })
+            }}
+          >{fields}</div>
           <div className="flex flex-wrap items-center gap-2 border-t bg-popover px-4 py-3">
             {reminder}
             <div className="ml-auto flex flex-wrap justify-end gap-2">{cancel}{save}</div>
