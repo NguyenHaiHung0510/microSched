@@ -50,6 +50,11 @@ async function calendar(page: Page, annotation = range) {
 }
 const cell = (page: Page, value: string) => page.locator(`[data-testid="calendar-day-cell"][data-day="${value}"]`)
 
+async function selectAnnotationMove(page: Page) {
+  await page.getByTestId('calendar-annotation-detail').getByRole('button', { name: /^Thao tác cho / }).click()
+  await page.getByRole('menuitem', { name: 'Chuyển ngày', exact: true }).click()
+}
+
 test('tap and keyboard move datetime Task and undo the full schedule', async ({ page, taskApi }, testInfo) => {
   const task = taskApi.tasks.find(item => !item.is_private)!
   const overdue = taskApi.tasks.find(item => !item.is_private && item.id !== task.id && item.status === 'open')!
@@ -88,17 +93,19 @@ test('tap and keyboard move datetime Task and undo the full schedule', async ({ 
   expect(geometry.nodes.every(node => node.fits)).toBe(true)
   await expect(dayDetail.getByTestId('calendar-day-task-edit-trigger').filter({ hasText: longTitle })).toHaveText(longTitle)
   await expect(dayDetail.getByTestId('calendar-day-overdue-task-edit-trigger')).toContainText(overdue.title)
-  const move = dayDetail.locator('[data-testid="calendar-day-task"][data-task-id="' + task.id + '"]').getByTestId('calendar-task-move')
-  await expect(move).toHaveAccessibleName('Chuyển ngày ' + longTitle)
-  await expect(move).toHaveText('')
-  await expect(move.locator('svg.lucide-calendar')).toHaveCount(1)
-  const target = await move.boundingBox()
+  const row = dayDetail.locator('[data-testid="calendar-day-task"][data-task-id="' + task.id + '"]')
+  const trigger = row.getByRole('button', { name: 'Thao tác cho ' + longTitle })
+  await expect(trigger).toHaveAttribute('aria-haspopup', 'menu')
+  const target = await trigger.boundingBox()
   expect(target!.width).toBeGreaterThanOrEqual(44)
   expect(target!.height).toBeGreaterThanOrEqual(44)
-  await move.focus()
-  await expect(move).toBeFocused()
-  await expect(page.getByTestId('calendar-day-overdue-task-reschedule')).toBeVisible()
-  await page.screenshot({ path: testInfo.outputPath('day-detail-due-overdue-icon.png') })
+  const overdueTrigger = dayDetail.getByTestId('calendar-day-overdue-task').getByRole('button', { name: 'Thao tác cho ' + overdue.title })
+  await overdueTrigger.click()
+  await expect(page.getByRole('menuitem', { name: 'Dời vào ngày này' })).toBeVisible()
+  await page.keyboard.press('Escape')
+  await expect(overdueTrigger).toBeFocused()
+  await trigger.press('Enter')
+  const move = page.getByRole('menuitem', { name: 'Chuyển ngày', exact: true })
   await move.click()
   await expect(page.getByRole('dialog')).toHaveCount(1)
   const dialog = page.getByTestId('calendar-move-dialog')
@@ -108,6 +115,7 @@ test('tap and keyboard move datetime Task and undo the full schedule', async ({ 
   expect(taskApi.count('PATCH', '/api/tasks/' + task.id + '/schedule')).toBe(patchesBeforeCancel)
   expect(task.due_at).toBe(original)
   await cell(page, day).click()
+  await trigger.click()
   await move.click()
   await expect(dialog).toBeVisible()
   await dialog.getByLabel('Ngày mới').fill(addDays(day, 3))
@@ -146,7 +154,7 @@ test('middle-day range move keeps duration, canceled/empty input sends no reques
   const last = new Date(Date.UTC(Number(day.slice(0, 4)), Number(day.slice(5, 7)), 0)).toISOString().slice(0, 10)
   async function open() {
     await cell(page, middle).getByTestId('calendar-day-open').click({ position: { x: 8, y: 8 } })
-    await page.getByTestId('calendar-annotation-move').click()
+    await selectAnnotationMove(page)
     await expect(page.getByRole('dialog')).toHaveCount(1)
   }
   await open()
@@ -197,7 +205,7 @@ test('toast close and swipe dismiss without Undo or covering Mimi', async ({ pag
   const state = await calendar(page)
   const middle = day.slice(0, 8) + '27'
   await cell(page, middle).getByTestId('calendar-day-open').click({ position: { x: 8, y: 8 } })
-  await page.getByTestId('calendar-annotation-move').click()
+  await selectAnnotationMove(page)
   const dialog = page.getByTestId('calendar-move-dialog')
   await dialog.getByLabel('Chuyển ngày đã chọn tới').fill(middle.slice(0, 8) + '25')
   await dialog.getByRole('button', { name: 'Chuyển ngày', exact: true }).click()
@@ -214,7 +222,7 @@ test('toast close and swipe dismiss without Undo or covering Mimi', async ({ pag
   expect(state.annotation.starts_on).toBe(middle.slice(0, 8) + '24')
 
   await cell(page, middle.slice(0, 8) + '25').getByTestId('calendar-day-open').click({ position: { x: 8, y: 8 } })
-  await page.getByTestId('calendar-annotation-move').click()
+  await selectAnnotationMove(page)
   await dialog.getByLabel('Chuyển ngày đã chọn tới').fill(middle)
   await dialog.getByRole('button', { name: 'Chuyển ngày', exact: true }).click()
   await expect(dialog).toBeHidden()
@@ -246,7 +254,7 @@ test('keeps an unsent follow-up across navigation and requires approval when rea
   const middle = day.slice(0, 8) + '27'
   const submit = async (destination: string) => {
     await cell(page, middle).getByTestId('calendar-day-open').click({ position: { x: 8, y: 8 } })
-    await page.getByTestId('calendar-annotation-move').click()
+    await selectAnnotationMove(page)
     const dialog = page.getByTestId('calendar-move-dialog')
     await dialog.getByLabel('Chuyển ngày đã chọn tới').fill(destination)
     await dialog.getByRole('button', { name: 'Chuyển ngày', exact: true }).click()
@@ -329,7 +337,7 @@ test('private lock removes an unsent destination and shows only the generic noti
   const middle = day.slice(0, 8) + '27'
   const submit = async (destination: string) => {
     await cell(page, middle).getByTestId('calendar-day-open').click({ position: { x: 8, y: 8 } })
-    await page.getByTestId('calendar-annotation-move').click()
+    await selectAnnotationMove(page)
     const dialog = page.getByTestId('calendar-move-dialog')
     await dialog.getByLabel('Chuyển ngày đã chọn tới').fill(destination)
     await dialog.getByRole('button', { name: 'Chuyển ngày', exact: true }).click()

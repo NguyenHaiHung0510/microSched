@@ -61,7 +61,7 @@ export function CalendarMoveDialog({ target, opener, onMove, onClose }: {
   }
 
   return <Dialog open onOpenChange={open => { if (!open) requestClose() }}>
-    <DialogContent data-testid="calendar-move-dialog" className="max-h-[85vh] overflow-y-auto sm:max-w-md"
+    <DialogContent data-testid="calendar-move-dialog" className="max-h-[85dvh] overflow-y-auto overscroll-contain max-sm:bottom-0 max-sm:left-0 max-sm:top-auto max-sm:max-w-none max-sm:translate-x-0 max-sm:translate-y-0 max-sm:rounded-b-none sm:max-w-md"
       showCloseButton={!pending}
       onEscapeKeyDown={event => { if (submitting.current) event.preventDefault() }}
       onInteractOutside={event => { if (submitting.current) event.preventDefault() }}
@@ -74,7 +74,7 @@ export function CalendarMoveDialog({ target, opener, onMove, onClose }: {
           focus.focus({ preventScroll: true })
         }
       }}>
-      <DialogHeader>
+      <DialogHeader className="pr-10">
         <DialogTitle>{label}</DialogTitle>
         <DialogDescription>{intent === 'copy' ? 'Tạo task mở ở ngày mới với checklist chưa đánh dấu.'
           : intent === 'start' || intent === 'end' ? 'Chọn ngày cho đầu khoảng này.'
@@ -95,7 +95,8 @@ export function CalendarMoveDialog({ target, opener, onMove, onClose }: {
         {dates ? <p data-testid="calendar-move-preview" className="break-words rounded-lg bg-accent p-3 text-sm">
           Sau khi chuyển: {formatFullVietnameseDate(dates.starts_on)} – {formatFullVietnameseDate(dates.ends_on)}
           {' · '}{(Date.parse(dates.ends_on) - Date.parse(dates.starts_on)) / 86400000 + 1} ngày
-        </p> : taskDays ? <p data-testid="calendar-move-preview" className="break-words text-sm">
+        </p> : taskDays ? <p data-testid="calendar-move-preview" className="break-words rounded-lg bg-ok-bg p-3 text-sm font-semibold">
+          <span className="mb-1 block text-xs font-normal">Lịch sau khi lưu</span>
           {formatFullVietnameseDate(taskDays.starts_on)}
           {taskDays.ends_on !== taskDays.starts_on ? ` – ${formatFullVietnameseDate(taskDays.ends_on)}` : ''}
           {schedule?.due_at ? ` · ${formatVietnamTime({ starts_at: schedule.due_at, ends_at: schedule.due_at, all_day: false }).split('–')[0]}` : ''}
@@ -104,7 +105,7 @@ export function CalendarMoveDialog({ target, opener, onMove, onClose }: {
         {pending ? <p ref={progress} tabIndex={-1} role="status" className="text-xs text-muted-foreground">
           Đang xử lý lần chuyển. Nếu cần xác minh thêm, Lịch sẽ hiện trạng thái sau khi đóng.
         </p> : null}
-        <div className="flex flex-wrap gap-2">
+        <div className="flex flex-wrap justify-end gap-2">
           <Button type="button" variant="outline" className="min-h-11" onClick={requestClose} disabled={pending}>Huỷ</Button>
           <Button type="submit" className="min-h-11" disabled={pending || target.kind === 'task' && (Boolean(planError) || day === target.grabbedDay)}>
             {pending ? 'Đang xác minh…' : label}

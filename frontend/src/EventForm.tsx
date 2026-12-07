@@ -1,4 +1,4 @@
-import { type FormEvent, useId, useRef, useState } from 'react'
+import { type ComponentProps, type FormEvent, useId, useRef, useState } from 'react'
 import { ReminderButton } from '@/ReminderEditor'
 
 import {
@@ -30,6 +30,7 @@ export function EventForm({
   onCancel,
   open,
   onOpenChange,
+  onCloseAutoFocus,
   initialEvent,
   defaultDate,
   allowedSourceIds,
@@ -55,6 +56,7 @@ export function EventForm({
      nguyên dạng form trần mà CalendarScreen 010a đang dùng. */
   open?: boolean
   onOpenChange?: (open: boolean) => void
+  onCloseAutoFocus?: ComponentProps<typeof DialogContent>['onCloseAutoFocus']
   initialEvent?: CalendarEvent
   defaultDate?: string
   allowedSourceIds?: string[]
@@ -203,7 +205,7 @@ export function EventForm({
         <Textarea className="bg-card" value={description} onChange={(event) => setDescription(event.target.value)} />
       </label>
       <div className="flex flex-wrap gap-2">
-        {editTarget?.id && <ReminderButton kind="event" sourceId={editTarget.id} />}
+        {editTarget?.id && <ReminderButton kind="event" sourceId={editTarget.id} restoreFocus={Boolean(onCloseAutoFocus)} />}
         <Button size="lg" type="submit" disabled={!title.trim() || !sourceId || pending}>
           {pending ? 'Đang lưu…' : editTarget ? 'Lưu buổi' : 'Tạo buổi'}
         </Button>
@@ -221,6 +223,7 @@ export function EventForm({
       <Dialog open={open} onOpenChange={onOpenChange}>
         <DialogContent
           data-testid="calendar-event-dialog"
+          onCloseAutoFocus={onCloseAutoFocus}
           className="max-h-[85vh] overflow-y-auto sm:max-w-lg"
         >
           <DialogHeader>

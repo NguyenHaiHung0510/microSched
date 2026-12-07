@@ -1,4 +1,4 @@
-import { useEffect, useState } from 'react'
+import { useEffect, useRef, useState, type ComponentProps } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
 import { Bell } from 'lucide-react'
 import { apiRequest } from '@/api'
@@ -12,18 +12,26 @@ import { ReminderDevices } from '@/ReminderDevices'
 import { activeReminder, reminderKey, reminderPreview, reminderTime, reminderStatus, vnInput,
   type Reminder, type ReminderSource, type ReminderSourceInfo } from '@/reminder-ui'
 
-export function ReminderButton({ kind, sourceId, compact = false }: { kind: ReminderSource; sourceId: string; compact?: boolean }) {
+export function ReminderButton({ kind, sourceId, compact = false, restoreFocus = false }: {
+  kind: ReminderSource; sourceId: string; compact?: boolean; restoreFocus?: boolean
+}) {
   const [open, setOpen] = useState(false)
+  const opener = useRef<HTMLButtonElement>(null)
   return <>
-    <Button type="button" size={compact ? 'sm' : 'lg'} className={compact ? 'min-h-11' : undefined} variant="outline" data-testid="source-reminder" onClick={() => setOpen(true)}>
+    <Button ref={opener} type="button" size={compact ? 'sm' : 'lg'} className={compact ? 'min-h-11' : undefined} variant="outline" data-testid="source-reminder" onClick={() => setOpen(true)}>
       <Bell aria-hidden="true" />Nhắc tôi
     </Button>
-    {open && <ReminderEditor kind={kind} sourceId={sourceId} onClose={() => setOpen(false)} />}
+    {open && <ReminderEditor kind={kind} sourceId={sourceId} onClose={() => setOpen(false)}
+      onCloseAutoFocus={restoreFocus ? event => {
+        event.preventDefault()
+        opener.current?.focus({ preventScroll: true })
+      } : undefined} />}
   </>
 }
 
-export function ReminderEditor({ kind, sourceId, onClose }: {
+export function ReminderEditor({ kind, sourceId, onClose, onCloseAutoFocus }: {
   kind: ReminderSource; sourceId: string; onClose: () => void
+  onCloseAutoFocus?: ComponentProps<typeof DialogContent>['onCloseAutoFocus']
 }) {
   const source = useQuery({ queryKey: [...reminderKey, 'source', kind, sourceId],
     queryFn: ({ signal }) => apiRequest<ReminderSourceInfo>(`/api/reminders/source/${kind}/${sourceId}`, { signal }),
@@ -39,7 +47,7 @@ export function ReminderEditor({ kind, sourceId, onClose }: {
     return () => window.removeEventListener('microsched:visibility',mask)
   }, [onClose, source.data?.is_private])
   return <Dialog open onOpenChange={(value) => { if (!value) onClose() }}>
-    <DialogContent className="max-h-[90dvh] overflow-y-auto" data-testid="reminder-editor">
+    <DialogContent className="max-h-[90dvh] overflow-y-auto" data-testid="reminder-editor" onCloseAutoFocus={onCloseAutoFocus}>
       <DialogHeader><DialogTitle>Nhắc tôi</DialogTitle>
         <DialogDescription>Lời nhắc một lần · giờ Việt Nam</DialogDescription></DialogHeader>
       {source.isPending || reminders.isPending ? <p role="status">Đang tải…</p>
