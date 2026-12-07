@@ -2,9 +2,9 @@ import { unlocked } from '@/outbox/core'
 import { taskRequest } from '@/outbox/adapters'
 import { sessionRequest } from '@/outbox/core'
 import { useTaskProjection } from '@/outbox/view'
-import { useEffect, useLayoutEffect, useMemo, useRef, useState } from 'react'
+import { useEffect, useLayoutEffect, useMemo, useRef, useState, type ReactNode } from 'react'
 import { useMutation, useQuery, useQueries, useQueryClient } from '@tanstack/react-query'
-import { ChevronLeft, ChevronRight, GripVertical, MapPin, Plus } from 'lucide-react'
+import { ChevronLeft, ChevronRight, MapPin, Plus } from 'lucide-react'
 import { toast } from 'sonner'
 
 import { apiRequest } from '@/api'
@@ -12,13 +12,12 @@ import {
   formatVietnamTime,
   VIETNAM_TIME_ZONE,
   sourceColorToken,
+  sourceTone,
   todayInVietnam,
   type CalendarEvent,
   type CalendarSource,
 } from '@/calendar-ui'
 import {
-  CHIP_LIMIT_DESKTOP,
-  CHIP_LIMIT_MOBILE,
   WEEKDAY_LABELS,
   addMonths,
   annotationsByDay,
@@ -46,7 +45,9 @@ import {
   sessionQuerySpec,
   sourcesQuerySpec,
 } from '@/calendar-queries'
-import { DayCell, type DropTaskPayload } from '@/DayCell'
+import { CalendarWeek } from '@/CalendarWeek'
+import { CalendarQuickTaskBar, type CalendarQuickTaskDraft } from '@/CalendarQuickTaskBar'
+import { type CalendarDropPayload } from '@/calendar-drag'
 import { DayDetailDialog } from '@/DayDetailDialog'
 import { CalendarMoveDialog } from '@/CalendarMoveDialog'
 import type { CalendarMoveTarget } from '@/calendar-move'
@@ -54,7 +55,7 @@ import { useCalendarMove } from '@/use-calendar-move'
 import { MiniNav } from '@/MiniNav'
 import { TaskForm } from '@/TaskForm'
 import { importErrorMessage } from '@/calendar-ui'
-import { type TaskWritePayload } from '@/task-ui'
+import { scheduleDay, type TaskWritePayload } from '@/task-ui'
 import { Badge } from '@/components/ui/badge'
 import { Button } from '@/components/ui/button'
 import { Checkbox } from '@/components/ui/checkbox'
@@ -66,12 +67,6 @@ import {
   DialogTitle,
 } from '@/components/ui/dialog'
 import { TaskTitleCombobox } from '@/TaskTitleCombobox'
-import {
-  Tooltip,
-  TooltipContent,
-  TooltipProvider,
-  TooltipTrigger,
-} from '@/components/ui/tooltip'
 import { cn } from '@/lib/utils'
 import { remainingSeconds } from '@/private-gate'
 import { PrivateMarker } from '@/PrivateMarker'
@@ -80,7 +75,6 @@ import { PRIVATE_SURFACE_CLASS } from '@/private-presentation'
 type Envelope<T> = { items: T[] }
 type SessionLite = { private_until: string | null }
 
-const HEADER_HEIGHT = 56
 const EDGE_EXTEND_PX = 80
 const EXTEND_MONTHS = 6
 const CALENDAR_MODE_KEY = 'microsched:calendar-mode'
@@ -207,15 +201,14 @@ function useIsDesktop(): boolean {
   return isDesktop
 }
 
-export function CalendarScrollView() {
+export function CalendarScrollView({ viewSwitch }: { viewSwitch?: ReactNode }) {
   const queryClient = useQueryClient()
   const today = todayInVietnam()
   const todayMonthKey = today.slice(0, 7)
   const isDesktop = useIsDesktop()
   const containerRef = useRef<HTMLDivElement>(null)
-  const headerRef = useRef<HTMLDivElement>(null)
-  const [headerHeight, setHeaderHeight] = useState(HEADER_HEIGHT)
-  const [quickTitle, setQuickTitle] = useState('')
+  const [scrollbarWidth, setScrollbarWidth] = useState(0)
+  const quickDraft = useRef<CalendarQuickTaskDraft>(null)
   const [calendarMode, setCalendarMode] = useState<'grid' | 'agenda'>(getSavedCalendarMode)
   const [showMiniNav, setShowMiniNav] = useState(false)
   const [agendaDay, setAgendaDay] = useState(today)
@@ -232,6 +225,7 @@ export function CalendarScrollView() {
   )
   const [visibleWeekKeys, setVisibleWeekKeys] = useState<string[]>([])
   const [centerWeekKey, setCenterWeekKey] = useState<string | null>(null)
+  const [dayOpener, setDayOpener] = useState<{ day: string; element: HTMLElement } | null>(null)
   const [selectedDay, setSelectedDay] = useState<string | null>(null)
   const [agendaTaskEdit, setAgendaTaskEdit] = useState<CalendarTask | null>(null)
   const [moveTarget, setMoveTarget] = useState<CalendarMoveTarget | null>(null)
@@ -250,6 +244,11 @@ export function CalendarScrollView() {
   const gridScrollTopRef = useRef<number | null>(null)
   const hasInitializedRef = useRef(false)
   const agendaInputRef = useRef<HTMLInputElement>(null)
+
+  function openDay(day: string, opener: HTMLElement) {
+    setDayOpener({ day, element: opener })
+    setSelectedDay(day)
+  }
 
   const weekRows = useMemo(
     () =>
@@ -301,7 +300,7 @@ export function CalendarScrollView() {
 
   const createQuickTask = useMutation({
     networkMode: 'always',
-    mutationFn: (variables: { title: string; due_on: string }) =>
+    mutationFn: (variables: { title: string; due_on: string; draftRevision: number }) =>
       taskRequest<CalendarTask>('/api/tasks', {
         method: 'POST',
         body: JSON.stringify({
@@ -315,7 +314,7 @@ export function CalendarScrollView() {
         }),
       }),
     onSuccess: (_data, variables) => {
-      setQuickTitle('')
+      quickDraft.current?.clearIfRevision(variables.draftRevision)
       refreshAll()
       toast.success(`Đã thêm task vào ${formatShortVietnamDate(variables.due_on)}`)
     },
@@ -349,27 +348,20 @@ export function CalendarScrollView() {
     },
   })
 
-  function handleDropTask(day: string, payload: DropTaskPayload) {
+  function handleDropTask(day: string, payload: CalendarDropPayload) {
     if (payload.kind === 'quick-new-task') {
-      createQuickTask.mutate({ title: payload.title, due_on: day })
-    } else if (movement.isPending) {
-      toast.error('Đang chuyển ngày. Đợi xác minh lần chuyển trước.')
+      createQuickTask.mutate({ title: payload.title, due_on: day, draftRevision: payload.draftRevision })
     } else if (payload.kind === 'reschedule-task') {
-      const item = projectedCalendarTasks.find(task => task.id === payload.taskId)
-      if (item) movement.move({ kind: 'task', item, grabbedDay: payload.fromDay ?? day }, day)
+      const item = projectedCalendarTasks.find(task => task.id === payload.taskId && (!task.is_private || !privateLocked))
+      if (item) void movement.move({ kind: 'task', item, grabbedDay: payload.fromDay }, day)
+        .catch(error => toast.error(importErrorMessage(error)))
       else toast.error('Không tìm thấy việc trong phạm vi hiện tại. Tải lại rồi thử lại.')
     } else if (payload.kind === 'move-annotation') {
-      const item = annotationsQuery.data?.items.find(annotation => annotation.id === payload.annotationId)
-      if (item) movement.move({ kind: 'annotation', item, grabbedDay: payload.fromDay }, day)
+      const item = annotationsQuery.data?.items.find(annotation => annotation.id === payload.annotationId && (!annotation.is_private || !privateLocked))
+      if (item) void movement.move({ kind: 'annotation', item, grabbedDay: payload.fromDay }, day)
+        .catch(error => toast.error(importErrorMessage(error)))
       else toast.error('Không tìm thấy dấu ngày trong phạm vi hiện tại. Tải lại rồi thử lại.')
     }
-  }
-
-  function handleQuickSubmit(e: React.FormEvent) {
-    e.preventDefault()
-    const trimmed = quickTitle.trim()
-    if (!trimmed) return
-    createQuickTask.mutate({ title: trimmed, due_on: today })
   }
 
   const createAgendaTask = useMutation({
@@ -447,11 +439,11 @@ export function CalendarScrollView() {
     () => eventsByDay(allEvents, annotationRange),
     [allEvents, annotationRange],
   )
-  const annotationsByDayMap = useMemo(
-    () => annotationsByDay(annotationsQuery.data?.items ?? []),
-    [annotationsQuery.data],
-  )
   const privateLocked = !unlocked() || !sessionQuery.data || remainingSeconds(sessionQuery.data.private_until) === 0
+  const annotationsByDayMap = annotationsByDay(
+    (annotationsQuery.data?.items ?? []).filter(annotation => !annotation.is_private || !privateLocked),
+    annotationRange,
+  )
   const projectedCalendarTasks = useTaskProjection(allTasksQuery.data ?? [])
   const tasksByDayMap = tasksByDueDay(projectedCalendarTasks.filter(task => !task.is_private || !privateLocked))
   const sourceById = useMemo(
@@ -464,7 +456,7 @@ export function CalendarScrollView() {
   )
 
   const headerMonth = useMemo(() => {
-    // Navigation centers its target week below the measured sticky controls.
+    // Navigation centers its target week in the scrollable calendar.
     // Name that central week, rather than a preceding month at the top edge.
     const visible = new Set(visibleWeekKeys)
     const first = weekRows.find((row) => row.key === centerWeekKey) ?? weekRows.find((row) => visible.has(row.key))
@@ -473,13 +465,14 @@ export function CalendarScrollView() {
   }, [visibleWeekKeys, centerWeekKey, weekRows, today])
 
   useLayoutEffect(() => {
-    const header = headerRef.current
-    if (!header) return
-    const measure = () => setHeaderHeight(Math.ceil(header.getBoundingClientRect().height))
+    const container = containerRef.current
+    if (!container) return
+    // Match the weekday columns to the scrollport on devices with classic scrollbars.
+    const measure = () => setScrollbarWidth(container.offsetWidth - container.clientWidth)
     measure()
     if (typeof ResizeObserver === 'undefined') return
     const observer = new ResizeObserver(measure)
-    observer.observe(header)
+    observer.observe(container)
     return () => observer.disconnect()
   }, [])
 
@@ -522,7 +515,7 @@ export function CalendarScrollView() {
         setVisibleWeekKeys((previous) =>
           previous.join(',') === next.join(',') ? previous : next,
         )
-        const center = container.getBoundingClientRect().top + (headerHeight + container.clientHeight) / 2
+        const center = container.getBoundingClientRect().top + container.clientHeight / 2
         const nearest = next.map((key) => {
           const row = container.querySelector<HTMLElement>(`[data-week-key="${key}"]`)
           const bounds = row?.getBoundingClientRect()
@@ -530,19 +523,18 @@ export function CalendarScrollView() {
         }).sort((a, b) => a.distance - b.distance)[0]
         setCenterWeekKey(nearest?.key ?? null)
       },
-      { root: container, threshold: [0, 0.5, 1], rootMargin: `-${headerHeight}px 0px 0px 0px` },
+      { root: container, threshold: [0, 0.5, 1] },
     )
     for (const row of container.querySelectorAll<HTMLElement>('[data-week-key]')) {
       observer.observe(row)
     }
     return () => observer.disconnect()
-  }, [weekRows, calendarMode, headerHeight])
+  }, [weekRows, calendarMode])
 
   function scrollToRow(row: HTMLElement) {
     const container = containerRef.current
     if (!container) return
-    const centered =
-      row.offsetTop - (container.clientHeight - row.clientHeight) / 2 - headerHeight / 2
+    const centered = row.offsetTop - (container.clientHeight - row.clientHeight) / 2
     container.scrollTop = Math.max(0, centered)
   }
 
@@ -645,28 +637,24 @@ export function CalendarScrollView() {
   }
 
   return (
-    <div className="-mx-5 flex gap-4 sm:mx-0">
+    <div className="-mx-3 flex gap-4 sm:mx-0">
       <div data-testid="calendar-scroll-frame" className="min-w-0 flex-1 overflow-hidden rounded-xl border bg-card p-1 shadow-1">
-      <div
-        data-testid="calendar-scroll-container"
-        ref={containerRef}
-        onScroll={handleScroll}
-        className="relative h-[calc(100dvh-13rem)] min-h-80 min-w-0 overflow-y-auto rounded-lg bg-card [scrollbar-gutter:stable]"
-     >
+      <div className="flex h-[calc(100dvh-13rem)] min-h-80 min-w-0 flex-col overflow-hidden rounded-lg bg-card lg:h-[calc(100dvh-8rem)]">
+        {/* Keep toolbar focus and activation independent of the saved scroll position. */}
        <div
-         ref={headerRef}
-         className={cn(
-           'sticky top-0 z-10 border-b bg-background px-3 py-2',
-           'flex flex-col gap-2',
-         )}
+          style={{ marginInlineEnd: scrollbarWidth }}
+          className="relative z-10 flex shrink-0 flex-col gap-2 border-b bg-background px-3 py-2"
        >
          <div className="flex flex-wrap items-center justify-between gap-2 w-full">
-           <div className="flex min-w-0 flex-wrap items-center gap-2" role="group" aria-label="Tháng đang xem và hôm nay">
-           <h3 data-testid="calendar-month-header" className="text-base font-extrabold truncate">
-             {calendarMode === 'agenda'
-               ? monthLabel(agendaMonth.year, agendaMonth.month)
-               : monthLabel(headerMonth.year, headerMonth.month)}
-           </h3>
+            <div className="flex min-w-0 flex-wrap items-center gap-2">
+              <h2 data-testid="calendar-month-header" className="text-base font-extrabold">
+                {calendarMode === 'agenda'
+                  ? monthLabel(agendaMonth.year, agendaMonth.month)
+                  : monthLabel(headerMonth.year, headerMonth.month)}
+              </h2>
+              {viewSwitch}
+            </div>
+            <div className="flex flex-wrap items-center gap-1.5">
               <Button
                 data-testid="calendar-today-button"
                 size="default"
@@ -676,8 +664,6 @@ export function CalendarScrollView() {
               >
                 Hôm nay
               </Button>
-           </div>
-            <div className="flex flex-wrap items-center gap-1.5">
               <div
                 className="flex items-center gap-1 rounded-lg bg-muted p-1"
                 role="group"
@@ -720,71 +706,15 @@ export function CalendarScrollView() {
             </div>
           </div>
 
-          {/* Tooltip & Quick Task Entry bar for desktop */}
-          {isDesktop && calendarMode === 'grid' ? (
-            <form
-              onSubmit={handleQuickSubmit}
-              data-testid="calendar-quick-task-bar"
-              className="flex items-center gap-2"
-            >
-              <TooltipProvider>
-                <Tooltip>
-                  <TooltipTrigger asChild>
-                    <div className="min-w-0 flex-1">
-                      <TaskTitleCombobox
-                        data-testid="calendar-quick-task-input"
-                        placeholder="Nhập task nhanh… kéo chip hoặc Enter để lưu vào Hôm nay"
-                        value={quickTitle}
-                        onChange={setQuickTitle}
-                        aria-label="Task mới cho Hôm nay"
-                        className="h-8 text-xs"
-                      />
-                    </div>
-                  </TooltipTrigger>
-                  <TooltipContent>
-                    Nhập task rồi kéo chip sang ô ngày bất kỳ trên lịch để xếp lịch, hoặc bấm Thêm để đặt cho Hôm nay.
-                  </TooltipContent>
-                </Tooltip>
-              </TooltipProvider>
+          <CalendarQuickTaskBar
+            ref={quickDraft}
+            visible={isDesktop && calendarMode === 'grid'}
+            pending={createQuickTask.isPending}
+            onCreate={(title, draftRevision) => createQuickTask.mutate({ title, due_on: today, draftRevision })}
+          />
 
-              {quickTitle.trim() ? (
-                <div
-                  data-testid="calendar-quick-task-draggable"
-                  draggable
-                  onDragStart={(e) => {
-                    e.dataTransfer.setData(
-                      'application/json',
-                      JSON.stringify({
-                        kind: 'quick-new-task',
-                        title: quickTitle.trim(),
-                      }),
-                    )
-                    e.dataTransfer.effectAllowed = 'copy'
-                  }}
-                  className="flex cursor-grab items-center gap-1 rounded-md border border-dashed border-primary bg-accent px-2 py-1 text-xs font-bold text-accent-foreground active:cursor-grabbing"
-                >
-                  <GripVertical className="size-3.5" />
-                  <span className="max-w-28 truncate">{quickTitle.trim()}</span>
-                </div>
-              ) : null}
-
-              <Button
-                type="submit"
-                size="sm"
-                variant="secondary"
-                disabled={!quickTitle.trim() || createQuickTask.isPending}
-                data-testid="calendar-quick-task-submit"
-                className="h-8 px-2.5 text-xs font-semibold"
-              >
-                <Plus data-icon="inline-start" className="size-3.5" />
-               Thêm
-             </Button>
-           </form>
-         ) : null}
-
-          {/* Sticky Weekday Labels Grid (T2–CN) */}
           {calendarMode === 'grid' ? (
-            <div className="grid grid-cols-7 gap-0.5 px-0.5 pt-1 text-center">
+            <div data-testid="calendar-grid-weekdays" className="-mx-3 grid grid-cols-7 gap-0.5 pt-1 text-center">
               {WEEKDAY_LABELS.map((label) => (
                 <span key={label} className="text-xs font-bold text-muted-foreground">
                   {label}
@@ -794,8 +724,12 @@ export function CalendarScrollView() {
           ) : null}
        </div>
 
-       {movement.isPending ? <p data-testid="calendar-move-pending" role="status" className="border-b px-3 py-2 text-sm text-muted-foreground">Đang chuyển ngày… Chờ xác minh lưu.</p> : null}
-       {movement.isError && !moveTarget ? <p role="alert" className="border-b px-3 py-2 text-sm text-bad">{importErrorMessage(movement.error)}</p> : null}
+        <div
+          data-testid="calendar-scroll-container"
+          ref={containerRef}
+          onScroll={handleScroll}
+          className="relative min-h-0 min-w-0 flex-1 overflow-y-auto [scrollbar-gutter:stable]"
+        >
        {staleWithData ? (
           <p
             data-testid="calendar-stale-indicator"
@@ -963,7 +897,7 @@ export function CalendarScrollView() {
                   size="default"
                   variant="outline"
                   className="min-h-11 h-11 px-3 text-xs sm:text-sm font-semibold"
-                  onClick={() => setSelectedDay(agendaDay)}
+                  onClick={event => openDay(agendaDay, event.currentTarget)}
                 >
                   Chi tiết / Sửa
                 </Button>
@@ -1043,6 +977,9 @@ export function CalendarScrollView() {
                       {ann.note_md ? (
                         <span className="min-w-0 break-words text-muted-foreground">· {ann.note_md}</span>
                       ) : null}
+                      {movement.status('annotation', ann.id) ? (
+                        <span role="status" className="basis-full text-muted-foreground">{movement.status('annotation', ann.id)?.message}</span>
+                      ) : null}
                     </div>
                   ))}
                 </div>
@@ -1088,7 +1025,8 @@ export function CalendarScrollView() {
                         key={event.id}
                         data-testid="calendar-agenda-event-card"
                         data-event-id={event.id}
-                        className="rounded-lg border bg-background p-3 shadow-sm space-y-1 transition-colors"
+                        className="rounded-lg border border-s-2 bg-background p-3 shadow-sm space-y-1 transition-colors"
+                        style={{ ...sourceTone(source?.color ?? null), borderInlineStartColor: sourceColorToken(source?.color ?? null) }}
                       >
                         <div className="flex items-start gap-2.5">
                           <span
@@ -1105,16 +1043,16 @@ export function CalendarScrollView() {
                             >
                               {event.title}
                             </p>
-                            <p className="text-xs text-muted-foreground">
+                            <p className="text-xs">
                               {formatVietnamTime(event)} · {source?.name ?? 'Nguồn'}
                             </p>
                             {event.location ? (
-                              <p className="flex items-start gap-1 text-xs text-muted-foreground break-words min-w-0">
+                              <p className="flex items-start gap-1 text-xs text-secondary-foreground break-words min-w-0">
                                 <MapPin className="mt-0.5 size-3 shrink-0" aria-hidden="true" /> {event.location}
                               </p>
                             ) : null}
                             {event.description_md ? (
-                              <p className="text-xs text-muted-foreground whitespace-pre-wrap break-words min-w-0 pt-1">
+                              <p className="text-xs text-secondary-foreground whitespace-pre-wrap break-words min-w-0 pt-1">
                                 {event.description_md}
                               </p>
                             ) : null}
@@ -1199,6 +1137,9 @@ export function CalendarScrollView() {
                         {toggleTaskStatus.isPending && toggleTaskStatus.variables?.taskId === task.id ? (
                           <span role="status" data-testid="calendar-agenda-task-pending" className="mt-1 block text-xs text-muted-foreground">Đang lưu…</span>
                         ) : null}
+                        {movement.status('task', task.id) ? (
+                          <span role="status" className="mt-1 block text-xs text-muted-foreground">{movement.status('task', task.id)?.message}</span>
+                        ) : null}
                         {task.is_private ? <span className="mt-1 block"><PrivateMarker /></span> : null}
                     </Button>
                       {task.due_at ? (
@@ -1228,53 +1169,28 @@ export function CalendarScrollView() {
                   Không tải được buổi của tháng này.
                 </p>
               ) : null}
-              <div className="grid grid-cols-7 gap-0.5 px-1 pb-1 text-center">
-                {WEEKDAY_LABELS.map((label) => (
-                  <span key={label} className="text-xs font-bold text-muted-foreground">
-                    {label}
-                  </span>
-                ))}
-              </div>
-              {monthWeeks(year, month).map((week) => (
-                <div key={week.key} data-week-key={week.key} className="grid grid-cols-7 gap-0.5">
-                  {week.days.map((day) => {
-                    const isSameMonth = day.slice(0, 7) === currentMonthKey
-                    if (!isSameMonth) {
-                      return (
-                        <div
-                          key={day}
-                          aria-hidden="true"
-                          className="h-auto min-h-16 w-full rounded-lg border border-transparent p-1 pointer-events-none opacity-0 sm:min-h-24 md:min-h-28"
-                        />
-                      )
-                    }
-                    return (
-                      <DayCell
-                        key={day}
-                        day={day}
-                        isToday={day === today}
-                        isOtherMonth={false}
-                        isDesktop={isDesktop}
-                      events={eventsByDayMap.get(day) ?? []}
-                      tasks={tasksByDayMap.get(day) ?? []}
-                      annotations={annotationsByDayMap.get(day) ?? []}
-                      chipLimit={isDesktop ? CHIP_LIMIT_DESKTOP : CHIP_LIMIT_MOBILE}
-                      showAnnotationLabels={isDesktop}
-                      sourceColorOf={(sourceId) => sourceById.get(sourceId)?.color ?? null}
-                        onSelect={setSelectedDay}
-                        previewDisabled={selectedDay !== null || agendaTaskEdit !== null}
-                        onToggleTask={(taskId, status) =>
-                          toggleTaskStatus.mutate({ taskId, status })
-                        }
-                        onDropTask={handleDropTask}
-                      />
-                    )
-                  })}
-                </div>
+              {monthWeeks(year, month).map(week => (
+                <CalendarWeek
+                  key={week.key}
+                  week={week}
+                  month={currentMonthKey}
+                  today={today}
+                  isDesktop={isDesktop}
+                  eventsByDay={eventsByDayMap}
+                  tasksByDay={tasksByDayMap}
+                  annotationsByDay={annotationsByDayMap}
+                  sourceColorOf={id => sourceById.get(id)?.color ?? null}
+                  onSelect={openDay}
+                  previewDisabled={selectedDay !== null || agendaTaskEdit !== null}
+                  onToggleTask={(taskId, status) => toggleTaskStatus.mutate({ taskId, status })}
+                  onDrop={handleDropTask}
+                  moveMessage={(kind, id) => movement.status(kind, id)?.message}
+                />
               ))}
             </div>
           )
         }))}
+        </div>
       </div>
 
       </div>
@@ -1300,19 +1216,28 @@ export function CalendarScrollView() {
         annotations={selectedDay ? (annotationsByDayMap.get(selectedDay) ?? []) : []}
         sourceById={sourceById}
         privateLocked={privateLocked}
+        onRestoreFocus={() => {
+          if (!dayOpener) return
+          const opener = dayOpener.element.isConnected ? dayOpener.element : containerRef.current?.querySelector<HTMLElement>(
+            `[data-day="${dayOpener.day}"] [data-testid="calendar-day-open"], [data-day="${dayOpener.day}"][data-testid="calendar-agenda-day-button"]`,
+          )
+          opener?.focus({ preventScroll: true })
+        }}
+        moveStatus={movement.status}
+        onCheckMove={movement.check}
+        onMoveTask={(item, destination) => movement.move(
+          { kind: 'task', item, grabbedDay: scheduleDay(item) ?? '' }, destination, { allowPublicOffline: true },
+        )}
         onRequestMove={target => {
-          if (movement.isPending) { toast.error('Đang chuyển ngày. Đợi xác minh lần chuyển trước.'); return }
-          movement.reset()
           setSelectedDay(null)
           setMoveTarget(target)
         }}
       />
 
       {moveTarget ? <CalendarMoveDialog key={`${moveTarget.kind}:${moveTarget.item.id}:${moveTarget.grabbedDay}`}
-        target={moveTarget} pending={movement.isPending}
-        error={movement.isError ? importErrorMessage(movement.error) : null}
-        onClose={() => setMoveTarget(null)} onEdit={() => movement.reset()}
-        onMove={day => movement.move(moveTarget, day, () => setMoveTarget(null))} /> : null}
+        target={moveTarget}
+        onClose={() => setMoveTarget(current => current === moveTarget ? null : current)}
+        onMove={day => movement.move(moveTarget, day)} /> : null}
 
       <Dialog open={agendaTaskEdit !== null} onOpenChange={(next) => !next && setAgendaTaskEdit(null)}>
         <DialogContent className="max-h-[85vh] overflow-y-auto sm:max-w-lg">

@@ -26,6 +26,9 @@ const confirmed = new Map<string,Fields>()
 const cancelled = new Map<string,Command[]>()
 let admitting = 0
 const reconciling = new Map<string,Command[]>()
+const calendarScheduleAcks = new Map<string, (updatedAt: string) => void>()
+const unsupportedCommandReason = 'Định dạng/toàn vẹn chưa được hỗ trợ'
+const flushLockName = 'microsched-outbox-flush'
 export const getSnapshot = () => snapshot
 export const subscribe = (fn:() => void) => { listeners.add(fn); return () => listeners.delete(fn) }
 export const unlocked = () => context.privateUntil > Date.now()
@@ -77,6 +80,66 @@ export function effectivePrivate(row:Pick<Command,'kind'|'parent'|'requires_priv
   const sourceCreate = ref ? snapshot.rows.find(r => r.kind==='entry.create' && r.entity===ref && r.principal===context.principal) : undefined
   const sourceParent = known('tracker',String(source?.tracker_id??sourceCreate?.parent??''))
   return row.requires_private || Boolean(ref && sourceParent?.is_private !== false) || (parent ? parent.is_private !== false : row.kind==='task.create' ? false : !pendingParent)
+}
+
+function isLegacyScheduleHold(row: Command, owner: string, now: number): boolean {
+  return row.kind === 'task.schedule' && row.version === 1 && row.principal === owner &&
+    row.state === 'held' && row.reason === unsupportedCommandReason && !row.invalid &&
+    Number.isSafeInteger(row.operation_id) && row.operation_id! > 0 &&
+    Number.isSafeInteger(row.attempt) && row.attempt >= 0 && row.attempt < Number.MAX_SAFE_INTEGER &&
+    typeof row.attempted === 'boolean' && typeof row.requires_private === 'boolean' &&
+    Number.isFinite(row.expires_at) && row.expires_at > now &&
+    Number.isFinite(row.next_due) && (row.transport_until === undefined || Number.isFinite(row.transport_until))
+}
+
+function recoverablePublicScheduleHold(row: Command, owner: string, now: number): boolean {
+  return isLegacyScheduleHold(row, owner, now) &&
+    !row.requires_private && known('task', row.parent)?.is_private === false
+}
+
+function unchangedScheduleHold(current: Command, checked: Command): boolean {
+  const fields = [
+    'id', 'entity', 'parent', 'aggregate', 'payload', 'digest', 'envelope_digest', 'byte_length',
+    'predecessor', 'dependency', 'created_at', 'expires_at', 'requires_private', 'attempt', 'attempted', 'next_due', 'transport_until',
+  ] as const
+  return fields.every(field => current[field] === checked[field])
+}
+
+function canSendRecoveredSchedule(row: Command, owner: string): boolean {
+  const now = Date.now()
+  return navigator.onLine && context.verified && context.principal === owner && context.expires > now &&
+    recoverablePublicScheduleHold(row, owner, now)
+}
+
+function hasScheduleHoldToSend(): boolean {
+  const now = Date.now()
+  return snapshot.rows.some(row => recoverablePublicScheduleHold(row, context.principal, now) &&
+    row.next_due <= now && (row.transport_until ?? 0) <= now)
+}
+
+function isPrivateScheduleHold(row: Command, owner: string, now: number): boolean {
+  return isLegacyScheduleHold(row, owner, now) && row.requires_private &&
+    row.predecessor === null && row.dependency === null
+}
+
+function canUsePrivateOutbox(owner: string): boolean {
+  return !!owner && context.principal === owner && context.verified && context.expires > Date.now() &&
+    !authHeld && !lockRequested && unlocked() && navigator.onLine && !!navigator.locks && !legacy
+}
+
+export function canRetryPrivateSchedule(row: Command): boolean {
+  // The published snapshot marks rows that failed decoding as invalid.
+  return canUsePrivateOutbox(context.principal) && isPrivateScheduleHold(row, context.principal, Date.now()) &&
+    (JSON.parse(row.payload) as { expected_schedule: Fields }).expected_schedule.is_private === true
+}
+
+export async function loadPrivateScheduleTargets(): Promise<void> {
+  const owner = context.principal, epoch = privateEpoch
+  const missing = new Set(snapshot.rows.filter(row => canRetryPrivateSchedule(row) && !known('task', row.parent))
+    .map(row => row.parent))
+  if (!missing.size) return
+  await Promise.allSettled([...missing].map(id => apiRequest('/api/tasks/' + id, { cache: 'no-store' })))
+  if (privateEpoch === epoch && canUsePrivateOutbox(owner)) publish()
 }
 export function visibleCommands():Command[] {
   return [...snapshot.rows,...[...reconciling.values()].flat()].filter(row =>
@@ -183,6 +246,7 @@ export async function startOutbox(queryClient:QueryClient):Promise<void> {
           if(key.startsWith('tracker:') && !ids.has(String(row.id)) || key.startsWith('entry:') && !ids.has(String(row.tracker_id))) confirmed.delete(key)
       }
       if (path.startsWith('/api/tasks') || path.startsWith('/api/tracker/')) remember(body)
+      if (path.startsWith('/api/tasks') && hasScheduleHoldToSend()) wake()
       if (path === '/api/private/lock') { lockRequested=false;lockLocal() }
       if (path === '/api/private/unlock') { lockRequested=false;privateEpoch++;checkedGeneration=-1; wake() }
     })
@@ -205,20 +269,34 @@ function createdEntities(row:Command):string[] {
   const body = JSON.parse(row.payload) as Fields
   return [row.entity,...(row.kind==='task.create'?body.item_ids as string[]:[])]
 }
-export async function admit(kind:Kind,entity:string,parent:string,body:Fields):Promise<Command> {
+export async function admitCalendarTaskSchedule(
+  taskId: string, body: Fields, acknowledged: (updatedAt: string) => void,
+): Promise<() => void> {
+  const id = uuidv7()
+  calendarScheduleAcks.set(id, acknowledged)
+  const release = () => { calendarScheduleAcks.delete(id) }
+  try {
+    await admit('task.schedule', taskId, taskId, body, id)
+    return release
+  } catch (error) {
+    release()
+    throw error
+  }
+}
+
+export async function admit(kind:Kind,entity:string,parent:string,body:Fields,id = uuidv7()):Promise<Command> {
   admitting++;publish({admitting})
-  try { return await admitIntent(kind,entity,parent,body) }
+  try { return await admitIntent(kind,entity,parent,body,id) }
   catch(error) { throw error instanceof ApiError ? error : new ApiError(0,error instanceof Error&&error.name==='Error'?error.message:'Chưa lưu được vào bộ nhớ cục bộ. Nội dung vẫn được giữ; hãy thử lại.') }
   finally { admitting--;publish({admitting}) }
 }
-async function admitIntent(kind:Kind,entity:string,parent:string,body:Fields):Promise<Command> {
+async function admitIntent(kind:Kind,entity:string,parent:string,body:Fields,id:string):Promise<Command> {
   if (authHeld || !context.principal || !Number.isFinite(context.expires) || context.expires<=Date.now()) throw new Error('Cần phiên đăng nhập đã xác minh; nội dung chưa lưu.')
   if (legacy) throw new Error('Hàng đợi cũ đang giữ. Giữ nội dung để kiểm tra; chưa lưu lệnh mới.')
   const owner = context.principal
   validatePayload(kind,entity,parent,body)
   const payload = canonical(body), digest = await hash(payload)
   const aggregate = kind.startsWith('entry.')?'tracker:'+parent:'task:'+parent
-  const id=uuidv7()
   const envelope_digest=await hash(canonical({version:1,id,principal:owner,kind,entity,parent,aggregate,payload}))
   let admitted:Command | undefined
   try {
@@ -236,7 +314,8 @@ async function admitIntent(kind:Kind,entity:string,parent:string,body:Fields):Pr
       if (fundingId && (!sourceTracker || sourceTracker.direction!=='in' || !source && !fundingCreator)) throw new Error('Chưa xác minh nguồn thu. Giữ nội dung và kết nối để chọn lại.')
       if (kind==='entry.delete' && all.some(r => fundingReference(r)===entity)) throw new Error('Khoản chi đang chờ còn gắn nguồn này. Đợi lưu hoặc bỏ liên kết trước khi xoá nguồn thu.')
       const remembered = kind.endsWith('.restore') ? cancelled.get(entity) : undefined
-      const requiresPrivate = remembered?.some(r => r.requires_private) ?? (Boolean(fundingId && sourceTracker?.is_private !== false) || body.is_private === true || (kind==='task.create' ? false : current?.is_private !== false &&
+      const privateSchedule = kind === 'task.schedule' && (body.expected_schedule as Fields).is_private === true
+      const requiresPrivate = remembered?.some(r => r.requires_private) ?? (Boolean(fundingId && sourceTracker?.is_private !== false) || privateSchedule || body.is_private === true || (kind==='task.create' ? false : current?.is_private !== false &&
         !all.some(r => r.kind==='task.create' && r.entity===parent && !r.requires_private)) ||
         all.some(r => r.aggregate===aggregate && r.requires_private))
       if (requiresPrivate && !unlocked()) throw new Error('Cần mở khoá riêng tư; nội dung chưa lưu.')
@@ -343,6 +422,83 @@ export async function retry() {
 async function hold(row:Command,reason:string,state:Command['state']='held') {
   await db.rows.update(row.operation_id!,{state,reason})
 }
+
+function sendCommand(row: Command, body: Fields) {
+  const target = route(row)
+  return apiRequest<unknown>(target.path, { method: target.method,
+    headers: { 'X-MicroSched-Outbox-Principal': row.principal, 'X-MicroSched-Outbox-Protocol': '1' },
+    ...(Object.keys(body).length ? { body: row.payload } : {}),
+  })
+}
+
+type PrivateScheduleRetry = 'saved' | 'already-current' | 'conflict' | 'unconfirmed'
+
+export async function retryPrivateSchedule(selected: Command): Promise<PrivateScheduleRetry> {
+  const owner = selected.principal
+  const epoch = privateEpoch, sessionEpoch = authEpoch, lease = context.privateUntil
+  const canSend = () => canUsePrivateOutbox(owner) && privateEpoch === epoch && authEpoch === sessionEpoch &&
+    lease > Date.now() && selected.expires_at > Date.now()
+  if (!canSend() || !isPrivateScheduleHold(selected, owner, Date.now())) return 'unconfirmed'
+
+  return navigator.locks.request(flushLockName, { signal: AbortSignal.timeout(20_000) }, async () => {
+    if (!canSend()) return 'unconfirmed'
+    const row = await db.rows.get(selected.operation_id!)
+    if (!row || !isPrivateScheduleHold(row, owner, Date.now()) || !unchangedScheduleHold(row, selected)) return 'unconfirmed'
+    const body = await decode(row).catch(() => undefined)
+    if (!body || (body.expected_schedule as Fields).is_private !== true || !canSend() || !await capability()) return 'unconfirmed'
+
+    const claimed = await db.transaction('rw', db.rows, async () => {
+      const current = await db.rows.get(row.operation_id!)
+      const all = await db.rows.where('principal').equals(owner).toArray()
+      const now = Date.now()
+      if (!current || !canSend() || !capable || !isPrivateScheduleHold(current, owner, now) ||
+        !unchangedScheduleHold(current, row) || current.next_due > now ||
+        all.some(other => (other.transport_until ?? 0) > now ||
+          other.aggregate === row.aggregate && byOrder(other, row) < 0)) return false
+      // Keep the durable row held. Ambiguous writes and tab exits still need a new explicit retry.
+      await db.rows.update(row.operation_id!, { attempted: true, attempt: row.attempt + 1 })
+      return true
+    })
+    if (!claimed) return 'unconfirmed'
+    if (!canSend()) {
+      await db.rows.update(row.operation_id!, { attempted: row.attempted, attempt: row.attempt })
+      await changed()
+      return 'unconfirmed'
+    }
+
+    let response: unknown
+    let outcome: PrivateScheduleRetry = 'unconfirmed'
+    let retryAfter: string | null = null
+    try {
+      response = await sendCommand(row, body)
+      const result = response as { id?: unknown; is_private?: unknown; updated_at?: unknown } | null
+      if (result?.id === row.entity && result.is_private === true && typeof result.updated_at === 'string' &&
+        Number.isFinite(Date.parse(result.updated_at)) && result.updated_at !== (body.expected_schedule as Fields).updated_at)
+        outcome = 'saved'
+    } catch (error) {
+      if (error instanceof ApiError) {
+        retryAfter = error.headers.get('Retry-After')
+        const code = error.headers.get('X-MicroSched-Error-Code')
+        if (error.status === 409 && code === 'CALENDAR_SCHEDULE_ALREADY_CURRENT') outcome = 'already-current'
+        if (error.status === 409 && code === 'CALENDAR_SCHEDULE_CONFLICT') outcome = 'conflict'
+      }
+    }
+    if (!canSend()) outcome = 'unconfirmed'
+    if (outcome === 'saved' || outcome === 'already-current') {
+      await db.transaction('rw', db.rows, () => removeAndSplice([row]))
+    } else if (outcome === 'conflict') {
+      await hold(row, 'Task đã thay đổi. Bỏ lệnh xung đột rồi mở lại Task để chọn ngày.', 'rejected')
+    } else {
+      await db.rows.update(row.operation_id!, { next_due: Date.now() + retryDelay(row.attempt + 1, retryAfter) })
+    }
+    await changed()
+    if (outcome === 'saved' && canSend()) void reconcile(row, response, owner, true)
+    if (outcome === 'already-current' && canSend())
+      void client?.invalidateQueries({ predicate: query => ['tasks', 'calendar'].includes(String(query.queryKey[0])) })
+    return outcome
+  })
+}
+
 async function reconcile(row:Command,response:unknown,owner:string,privateAllowed:boolean) {
   if (context.principal!==owner || effectivePrivate(row) && (!privateAllowed || !unlocked())) return
   remember(response)
@@ -373,54 +529,96 @@ export async function flush():Promise<void> {
   if (!navigator.locks) { publish({capability:'Trình duyệt chưa hỗ trợ đồng bộ an toàn; đang giữ'}); return }
   running = true
   try {
-    await navigator.locks.request('microsched-outbox-flush',{ifAvailable:true},async lock => {
+    // A legacy tab may broadcast its hold before releasing the flush lock.
+    // Queue for that same lock when repair is ready instead of losing the wake.
+    await navigator.locks.request(flushLockName,{ifAvailable:!hasScheduleHoldToSend()},async lock => {
       if (!lock) return
       const current = await db.rows.where('principal').equals(context.principal).toArray()
       if(!current.length)return
       const notBefore=Math.max(0,...current.map(r => r.transport_until??0))
       if(notBefore>Date.now()){schedule(notBefore);return}
       if(!await capability())return
+      const checkedHolds = new Set<string>()
       while (navigator.onLine && context.verified && capable) {
         const owner = context.principal
         const all = (await db.rows.toArray()).sort(byOrder)
         const dangling = all.filter(r => r.principal===owner && (r.predecessor && !all.some(p => p.id===r.predecessor) || r.dependency && !all.some(p => p.id===r.dependency)))
         for (const broken of dangling) await hold(broken,'Thiếu lệnh tiền nhiệm; cần kiểm tra')
         const ids = new Set(all.map(r => r.id))
-        const row = all.find(r => r.principal===owner && r.state!=='rejected' && r.state!=='held' &&
+        const now = Date.now()
+        const canRecover = (row: Command) => !checkedHolds.has(row.id) && row.state === 'held' &&
+          recoverablePublicScheduleHold(row, owner, now)
+        const row = all.find(r => r.principal===owner && r.state!=='rejected' && (r.state!=='held' || canRecover(r)) &&
           (!needsFunding(r) || fundingCapable) &&
           (!r.predecessor || !ids.has(r.predecessor)) && (!r.dependency || !ids.has(r.dependency)) &&
-          r.next_due<=Date.now() && (!effectivePrivate(r) || unlocked()))
+          r.next_due<=now && (!effectivePrivate(r) || unlocked()))
         if (!row) {
           if (!fundingCapable && all.some(needsFunding)) publish({capability:'Máy chủ chưa hỗ trợ nguồn thu; đang giữ khoản chi. Thử đồng bộ lại sau khi cập nhật.'})
-          const due = all.filter(r => r.principal===owner && r.next_due>Date.now() && r.state!=='held' && r.state!=='rejected').map(r => r.next_due)
+          const due = all.filter(r => r.principal===owner && r.next_due>now && r.state!=='rejected' &&
+            (r.state!=='held' || canRecover(r))).map(r => r.next_due)
           if (due.length) schedule(Math.min(...due))
           break
         }
+        const recovered = row.state === 'held'
+        if (recovered) checkedHolds.add(row.id)
         let body:Fields
-        try { body=await decode(row) } catch { await hold(row,'Định dạng/toàn vẹn chưa được hỗ trợ');await changed();continue }
-        if (row.expires_at<=Date.now()) { await hold(row,'Lệnh hết hạn; cần đối chiếu, không tự xoá');await changed();continue }
+        try { body=await decode(row) } catch {
+          if (!recovered) { await hold(row,unsupportedCommandReason); await changed() }
+          continue
+        }
+        if (recovered && ((body.expected_schedule as Fields).is_private !== false ||
+          !canSendRecoveredSchedule(row, owner))) continue
+        if (row.expires_at<=Date.now()) {
+          if (!recovered) { await hold(row,'Lệnh hết hạn; cần đối chiếu, không tự xoá'); await changed() }
+          continue
+        }
         const claim = await db.transaction('rw',db.rows,async () => {
           const current = await db.rows.get(row.operation_id!)
-          if (!current || current.id!==row.id || current.state==='rejected' || current.state==='held') return false
-          await db.rows.update(row.operation_id!,{state:'sending',attempted:true,attempt:row.attempt+1})
+          if (!current || current.id!==row.id || current.state==='rejected') return false
+          if (recovered ? !unchangedScheduleHold(current, row) ||
+            !canSendRecoveredSchedule(current, owner) : current.state==='held') return false
+          // Claim the held envelope directly. No intermediate pending state for an old tab to re-hold.
+          await db.rows.update(row.operation_id!,{state:'sending',attempted:true,attempt:current.attempt+1})
           return true
         })
         if (!claim) continue
         await refresh()
+        if (recovered && !canSendRecoveredSchedule(row, owner)) {
+          await db.rows.update(row.operation_id!,{state:'held',attempted:row.attempted,attempt:row.attempt})
+          await changed()
+          continue
+        }
         try {
-          const target = route(row)
-          const response = await apiRequest<unknown>(target.path,{method:target.method,
-            headers:{'X-MicroSched-Outbox-Principal':row.principal,'X-MicroSched-Outbox-Protocol':'1'},
-            ...(Object.keys(body).length?{body:row.payload}:{})})
+          const response = await sendCommand(row, body)
           const privateAllowed = unlocked()
           // Set reconciling before durable ACK removes the visible pending effect.
           if (context.principal===owner && (!effectivePrivate(row) || privateAllowed)) {
             reconciling.set(row.aggregate,[...(reconciling.get(row.aggregate)??[]),row]);publish()
           }
           await db.transaction('rw',db.rows,async () => { await removeAndSplice([row]) })
+          if (row.kind === 'task.schedule' && context.principal === owner && (!effectivePrivate(row) || unlocked())) {
+            const result = response as { id?: unknown; updated_at?: unknown } | null
+            if (result?.id === row.entity && typeof result.updated_at === 'string')
+              calendarScheduleAcks.get(row.id)?.(result.updated_at)
+          }
           await changed()
           void reconcile(row,response,owner,privateAllowed)
         } catch (error) {
+          if (row.kind === 'task.schedule' && error instanceof ApiError && error.status === 409 &&
+            error.headers.get('X-MicroSched-Error-Code') === 'CALENDAR_SCHEDULE_ALREADY_CURRENT') {
+            // A retry can find the intended schedule already in place. The
+            // Calendar reads canonical state without attributing an ACK.
+            await db.transaction('rw', db.rows, async () => { await removeAndSplice([row]) })
+            await changed()
+            void client?.invalidateQueries({ predicate: q => ['tasks', 'calendar'].includes(String(q.queryKey[0])) })
+            continue
+          }
+          if (row.kind === 'task.schedule' && error instanceof ApiError && error.status === 409 &&
+            error.headers.get('X-MicroSched-Error-Code') === 'CALENDAR_SCHEDULE_CONFLICT') {
+            await hold(row, 'Task đã thay đổi. Bỏ lệnh xung đột rồi mở lại Task để chọn ngày.', 'rejected')
+            await changed()
+            continue
+          }
           if (error instanceof ApiError && error.status===404 && TOMBSTONES[row.kind] &&
               error.headers.get('X-MicroSched-Error-Code')===TOMBSTONES[row.kind]) {
             await db.transaction('rw',db.rows,async () => { await removeAndSplice([row]) })

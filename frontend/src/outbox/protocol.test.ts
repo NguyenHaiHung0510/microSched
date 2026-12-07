@@ -31,6 +31,23 @@ describe('V1 typed protocol',()=>{
  })
 })
 describe('pure canonical plus pending projection',()=>{
+ it('preserves the conditional move across encoding and projection without leaking metadata into a Task',async()=>{
+  const before={due_precision:'date',due_on:'2026-12-06',due_at:null}
+  const payload={...before,due_on:'2026-12-07',expected_schedule:{
+    ...before,is_private:false,updated_at:'2026-12-06T09:30:45.123456Z',
+  }}
+  const row=await command('task.schedule',task,task,payload)
+  expect(await decode(row)).toEqual(payload)
+  expect(route(row)).toEqual({path:'/api/tasks/'+task+'/schedule',method:'PATCH'})
+  expect(()=>validatePayload('task.schedule',task,task,{...before})).toThrow()
+  expect(()=>validatePayload('task.schedule',task,task,{...payload,due_on:'2026-02-31'})).toThrow()
+  expect(()=>validatePayload('task.schedule',task,task,{...payload,expected_schedule:{
+    ...payload.expected_schedule,updated_at:'2026-02-29T09:30:00Z',
+  }})).toThrow()
+  const baseline=[{id:task,...before}]
+  expect(projectTasks(baseline,[row])).toEqual([{...baseline[0],due_on:'2026-12-07',items:[]}])
+  expect(projectTasks(baseline,[{...row,state:'rejected'}])).toEqual([{...baseline[0],items:[]}])
+ })
  it('projects initial children and absolute edits, status and date without mutating baseline',async()=>{
   const create=await command('task.create',task,task,{id:task,title:'A',items:['one'],item_ids:[child],is_private:false})
   const edit=await command('task_item.update',child,task,{content:'two',is_completed:true})

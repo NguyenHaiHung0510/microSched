@@ -1,0 +1,62 @@
+.app-toaster {
+  /* Leave the bottom navigation and Mimi launcher reachable at phone widths. */
+  --app-toast-bottom: max(
+    calc(9rem + env(safe-area-inset-bottom)),
+    calc(var(--app-toast-viewport-inset, 0px) + 1rem)
+  );
+}
+
+@media (min-width: 1024px) {
+  .app-toaster {
+    --app-toast-bottom: max(1.5rem, env(safe-area-inset-bottom));
+  }
+}
+
+/* Fade in and out at the safe offset. Sonner's bottom slide crosses the
+   launcher while the toast is still visible. Horizontal swipe stays native. */
+.app-toaster [data-sonner-toast][data-y-position="bottom"][data-mounted="false"],
+.app-toaster [data-sonner-toast][data-y-position="bottom"][data-removed="true"][data-front="true"][data-swipe-out="false"] {
+  --y: translateY(0);
+}
+
+.app-toaster [data-sonner-toast][data-y-position="bottom"][data-removed="true"][data-front="false"][data-expanded="true"][data-swipe-out="false"] {
+  --y: translateY(calc(var(--lift) * var(--offset)));
+}
+
+.app-toaster [data-sonner-toast][data-y-position="bottom"][data-removed="true"][data-front="false"][data-expanded="false"][data-swipe-out="false"] {
+  --y: translateY(calc(var(--lift-amount) * var(--toasts-before))) scale(calc(-1 * var(--scale)));
+}
+
+.app-toaster [data-sonner-toast][data-styled="true"]:has(> [data-close-button]) {
+  padding-inline-end: 3.25rem;
+}
+
+.app-toaster [data-sonner-toast][data-styled="true"] [data-close-button] {
+  inset-inline: auto 0.5rem;
+  top: 50%;
+  width: 2rem;
+  height: 2rem;
+  transform: translateY(-50%);
+}
+
+.app-toaster [data-sonner-toast][data-styled="true"] [data-content] {
+  overflow-wrap: anywhere;
+}
+
+.app-toaster [data-sonner-toast][data-styled="true"] {
+  font-family: var(--font-sans);
+}
+
+.app-toaster [data-sonner-toast][data-swiping="true"] {
+  -webkit-user-select: none;
+  user-select: none;
+}
+
+.app-toaster [data-sonner-toast][data-styled="true"] [data-action] {
+  min-height: 2rem;
+}
+
+.app-toaster [data-sonner-toast][data-styled="true"] :is([data-close-button], [data-button]):focus-visible {
+  outline: 2px solid var(--ring);
+  outline-offset: 2px;
+}

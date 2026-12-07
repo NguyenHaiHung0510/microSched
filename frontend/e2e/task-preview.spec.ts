@@ -104,14 +104,15 @@ test('task and calendar completion controls remain independent; drag keeps resch
   await expect.poll(() => previewApi.writes.at(-1)).toMatchObject({ status: 'open' })
   await chip(page).getByTestId('calendar-task-title').hover()
   await expect(preview(page)).toBeVisible()
-  const payload = await chip(page).evaluate(node => {
+  const body = chip(page).getByTestId('calendar-task-title')
+  const payload = await body.evaluate(node => {
     const dataTransfer = new DataTransfer()
     node.dispatchEvent(new DragEvent('dragstart', { bubbles: true, dataTransfer }))
     return dataTransfer.getData('application/json')
   })
   expect(JSON.parse(payload)).toEqual({ kind: 'reschedule-task', taskId, fromDay: '2026-10-20' })
   await expect(preview(page)).toHaveCount(0)
-  await chip(page).dispatchEvent('dragend')
+  await body.dispatchEvent('dragend')
   const target = day(page, '2026-10-21')
   await page.evaluate(() => {
     const root = window as unknown as { previewDragTrace: unknown[] }
@@ -121,7 +122,7 @@ test('task and calendar completion controls remain independent; drag keeps resch
       root.previewDragTrace.push({ type, target: (event.target as Element).closest('[data-day]')?.getAttribute('data-day'), allowed: drag.dataTransfer?.effectAllowed, drop: drag.dataTransfer?.dropEffect })
     })
   })
-  await chip(page).dragTo(target)
+  await body.dragTo(target)
   await info.attach('native-drag-trace', { body: JSON.stringify(await page.evaluate(() => (window as unknown as { previewDragTrace: unknown[] }).previewDragTrace)), contentType: 'application/json' })
   await expect.poll(() => previewApi.writes.some(write => (write as { due_on?: string }).due_on === '2026-10-21')).toBe(true)
   const trace = await page.evaluate(() => (window as unknown as { previewDragTrace: Array<{ type: string; drop?: string }> }).previewDragTrace)

@@ -1,33 +1,69 @@
 import { useEffect, useId, useRef, useState } from 'react'
 import { formatFullVietnameseDate } from '@/calendar-scroll'
 import { formatVietnamTime } from '@/calendar-ui'
-import { shiftedAnnotation, shiftedTaskSchedule, validMoveDay, type CalendarMoveTarget } from '@/calendar-move'
+import { planCalendarMove, validMoveDay, type CalendarMoveOperation, type CalendarMoveTarget } from '@/calendar-move'
 import { Button } from '@/components/ui/button'
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from '@/components/ui/dialog'
 import { Input } from '@/components/ui/input'
 
-export function CalendarMoveDialog({ target, pending, error, onMove, onClose, onEdit }: {
+export function CalendarMoveDialog({ target, onMove, onClose }: {
   target: CalendarMoveTarget
-  pending: boolean
-  error: string | null
-  onMove: (day: string) => void
+  onMove: (day: string) => Promise<void>
   onClose: () => void
-  onEdit: () => void
 }) {
   const [day, setDay] = useState(target.grabbedDay)
-  const [localError, setLocalError] = useState<string | null>(null)
+  const [message, setMessage] = useState<string | null>(null)
+  const [pending, setPending] = useState(false)
+  const submitting = useRef(false)
   const input = useRef<HTMLInputElement>(null)
+  const progress = useRef<HTMLParagraphElement>(null)
   const errorId = useId()
-  useEffect(() => { if (error) input.current?.focus() }, [error])
+  useEffect(() => { if (message) input.current?.focus() }, [message])
+  useEffect(() => { if (pending) progress.current?.focus({ preventScroll: true }) }, [pending])
   const valid = validMoveDay(day)
-  const dates = valid && target.kind === 'annotation' ? shiftedAnnotation(target.item, target.grabbedDay, day) : null
-  const schedule = valid && target.kind === 'task' ? shiftedTaskSchedule(target.item, day) : null
-  const message = localError ?? error
-  return <Dialog open onOpenChange={open => !open && onClose()}>
+  let plan: CalendarMoveOperation | undefined
+  let planError: string | undefined
+  if (valid) {
+    try { plan = planCalendarMove(target, day) }
+    catch (error) { planError = error instanceof Error ? error.message : 'Chọn ngày hợp lệ.' }
+  }
+  const dates = plan?.kind === 'annotation' ? plan.after : null
+  const schedule = plan?.kind === 'task' ? plan.after : null
+
+  async function submit() {
+    if (!valid || planError) {
+      setMessage(planError ?? 'Chọn ngày hợp lệ.')
+      input.current?.focus()
+      return
+    }
+    if (submitting.current) return
+    submitting.current = true
+    setPending(true)
+    setMessage(null)
+    try {
+      await onMove(day)
+      onClose()
+    } catch (error) {
+      setMessage(error instanceof Error ? error.message : 'Không thể chuyển ngày.')
+    } finally {
+      submitting.current = false
+      setPending(false)
+    }
+  }
+  function requestClose() {
+    if (!submitting.current) onClose()
+  }
+
+  return <Dialog open onOpenChange={open => { if (!open) requestClose() }}>
     <DialogContent data-testid="calendar-move-dialog" className="max-h-[85vh] overflow-y-auto sm:max-w-md"
+      showCloseButton={!pending}
+      onEscapeKeyDown={event => { if (submitting.current) event.preventDefault() }}
+      onInteractOutside={event => { if (submitting.current) event.preventDefault() }}
       onCloseAutoFocus={event => {
         event.preventDefault()
-        document.querySelector<HTMLButtonElement>(`[data-testid="calendar-day-cell"][data-day="${target.grabbedDay}"]`)?.focus({ preventScroll: true })
+        document.querySelector<HTMLButtonElement>(
+          `[data-testid="calendar-day-cell"][data-day="${target.grabbedDay}"] [data-testid="calendar-day-open"], [data-testid="calendar-agenda-day-button"][data-day="${target.grabbedDay}"]`,
+        )?.focus({ preventScroll: true })
       }}>
       <DialogHeader>
         <DialogTitle>Chuyển ngày</DialogTitle>
@@ -36,14 +72,13 @@ export function CalendarMoveDialog({ target, pending, error, onMove, onClose, on
       <p className="min-w-0 break-words text-sm font-bold [overflow-wrap:anywhere]">{target.kind === 'task' ? target.item.title : target.item.label}</p>
       <form className="space-y-4" onSubmit={event => {
         event.preventDefault()
-        if (!valid) { setLocalError('Chọn ngày hợp lệ.'); input.current?.focus(); return }
-        if (!pending) onMove(day)
+        void submit()
       }}>
         <label className="block space-y-1.5 text-sm font-semibold">
           <span>{target.kind === 'annotation' ? 'Chuyển ngày đã chọn tới' : 'Ngày mới'}</span>
           <Input ref={input} name="calendar-move-day" autoComplete="off" type="date" required value={day} disabled={pending} className="h-11 bg-card"
             aria-invalid={Boolean(message) || undefined} aria-describedby={message ? errorId : undefined}
-            onChange={event => { setDay(event.target.value); setLocalError(null); onEdit() }} />
+            onChange={event => { setDay(event.target.value); setMessage(null) }} />
         </label>
         {dates ? <p data-testid="calendar-move-preview" className="break-words rounded-lg bg-accent p-3 text-sm">
           Sau khi chuyển: {formatFullVietnameseDate(dates.starts_on)} – {formatFullVietnameseDate(dates.ends_on)}
@@ -52,8 +87,11 @@ export function CalendarMoveDialog({ target, pending, error, onMove, onClose, on
           {formatFullVietnameseDate(day)}{schedule.due_at ? ` · ${formatVietnamTime({ starts_at: schedule.due_at, ends_at: schedule.due_at, all_day: false }).split('–')[0]}` : ''}
         </p> : null}
         {message ? <p id={errorId} data-testid="calendar-move-error" role="alert" className="break-words text-sm text-bad">{message}</p> : null}
+        {pending ? <p ref={progress} tabIndex={-1} role="status" className="text-xs text-muted-foreground">
+          Đang xử lý lần chuyển. Nếu cần xác minh thêm, Lịch sẽ hiện trạng thái sau khi đóng.
+        </p> : null}
         <div className="flex flex-wrap gap-2">
-          <Button type="button" variant="outline" className="min-h-11" onClick={onClose}>Huỷ</Button>
+          <Button type="button" variant="outline" className="min-h-11" onClick={requestClose} disabled={pending}>Huỷ</Button>
           <Button type="submit" className="min-h-11" disabled={pending}>{pending ? 'Đang chuyển ngày…' : 'Chuyển ngày'}</Button>
         </div>
       </form>

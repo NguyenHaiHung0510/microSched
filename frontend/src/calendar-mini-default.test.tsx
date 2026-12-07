@@ -14,5 +14,8 @@ test('desktop month calendar renders the mini-calendar collapsed and keeps its a
     expect(html).toContain('Hiện lịch nhỏ')
     expect(html).not.toContain('data-testid="calendar-mininav"')
     expect(html).toContain('data-testid="calendar-scroll-container"')
+    expect(html.match(/data-testid="calendar-grid-weekdays"/g)).toHaveLength(1)
+    expect(html.match(/>T2<\/span>/g)).toHaveLength(1)
+    expect(html).toContain('data-testid="calendar-quick-task-bar"')
   } finally { client.clear() }
 })
