@@ -36,7 +36,8 @@ import { useCalendarMove } from '@/use-calendar-move'
 import { CALENDAR_QUERY_OPTIONS } from '@/calendar-queries'
 import { subscribeCalendarTaskCommits } from '@/calendar-task-events'
 import { SourceForm } from '@/SourceForm'
-import { formatShortVietnamDate, vnDayKey } from '@/calendar-scroll'
+import { formatShortVietnamDate } from '@/calendar-scroll'
+import { taskDateRange } from '@/task-ui'
 import type { CalendarMoveOperation } from '@/calendar-move'
 
 type SourceEnvelope = { items: CalendarSource[] }
@@ -49,10 +50,10 @@ type ConfirmState =
 const VIEW_KEY = 'microsched:calendar-view'
 
 function calendarMoveDate(position: CalendarMoveOperation['after']): string {
-  if ('starts_on' in position)
-    return `${formatShortVietnamDate(position.starts_on)} – ${formatShortVietnamDate(position.ends_on)}`
-  if (position.due_on) return formatShortVietnamDate(position.due_on)
-  return position.due_at ? formatShortVietnamDate(vnDayKey(position.due_at)) : 'Không có hạn'
+  const range = 'ends_on' in position ? position : taskDateRange(position)
+  if (!range) return 'Không có hạn'
+  const start = formatShortVietnamDate(range.starts_on)
+  return range.starts_on === range.ends_on ? start : `${start} – ${formatShortVietnamDate(range.ends_on)}`
 }
 
 function PendingCalendarMoves() {

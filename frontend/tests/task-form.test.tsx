@@ -16,6 +16,7 @@ test('task form renders the complete edit surface with existing values', () => {
   const html = renderForm(
     <TaskForm
       initial={{
+        id: '019a0e2e-0000-7000-8001-000000000004',
         title: 'Chuẩn bị họp',
         body_md: 'Mang tài liệu',
         priority: 'p1',
@@ -43,15 +44,6 @@ test('task form renders the complete edit surface with existing values', () => {
 test('pending task form disables submit and exposes its progress label', () => {
   const html = renderForm(
     <TaskForm
-      initial={{
-        title: 'Không nhân đôi',
-        body_md: null,
-        priority: null,
-        due_precision: 'none',
-        due_on: null,
-        due_at: null,
-        is_private: false,
-      }}
       submitLabel="Tạo task"
       pending
       onSubmit={() => undefined}

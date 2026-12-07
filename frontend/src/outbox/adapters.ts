@@ -1,10 +1,10 @@
 /** Explicit Task and Entry mutation surfaces. Reads keep the existing API path. */
 import { apiRequest } from '@/api'
 import { uuidv7 } from '@/lib/uuidv7'
-import { admit, barrier, getSnapshot, known, cancelledParent, visibleCommands } from './core'
+import { admit, admitVersionedTaskEdit, barrier, getSnapshot, known, cancelledParent, visibleCommands } from './core'
 import { taskFrom, entryFrom, projectTasks, projectEntries } from './projection'
 import { route, type Fields, type Kind } from './protocol'
-type Init = RequestInit & {timeoutMs?:number}
+type Init = RequestInit & {timeoutMs?:number; awaitTaskVersionAck?:boolean}
 function payload(init:Init):Fields {
   if(!init.body)return {}
   if(typeof init.body!=='string')throw new Error('Unsupported command body')
@@ -28,12 +28,14 @@ export async function taskRequest<T>(path:string,init?:Init):Promise<T> {
   if(kind==='task_item.create')p.id=entity
   const before=known('task',parent)
   if(route({kind,entity,parent}).method!==method||route({kind,entity,parent}).path!==path)throw new Error('Invalid typed method')
+  if(kind==='task.update' && init?.awaitTaskVersionAck && 'expected_version' in p)
+    return await admitVersionedTaskEdit(entity,p) as T
   const command=await admit(kind,entity,parent,p)
   if(kind==='task.create')return {...taskFrom(command),local_acceptance:true} as T
   const projected=projectTasks(before?[before]:[],visibleCommands())
   const task=projected.find(t => t.id===parent)
   if(item)return ((task?.items as Fields[]??[]).find(i => i.id===entity)??{...known('item',entity),...p,id:entity}) as T
-  return ({...before,...task,...p,id:entity,local_acceptance:true}) as T
+  return ({...(task ?? before ?? p),id:entity,local_acceptance:true}) as T
 }
 export async function entryRequest<T>(path:string,init?:Init):Promise<T> {
   const method=(init?.method??'GET').toUpperCase()

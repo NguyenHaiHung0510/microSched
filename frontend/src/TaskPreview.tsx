@@ -12,9 +12,10 @@ export type TaskPreviewData = TaskSchedule & {
 }
 
 function dueLabel(task: TaskSchedule): string | null {
-  if (task.due_precision === 'date' && task.due_on) return task.due_on.split('-').reverse().join('/')
+  const start = task.starts_on ? task.starts_on.split('-').reverse().join('/') + ' – ' : ''
+  if (task.due_precision === 'date' && task.due_on) return start + task.due_on.split('-').reverse().join('/')
   if (task.due_precision === 'datetime' && task.due_at) {
-    return new Intl.DateTimeFormat('vi-VN', {
+    return start + new Intl.DateTimeFormat('vi-VN', {
       timeZone: VIETNAM_TIME_ZONE, day: '2-digit', month: '2-digit', year: 'numeric', hour: '2-digit', minute: '2-digit',
     }).format(new Date(task.due_at))
   }
@@ -22,6 +23,27 @@ function dueLabel(task: TaskSchedule): string | null {
 }
 
 const priorities: Record<TaskPriority, string> = { p1: 'Ưu tiên cao', p2: 'Ưu tiên vừa', p3: 'Ưu tiên thấp' }
+
+export function TaskChecklistList({ items, itemTestId }: {
+  items: NonNullable<TaskPreviewData['items']>
+  itemTestId?: string
+}) {
+  return (
+    <ul className="space-y-2 text-sm">
+      {items.map(item => (
+        <li key={item.id} data-testid={itemTestId} className="flex items-start gap-2">
+          {item.is_completed
+            ? <Check aria-hidden="true" className="mt-0.5 size-4 shrink-0 text-primary" />
+            : <Square aria-hidden="true" className="mt-0.5 size-4 shrink-0 text-muted-foreground" />}
+          <span className="sr-only">{item.is_completed ? 'Đã xong: ' : 'Chưa xong: '}</span>
+          <span className={item.is_completed
+            ? 'min-w-0 text-muted-foreground line-through [overflow-wrap:anywhere]'
+            : 'min-w-0 [overflow-wrap:anywhere]'}>{item.content}</span>
+        </li>
+      ))}
+    </ul>
+  )
+}
 
 export function TaskPreviewContent({ task, compact=false }: { task: TaskPreviewData; compact?:boolean }) {
   const items = task.items ?? []
@@ -35,11 +57,7 @@ export function TaskPreviewContent({ task, compact=false }: { task: TaskPreviewD
     </section> : null}
     {items.length ? <section data-testid="task-preview-checklist" className={`space-y-2 ${task.body_md?.trim() ? 'border-t border-border/30 pt-3' : ''}`}>
       <p className="text-xs font-bold text-primary">Checklist · {items.filter(item => item.is_completed).length}/{items.length} đã xong</p>
-      <ul className="space-y-2">{(compact?items.slice(0,3):items).map(item => <li key={item.id} data-testid="task-preview-item" className="flex items-start gap-2">
-        {item.is_completed ? <Check aria-hidden="true" className="mt-0.5 size-4 shrink-0 text-primary" /> : <Square aria-hidden="true" className="mt-0.5 size-4 shrink-0 text-muted-foreground" />}
-        <span className="sr-only">{item.is_completed ? 'Đã xong: ' : 'Chưa xong: '}</span>
-        <span className={item.is_completed ? 'min-w-0 text-muted-foreground line-through [overflow-wrap:anywhere]' : 'min-w-0 [overflow-wrap:anywhere]'}>{item.content}</span>
-      </li>)}</ul>
+      <TaskChecklistList items={compact ? items.slice(0, 3) : items} itemTestId="task-preview-item" />
     </section> : null}
     {compact&&items.length>3?<p className="text-xs text-muted-foreground">Còn {items.length-3} mục khác</p>:null}
   </div>

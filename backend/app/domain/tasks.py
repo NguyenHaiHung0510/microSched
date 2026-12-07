@@ -4,25 +4,41 @@ import base64
 import hashlib
 import hmac
 import json
+import re
 from collections import Counter, defaultdict
 from datetime import UTC, date, datetime, timedelta
 from typing import Annotated, Literal
 from uuid import UUID
 from zoneinfo import ZoneInfo
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
+from pydantic import BaseModel, BeforeValidator, ConfigDict, Field, field_validator, model_validator
 from pydantic_core import PydanticCustomError
-from sqlalchemy import Date, and_, case, cast, false, func, literal, or_, select, text, true
+from sqlalchemy import (
+    Date,
+    DateTime,
+    and_,
+    case,
+    cast,
+    false,
+    func,
+    literal,
+    or_,
+    select,
+    text,
+    true,
+)
 from sqlalchemy.dialects.postgresql import insert
 from sqlalchemy.ext.asyncio import AsyncSession
 
 from app.core import crypto
 from app.core.settings import get_settings
-from app.domain.models import AuthSession, Task, TaskItem
+from app.domain.models import AuthSession, OneShotReminder, Task, TaskItem
 from app.domain.reading import can_see_private, readable, with_privacy_gate
 
 TaskStatus = Literal["open", "completed"]
-TaskListStatus = Literal["open", "completed", "all"]
+TaskOtherOutcome = Literal["skipped", "partial", "unsatisfactory"]
+TaskReadStatus = Literal[TaskStatus, TaskOtherOutcome]
+TaskListStatus = Literal[TaskStatus, "closed", "all"]
 TaskBucket = Literal["dated", "overdue", "undated", "open_picker"]
 TaskPriority = Literal["p1", "p2", "p3"]
 TaskDuePrecision = Literal["none", "date", "datetime"]
@@ -34,8 +50,32 @@ _SCHEDULE_FIELDS = frozenset({"due_precision", "due_on", "due_at"})
 
 
 def _schedule_error(message: str) -> PydanticCustomError:
-    """Return the stable machine-readable 422 error for an invalid due shape."""
+    """Return the stable machine-readable 422 error for an invalid schedule."""
     return PydanticCustomError("task_schedule_invalid", message)
+
+
+def _starts_on_value(value):
+    if type(value) is date or (
+        isinstance(value, str) and re.fullmatch(r"[0-9]{4}-[0-9]{2}-[0-9]{2}", value)
+    ):
+        return value
+    raise _schedule_error("starts_on must be a YYYY-MM-DD date")
+
+
+TaskStartDate = Annotated[date, BeforeValidator(_starts_on_value)]
+
+
+def _validate_task_range(
+    starts_on: date | None, due_on: date | None, due_at: datetime | None
+) -> None:
+    if starts_on is None:
+        return
+    try:
+        end_day = due_on or (due_at.astimezone(VIETNAM_TZ).date() if due_at else None)
+    except OverflowError as error:
+        raise _schedule_error("due_at is outside the supported Vietnam calendar") from error
+    if end_day is None or starts_on > end_day:
+        raise _schedule_error("starts_on requires an end date on or after the start")
 
 
 def _canonicalize_schedule(payload: BaseModel, *, default_none: bool) -> None:
@@ -143,7 +183,7 @@ class TaskItemRead(BaseModel):
 
 
 class TaskCreate(BaseModel):
-    """Fields accepted when creating a task and its initial checklist."""
+    """Original Task create shape, also retained by Mimi write receipts."""
 
     id: UUID | None = None
     title: str = Field(min_length=1)
@@ -196,6 +236,18 @@ class TaskCreate(BaseModel):
         return value
 
 
+class ScheduledTaskCreate(TaskCreate):
+    """HTTP Task create with range and copyable pin state."""
+
+    starts_on: TaskStartDate | None = None
+    pinned: bool = False
+
+    @model_validator(mode="after")
+    def validate_range(self) -> "ScheduledTaskCreate":
+        _validate_task_range(self.starts_on, self.due_on, self.due_at)
+        return self
+
+
 class TaskUpdate(BaseModel):
     """Patch semantics for a task; only explicitly supplied fields are changed."""
 
@@ -204,18 +256,23 @@ class TaskUpdate(BaseModel):
     status: TaskStatus | None = None
     priority: TaskPriority | None = None
     due_precision: TaskDuePrecision | None = None
+    starts_on: TaskStartDate | None = None
     due_on: date | None = None
     due_at: datetime | None = None
     is_private: bool | None = None
     pinned: bool | None = None
+    expected_version: int | None = Field(default=None, ge=1, strict=True)
 
     @model_validator(mode="after")
     def reject_null_required_fields(self) -> "TaskUpdate":
         """Explicit nulls cannot replace non-null task columns."""
-        for field in ("title", "status", "is_private", "pinned"):
+        for field in ("title", "status", "is_private", "pinned", "expected_version"):
             if field in self.model_fields_set and getattr(self, field) is None:
                 raise ValueError(f"{field} cannot be null")
+        schedule_supplied = bool(self.model_fields_set & _SCHEDULE_FIELDS)
         _canonicalize_schedule(self, default_none=False)
+        if schedule_supplied:
+            _validate_task_range(self.starts_on, self.due_on, self.due_at)
         return self
 
     @field_validator("due_at")
@@ -234,11 +291,29 @@ class TaskUpdate(BaseModel):
         return value
 
 
+class TaskTransition(BaseModel):
+    """An explicit, version-bound lifecycle action, separate from legacy PATCH."""
+
+    model_config = ConfigDict(extra="forbid")
+
+    target: TaskReadStatus
+    expected_version: int = Field(ge=1, strict=True)
+    operation_id: UUID
+
+    @field_validator("operation_id")
+    @classmethod
+    def require_uuidv7(cls, value: UUID) -> UUID:
+        if value.version != 7:
+            raise ValueError("operation_id must be a UUIDv7")
+        return value
+
+
 class TaskScheduleFields(BaseModel):
     """Complete canonical schedule for a conditional Calendar write."""
 
     model_config = ConfigDict(extra="forbid")
     due_precision: TaskDuePrecision
+    starts_on: TaskStartDate | None = None
     due_on: date | None
     due_at: datetime | None
 
@@ -247,6 +322,7 @@ class TaskScheduleFields(BaseModel):
         _canonicalize_schedule(self, default_none=False)
         if self.due_at is not None and self.due_at.utcoffset() is None:
             raise _schedule_error("due_at must include a timezone offset")
+        _validate_task_range(self.starts_on, self.due_on, self.due_at)
         return self
 
 
@@ -264,6 +340,16 @@ class TaskScheduleExpectation(TaskScheduleFields):
 
 class TaskSchedulePatch(TaskScheduleFields):
     expected_schedule: TaskScheduleExpectation
+    expected_version: int | None = Field(default=None, ge=1, strict=True)
+
+    @model_validator(mode="after")
+    def require_complete_range_precondition(self) -> "TaskSchedulePatch":
+        has_start = "starts_on" in self.model_fields_set
+        expected_start = "starts_on" in self.expected_schedule.model_fields_set
+        if has_start or expected_start or "expected_version" in self.model_fields_set:
+            if not (has_start and expected_start and self.expected_version is not None):
+                raise _schedule_error("include both starts_on values and expected_version")
+        return self
 
 
 class TaskScheduleConflict(Exception):
@@ -279,12 +365,16 @@ class TaskRead(BaseModel):
     id: UUID
     title: str
     body_md: str | None
-    status: TaskStatus
+    status: TaskReadStatus
     priority: TaskPriority | None
     due_precision: TaskDuePrecision
+    starts_on: date | None
     due_on: date | None
     due_at: datetime | None
     completed_at: datetime | None
+    closed_at: datetime | None
+    version: int
+    status_transition_required: bool = False
     is_private: bool
     pinned: bool
     items: list[TaskItemRead]
@@ -461,6 +551,7 @@ def _cursor_decode(
     to_instant: datetime | None,
     bucket: TaskBucket,
     can_see_private: bool,
+    include_outcomes: bool = False,
 ) -> dict[str, object]:
     try:
         encoded, supplied = token.split(".", 1)
@@ -484,7 +575,9 @@ def _cursor_decode(
             "private": can_see_private,
             "direction": "forward",
         }
-        if any(payload.get(key) != value for key, value in scope.items()):
+        if payload.get("outcomes", False) != include_outcomes or any(
+            payload.get(key) != value for key, value in scope.items()
+        ):
             raise InvalidTaskCursor("cursor scope mismatch")
         payload["last"] = _validate_cursor_last(payload.get("last"), bucket)
         return payload
@@ -502,6 +595,7 @@ def _cursor_for(
     to_instant: datetime | None,
     bucket: TaskBucket,
     can_see_private: bool,
+    include_outcomes: bool = False,
 ) -> str:
     precision, due_on, due_at = _stored_schedule(task)
     if precision == "date":
@@ -535,6 +629,7 @@ def _cursor_for(
             "to": _scope_instant(to_instant),
             "bucket": bucket,
             "private": can_see_private,
+            "outcomes": include_outcomes,
             "direction": "forward",
             "expires": (datetime.now(UTC) + _CURSOR_TTL).timestamp(),
             "last": {
@@ -557,6 +652,38 @@ class TaskIdConflict(Exception):
 
 class PrivateWriteLocked(Exception):
     """A write tried to create private data while the display gate was closed."""
+
+
+class TaskWriteConflict(Exception):
+    """A visible Task changed or requires an explicit versioned action."""
+
+    def __init__(self, code: str, detail: str):
+        super().__init__(detail)
+        self.code = code
+
+
+def _require_task_version(task: Task, expected_version: int | None) -> None:
+    if expected_version is not None:
+        if expected_version != task.collection_version:
+            raise TaskWriteConflict("TASK_VERSION_CONFLICT", "The Task has changed.")
+    elif task.terminal_outcome is not None:
+        raise TaskWriteConflict(
+            "TASK_VERSION_REQUIRED", "Read the current Task before changing a closed outcome."
+        )
+
+
+async def _require_no_sending_reminder(db: AsyncSession, task_id: UUID) -> None:
+    # Called with the Task lock held. Reminder writers and dispatch acquire
+    # that lock before changing the reminder or handing it off to a provider.
+    sending = await db.scalar(
+        select(OneShotReminder.id).where(
+            OneShotReminder.task_id == task_id, OneShotReminder.status == "sending"
+        )
+    )
+    if sending is not None:
+        raise TaskWriteConflict(
+            "TASK_REMINDER_SENDING", "Reconcile the in-flight reminder before closing."
+        )
 
 
 class TaskScheduleShapeError(RuntimeError):
@@ -608,7 +735,7 @@ async def _mark_v2_due_writer(db: AsyncSession) -> None:
 
 
 def dated_task_overlap(from_instant: datetime | None, to_instant: datetime | None):
-    """Use the Calendar UI's half-open bounds for both date-only and timed tasks."""
+    """Intersect civil date windows or instants with the inclusive stored end."""
     precision, _, _ = _schedule_sql(Task)
     dates = [precision == "date"]
     instants = [precision == "datetime"]
@@ -616,9 +743,36 @@ def dated_task_overlap(from_instant: datetime | None, to_instant: datetime | Non
         dates.append(Task.due_on >= from_instant.astimezone(VIETNAM_TZ).date())
         instants.append(Task.due_at >= from_instant)
     if to_instant is not None:
-        dates.append(Task.due_on < to_instant.astimezone(VIETNAM_TZ).date())
-        instants.append(Task.due_at < to_instant)
+        dates.append(
+            func.coalesce(Task.starts_on, Task.due_on) < to_instant.astimezone(VIETNAM_TZ).date()
+        )
+        start_instant = func.timezone("Asia/Ho_Chi_Minh", cast(Task.starts_on, DateTime))
+        instants.append(func.coalesce(start_instant, Task.due_at) < to_instant)
     return or_(and_(*dates), and_(*instants))
+
+
+def task_read_status(task: Task) -> TaskReadStatus:
+    return task.terminal_outcome or task.status
+
+
+def task_closed_at(task: Task) -> datetime | None:
+    return (task.outcome_at or task.completed_at) if task.status == "completed" else None
+
+
+def task_read_status_sql():
+    return func.coalesce(Task.terminal_outcome, Task.status)
+
+
+def _task_status_scope(stmt, status: TaskListStatus, include_outcomes: bool):
+    if status == "closed":
+        if not include_outcomes:
+            raise InvalidTaskCursor("closed status requires task_contract=2")
+        return stmt.where(Task.terminal_outcome.is_not(None))
+    if status != "all":
+        stmt = stmt.where(Task.status == status)
+    if status == "completed" or not include_outcomes:
+        stmt = stmt.where(Task.terminal_outcome.is_(None))
+    return stmt
 
 
 def _schedule_sql(task_cls: type[Task]):
@@ -777,7 +931,10 @@ class TaskStore:
         if for_update:
             stmt = stmt.with_for_update().execution_options(populate_existing=True)
         result = await db.execute(stmt)
-        return result.scalar_one_or_none()
+        task = result.scalar_one_or_none()
+        if for_update and task is not None and task.is_private and not can_see_private(auth):
+            return None
+        return task
 
     async def _items(
         self, db: AsyncSession, task_id: UUID, *, include_deleted: bool = False
@@ -808,12 +965,16 @@ class TaskStore:
             id=task.id,
             title=_clear(task.title),
             body_md=_clear(task.body_md),
-            status=task.status,
+            status=task_read_status(task),
             priority=task.priority,
             due_precision=due_precision,
+            starts_on=task.starts_on,
             due_on=due_on,
             due_at=due_at,
             completed_at=task.completed_at,
+            closed_at=task_closed_at(task),
+            version=task.collection_version,
+            status_transition_required=task.last_transition_id is not None,
             is_private=task.is_private,
             pinned=task.pinned,
             items=[self._item_read(item) for item in items],
@@ -829,11 +990,10 @@ class TaskStore:
         status: TaskListStatus = "open",
         limit: int = 100,
         offset: int = 0,
+        include_outcomes: bool = False,
     ) -> list[TaskRead]:
         """List visible tasks and their children in the locked ordering."""
-        stmt = readable(select(Task), Task, auth)
-        if status != "all":
-            stmt = stmt.where(Task.status == status)
+        stmt = _task_status_scope(readable(select(Task), Task, auth), status, include_outcomes)
         stmt = _ordered(stmt, Task, "open_picker")
         result = await db.execute(stmt.limit(limit).offset(offset))
         parents = list(result.scalars())
@@ -863,6 +1023,7 @@ class TaskStore:
         limit: int = 50,
         cursor: str | None = None,
         now: datetime | None = None,
+        include_outcomes: bool = False,
     ) -> TaskPage:
         """Return a bounded page using signed keyset cursors.
 
@@ -892,11 +1053,10 @@ class TaskStore:
                 to_instant=to_instant,
                 bucket=bucket,
                 can_see_private=visible_private,
+                include_outcomes=include_outcomes,
             )["last"]  # type: ignore[assignment]
 
-        stmt = readable(select(Task), Task, auth)
-        if status != "all":
-            stmt = stmt.where(Task.status == status)
+        stmt = _task_status_scope(readable(select(Task), Task, auth), status, include_outcomes)
         precision, _schedule_day, _precision_rank = _schedule_sql(Task)
         if bucket == "open_picker":
             # Calendar move selection is a bounded open-work view across both
@@ -968,6 +1128,7 @@ class TaskStore:
                 to_instant=to_instant,
                 bucket=bucket,
                 can_see_private=visible_private,
+                include_outcomes=include_outcomes,
             )
             if has_next
             else None
@@ -992,6 +1153,7 @@ class TaskStore:
         to_instant: datetime,
         limit: int,
         cursors: dict[TaskBucket, str | None] | None = None,
+        include_outcomes: bool = False,
     ) -> TaskTimeline:
         """Fetch dated, overdue and undated buckets in one bounded request wave."""
         cursors = cursors or {}
@@ -1006,6 +1168,7 @@ class TaskStore:
                 bucket=bucket,
                 limit=limit,
                 cursor=cursors.get(bucket),
+                include_outcomes=include_outcomes,
             )
         items = [item for bucket in ("overdue", "dated", "undated") for item in pages[bucket].items]
         bucket_cursors = {bucket: pages[bucket].next_cursor for bucket in pages}
@@ -1013,9 +1176,9 @@ class TaskStore:
         # after status/privacy/deleted filtering. It is deliberately independent
         # of the bounded bucket page, so a page-full overdue/undated bucket
         # cannot make the adjacent date CTA lie about terminal history.
-        dated_scope = readable(select(Task), Task, auth)
-        if status != "all":
-            dated_scope = dated_scope.where(Task.status == status)
+        dated_scope = _task_status_scope(
+            readable(select(Task), Task, auth), status, include_outcomes
+        )
         precision, _schedule_day, _precision_rank = _schedule_sql(Task)
         from_day = from_instant.astimezone(VIETNAM_TZ).date()
         to_day = to_instant.astimezone(VIETNAM_TZ).date()
@@ -1023,24 +1186,14 @@ class TaskStore:
         has_previous = bool(
             await db.scalar(
                 select(func.count()).select_from(
-                    dated_scope.where(
-                        or_(
-                            and_(precision == "date", Task.due_on < from_day),
-                            and_(precision == "datetime", Task.due_at < from_instant),
-                        )
-                    ).subquery()
+                    dated_scope.where(~dated_task_overlap(from_instant, None)).subquery()
                 )
             )
         )
         has_next = bool(
             await db.scalar(
                 select(func.count()).select_from(
-                    dated_scope.where(
-                        or_(
-                            and_(precision == "date", Task.due_on >= to_day),
-                            and_(precision == "datetime", Task.due_at >= to_instant),
-                        )
-                    ).subquery()
+                    dated_scope.where(~dated_task_overlap(None, to_instant)).subquery()
                 )
             )
         )
@@ -1054,14 +1207,23 @@ class TaskStore:
             counts={bucket: next(iter(page.counts.values()), 0) for bucket, page in pages.items()},
         )
 
-    async def get(self, db: AsyncSession, auth: AuthSession, task_id: UUID) -> TaskRead | None:
+    async def get(
+        self, db: AsyncSession, auth: AuthSession, task_id: UUID, *, include_outcomes: bool = False
+    ) -> TaskRead | None:
         """Return one visible task, or None without disclosing why it is hidden."""
         task = await self._parent(db, auth, task_id)
-        if task is None:
+        if task is None or (task.terminal_outcome is not None and not include_outcomes):
             return None
         return self._task_read(task, await self._items(db, task_id))
 
-    async def create(self, db: AsyncSession, auth: AuthSession, payload: TaskCreate) -> TaskRead:
+    async def create(
+        self,
+        db: AsyncSession,
+        auth: AuthSession,
+        payload: TaskCreate,
+        *,
+        include_outcomes: bool = False,
+    ) -> TaskRead:
         """Create a task and its initial checklist atomically."""
         if payload.is_private and not can_see_private(auth):
             raise PrivateWriteLocked
@@ -1077,6 +1239,8 @@ class TaskStore:
             "due_at": payload.due_at,
             "is_private": payload.is_private,
         }
+        if isinstance(payload, ScheduledTaskCreate):
+            values.update(starts_on=payload.starts_on, pinned=payload.pinned)
         if payload.id is None:
             task = Task(**values)
             db.add(task)
@@ -1091,12 +1255,14 @@ class TaskStore:
                 )
             ).scalar_one_or_none()
             if inserted_id is None:
-                existing = await self._parent(db, auth, payload.id)
+                existing = await self._parent(db, auth, payload.id, for_update=True)
                 if existing is None:
                     physical = await db.execute(select(Task.id).where(Task.id == payload.id))
                     if physical.scalar_one_or_none() is not None:
                         raise TaskIdConflict
                     raise RuntimeError("conflicting task disappeared before it could be read")
+                if existing.terminal_outcome is not None and not include_outcomes:
+                    raise TaskIdConflict
                 result = self._task_read(existing, await self._items(db, payload.id))
                 result.created = False
                 return result
@@ -1120,6 +1286,7 @@ class TaskStore:
         ]
         db.add_all(items)
         await db.flush()
+        await db.refresh(task, attribute_names=["collection_version", "updated_at"])
         result = self._task_read(task, items)
         result.created = True
         return result
@@ -1137,33 +1304,58 @@ class TaskStore:
         changes = payload.model_dump(exclude_unset=True)
         schedule_supplied = bool(payload.model_fields_set & _SCHEDULE_FIELDS)
         wants_toggle = "is_private" in changes
-        task = await self._parent(
-            db,
-            auth,
-            task_id,
-            for_update=expected_schedule is not None or wants_toggle or "status" in changes,
-        )
+        task = await self._parent(db, auth, task_id, for_update=True)
         if task is None:
             return None
+        target_private = changes.get("is_private", task.is_private)
+        if target_private and not can_see_private(auth):
+            raise PrivateWriteLocked
+        if "status" in changes and task.last_transition_id is not None:
+            raise TaskWriteConflict(
+                "TASK_TRANSITION_REQUIRED", "Use a versioned Task transition to change status."
+            )
+        if expected_schedule is None or payload.expected_version is None:
+            _require_task_version(task, payload.expected_version)
+        if task.status == "open" and changes.get("status") == "completed":
+            await _require_no_sending_reminder(db, task_id)
+
+        starts_supplied = "starts_on" in changes
+        starts_on = payload.starts_on if starts_supplied or expected_schedule else task.starts_on
+        if schedule_supplied:
+            precision, due_on, due_at = payload.due_precision, payload.due_on, payload.due_at
+        else:
+            precision, due_on, due_at = _stored_schedule(task)
+        if (
+            expected_schedule is None
+            and task.starts_on is not None
+            and schedule_supplied
+            and not starts_supplied
+            and (precision, due_on, due_at) != _stored_schedule(task)
+        ):
+            raise TaskWriteConflict(
+                "TASK_RANGE_START_REQUIRED", "Include starts_on when changing this Task's end."
+            )
+        _validate_task_range(starts_on, due_on, due_at)
         if expected_schedule is not None:
-            current = _stored_schedule(task)
+            current = (task.starts_on, *_stored_schedule(task))
+            desired = (starts_on, precision, due_on, due_at)
             expected = (
+                expected_schedule.starts_on,
                 expected_schedule.due_precision,
                 expected_schedule.due_on,
                 expected_schedule.due_at,
             )
             same_privacy = task.is_private == expected_schedule.is_private
             if (
-                current != expected
+                not same_privacy
+                or current != expected
                 or task.updated_at != expected_schedule.updated_at
-                or not same_privacy
+                or payload.expected_version is not None
+                and task.collection_version != payload.expected_version
+                or current == desired
             ):
-                desired = (payload.due_precision, payload.due_on, payload.due_at)
                 raise TaskScheduleConflict(already_current=same_privacy and current == desired)
         items = await self._items(db, task_id, include_deleted=wants_toggle)
-        target_private = changes.get("is_private", task.is_private)
-        if target_private and not can_see_private(auth):
-            raise PrivateWriteLocked
         await _mark_v2_due_writer(db)
 
         if wants_toggle and target_private != task.is_private:
@@ -1208,22 +1400,69 @@ class TaskStore:
         for field in ("status", "priority", "pinned"):
             if field in changes:
                 setattr(task, field, changes[field])
-        if schedule_supplied:
-            task.due_precision = payload.due_precision
-            task.due_on = payload.due_on
-            task.due_at = payload.due_at
-        else:
-            _dual_write_stored_schedule(task)
+        task.starts_on = starts_on
+        task.due_precision = precision
+        task.due_on = due_on
+        task.due_at = due_at
         await db.flush()
-        if expected_schedule is not None:
-            await db.refresh(task, attribute_names=["updated_at"])
+        await db.refresh(task, attribute_names=["collection_version", "updated_at"])
         return self._task_read(task, [item for item in items if item.deleted_at is None])
 
-    async def soft_delete(self, db: AsyncSession, auth: AuthSession, task_id: UUID) -> bool:
+    async def transition(
+        self, db: AsyncSession, auth: AuthSession, task_id: UUID, payload: TaskTransition
+    ) -> TaskRead | None:
+        """Apply or acknowledge an explicit transition while holding the parent lock."""
+        task = await self._parent(db, auth, task_id, for_update=True)
+        if task is None:
+            return None
+        current = task_read_status(task)
+        if payload.operation_id == task.last_transition_id:
+            if (
+                payload.target != task.last_transition_target
+                or payload.expected_version != task.last_transition_from_version
+            ):
+                raise TaskWriteConflict(
+                    "TASK_OPERATION_CONFLICT", "This operation ID belongs to another transition."
+                )
+            if current != payload.target:
+                raise TaskWriteConflict("TASK_VERSION_CONFLICT", "The Task has changed.")
+            return self._task_read(task, await self._items(db, task_id))
+        _require_task_version(task, payload.expected_version)
+
+        target = payload.target
+        if target not in ("open", "completed") and not get_settings().task_outcomes_enabled:
+            raise TaskWriteConflict(
+                "TASK_OUTCOMES_DISABLED", "Additional Task outcomes have not been enabled."
+            )
+        if current == "open" and target != "open":
+            await _require_no_sending_reminder(db, task_id)
+
+        if target != current:
+            now = datetime.now(UTC)
+            task.status = "open" if target == "open" else "completed"
+            task.completed_at = now if target == "completed" else None
+            task.terminal_outcome = None if target in ("open", "completed") else target
+            task.outcome_at = now if task.terminal_outcome is not None else None
+        task.last_transition_id = payload.operation_id
+        task.last_transition_from_version = payload.expected_version
+        task.last_transition_target = payload.target
+        await db.flush()
+        await db.refresh(task, attribute_names=["collection_version", "updated_at"])
+        return self._task_read(task, await self._items(db, task_id))
+
+    async def soft_delete(
+        self,
+        db: AsyncSession,
+        auth: AuthSession,
+        task_id: UUID,
+        *,
+        expected_version: int | None = None,
+    ) -> bool:
         """Mark a visible task deleted; its children become unreachable through it."""
-        task = await self._parent(db, auth, task_id)
+        task = await self._parent(db, auth, task_id, for_update=True)
         if task is None:
             return False
+        _require_task_version(task, expected_version)
         await _mark_v2_due_writer(db)
         _dual_write_stored_schedule(task)
         task.deleted_at = datetime.now(UTC)
@@ -1267,11 +1506,14 @@ class TaskStore:
         auth: AuthSession,
         task_id: UUID,
         payload: TaskItemCreate,
+        *,
+        expected_version: int | None = None,
     ) -> TaskItemRead | None:
         """Append an item after locking and resolving its visible parent."""
         parent = await self._parent(db, auth, task_id, for_update=True)
         if parent is None:
             return None
+        _require_task_version(parent, expected_version)
         values = {
             "task_id": parent.id,
             "content": _sealed(payload.content) if parent.is_private else payload.content,
@@ -1318,6 +1560,8 @@ class TaskStore:
         task_id: UUID,
         item_id: UUID,
         payload: TaskItemUpdate,
+        *,
+        expected_version: int | None = None,
     ) -> TaskItemRead | None:
         """Patch an item without ever allowing it to move between parents."""
         changes = payload.model_dump(exclude_unset=True)
@@ -1327,6 +1571,7 @@ class TaskStore:
         parent = await self._parent(db, auth, task_id, for_update=True)
         if parent is None:
             return None
+        _require_task_version(parent, expected_version)
         result = await db.execute(
             select(TaskItem).where(
                 TaskItem.id == item_id, TaskItem.task_id == parent.id, TaskItem.deleted_at.is_(None)
@@ -1353,11 +1598,14 @@ class TaskStore:
         auth: AuthSession,
         task_id: UUID,
         item_id: UUID,
+        *,
+        expected_version: int | None = None,
     ) -> bool:
         """Retain a recoverable child tombstone beneath its locked visible parent."""
         parent = await self._parent(db, auth, task_id, for_update=True)
         if parent is None:
             return False
+        _require_task_version(parent, expected_version)
         result = await db.execute(
             select(TaskItem).where(
                 TaskItem.id == item_id, TaskItem.task_id == parent.id, TaskItem.deleted_at.is_(None)

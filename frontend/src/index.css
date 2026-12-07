@@ -1,4 +1,5 @@
-@import "tailwindcss";
+/* Keep detection inside source even when a disposable checkout has no Git metadata. */
+@import "tailwindcss" source("./");
 /* Nunito Variable: một file phủ weight 200–1000, mỗi subset có unicode-range riêng
    nên trình duyệt chỉ tải phần latin + vietnamese. Tự host chứ không gọi Google
    Fonts: đây là PWA, font qua CDN thì mở offline sẽ rơi về font hệ thống. */

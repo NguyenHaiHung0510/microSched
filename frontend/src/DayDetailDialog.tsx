@@ -1,4 +1,5 @@
 import { taskRequest } from '@/outbox/adapters'
+import { maskedTaskIds } from '@/outbox/core'
 import { useTaskProjection } from '@/outbox/view'
 import { useEffect, useMemo, useState } from 'react'
 import { useMutation, useQuery, useQueryClient } from '@tanstack/react-query'
@@ -25,7 +26,6 @@ import {
 import { AnnotationForm, type AnnotationFormValue } from '@/AnnotationForm'
 import { ReminderButton } from '@/ReminderEditor'
 import { Button } from '@/components/ui/button'
-import { Checkbox } from '@/components/ui/checkbox'
 import {
   Dialog,
   DialogContent,
@@ -34,10 +34,13 @@ import {
   DialogTitle,
 } from '@/components/ui/dialog'
 import { EventForm } from '@/EventForm'
-import { TaskForm } from '@/TaskForm'
+import { TaskForm, type TaskPickerReceipt } from '@/TaskForm'
+import { TaskOutcomeBadge, TaskStatusActions, TaskStatusToggle } from '@/TaskStatusActions'
+import { CalendarTaskDateControls } from '@/CalendarTaskBand'
 import { cn } from '@/lib/utils'
 import { restoreTask } from '@/task-undo'
 import {
+  isTaskOutcome,
   scheduleDay,
   type TaskWritePayload,
 } from '@/task-ui'
@@ -87,7 +90,6 @@ function DayOverdueTasksSection({
   privateLocked,
   onEditTask,
   onMoveTask,
-  onToggleStatus,
   onDeleteTask,
   moveStatus,
   onCheckMove,
@@ -98,7 +100,6 @@ function DayOverdueTasksSection({
   privateLocked: boolean
   onEditTask: (task: CalendarTask) => void
   onMoveTask: (task: CalendarTask) => void
-  onToggleStatus: (variables: { taskId: string; status: 'completed' | 'open' }) => void
   onDeleteTask: (taskId: string) => void
   moveStatus: (kind: CalendarMoveKind, id: string) => CalendarMoveStatus | undefined
   onCheckMove: (kind: CalendarMoveKind, id: string) => void
@@ -211,18 +212,7 @@ function DayOverdueTasksSection({
                         task.status === 'completed' && 'opacity-70',
                       )}
                     >
-                      <Checkbox
-                        data-testid="calendar-day-overdue-task-toggle"
-                        aria-label={`Đổi trạng thái ${task.title}`}
-                        checked={task.status === 'completed'}
-                        onCheckedChange={(checked) => {
-                          onToggleStatus({
-                            taskId: task.id,
-                            status: checked === true ? 'completed' : 'open',
-                          })
-                        }}
-                        className="size-4 rounded-sm ml-1"
-                      />
+                      <TaskStatusToggle task={task} testId="calendar-day-overdue-task-toggle" className="ml-1 size-6 rounded-sm" />
                       <div className="min-w-0 flex-1">
                         <Button
                           variant="ghost"
@@ -294,6 +284,8 @@ export function DayDetailDialog({
   sourceById,
   privateLocked,
   onRequestMove,
+  pickerReceipt,
+  onCancelTaskPicker,
   onMoveTask,
   moveStatus,
   onCheckMove,
@@ -308,7 +300,9 @@ export function DayDetailDialog({
   annotations: DayAnnotation[]
   sourceById: Map<string, CalendarSource>
   privateLocked: boolean
-  onRequestMove?: (target: CalendarMoveTarget) => void
+  onRequestMove?: (target: CalendarMoveTarget, opener: HTMLElement, retainEditor?: boolean) => void
+  pickerReceipt?: TaskPickerReceipt | null
+  onCancelTaskPicker?: (taskId: string) => void
   onMoveTask: (task: CalendarTask, day: string) => Promise<void>
   moveStatus: (kind: CalendarMoveKind, id: string) => CalendarMoveStatus | undefined
   onCheckMove: (kind: CalendarMoveKind, id: string) => void
@@ -318,6 +312,8 @@ export function DayDetailDialog({
   const [annotationForm, setAnnotationForm] = useState<AnnotationFormState>(null)
   const [eventForm, setEventForm] = useState<EventFormState>(null)
   const [taskEdit, setTaskEdit] = useState<CalendarTask | null>(null)
+  const savedTask = tasks.find(task => task.id === taskEdit?.id) ?? taskEdit
+  const currentTaskEdit = useTaskProjection(savedTask ? [savedTask] : []).find(task => task.id === taskEdit?.id)
   const [moveOpen, setMoveOpen] = useState(false)
   const [moveNow, setMoveNow] = useState(0)
   const [moveTasks, setMoveTasks] = useState<CalendarTask[]>([])
@@ -329,13 +325,24 @@ export function DayDetailDialog({
   const [deleteEventConfirm, setDeleteEventConfirm] = useState<CalendarEvent | null>(null)
   useEffect(() => {
     const mask = () => {
-      setTaskEdit(task => task?.is_private ? null : task)
+      const masked = maskedTaskIds()
+      setTaskEdit(task => task && (task.is_private || masked.has(task.id)) ? null : task)
       setMoveTasks(tasks => tasks.filter(task => !task.is_private))
       setAnnotationForm(form => form?.mode === 'edit' && form.annotation.is_private ? null : form)
     }
     window.addEventListener('microsched:visibility', mask)
     return () => window.removeEventListener('microsched:visibility', mask)
   }, [])
+
+  function openTaskEditor(task: CalendarTask) {
+    onCancelTaskPicker?.(task.id)
+    setTaskEdit(task)
+  }
+
+  function closeTaskEditor() {
+    if (taskEdit) onCancelTaskPicker?.(taskEdit.id)
+    setTaskEdit(null)
+  }
 
   const refreshCalendar = () =>
     void queryClient.invalidateQueries({ queryKey: CALENDAR_FAMILY_KEY })
@@ -417,25 +424,14 @@ export function DayDetailDialog({
 
   const editTask = useMutation({
     networkMode: 'always',
-    mutationFn: ({ taskId, payload }: { taskId: string; payload: TaskWritePayload }) =>
+    mutationFn: ({ taskId, payload }: { taskId: string; payload: Partial<TaskWritePayload> }) =>
       taskRequest<CalendarTask>(`/api/tasks/${taskId}`, {
         method: 'PATCH',
+        awaitTaskVersionAck: true,
         body: JSON.stringify(payload),
       }),
     onSuccess: () => {
-      setTaskEdit(null)
-      refreshAll()
-    },
-  })
-
-  const toggleTaskStatus = useMutation({
-    networkMode: 'always',
-    mutationFn: (variables: { taskId: string; status: 'open' | 'completed' }) =>
-      taskRequest<CalendarTask>(`/api/tasks/${variables.taskId}`, {
-        method: 'PATCH',
-        body: JSON.stringify({ status: variables.status }),
-      }),
-    onSuccess: () => {
+      closeTaskEditor()
       refreshAll()
     },
   })
@@ -524,7 +520,7 @@ export function DayDetailDialog({
     setMoveTasks([])
     setMoveCursor(null)
     setMoveError(null)
-    setTaskEdit(null)
+    closeTaskEditor()
   }
 
   const editingIcsEvent =
@@ -630,7 +626,7 @@ export function DayDetailDialog({
                         <MoveFeedback status={moveStatus('annotation', annotation.id)} onCheck={() => onCheckMove('annotation', annotation.id)} />
                         {onRequestMove ? <Button type="button" variant="outline" className="mt-2 min-h-11"
                           data-testid="calendar-annotation-move" aria-label={`Chuyển ngày dấu ${annotation.label}`}
-                          onClick={() => onRequestMove({ kind: 'annotation', item: annotation, grabbedDay: day })}>
+                          onClick={event => onRequestMove({ kind: 'annotation', item: annotation, grabbedDay: day }, event.currentTarget)}>
                           <Calendar aria-hidden="true" />Chuyển ngày
                         </Button> : null}
                       </div>
@@ -727,10 +723,10 @@ export function DayDetailDialog({
                   id="day-tasks-heading"
                   className="text-sm font-bold uppercase tracking-wider text-muted-foreground"
                 >
-                  Task đến hạn
+                  Task trong ngày
                 </h4>
                 {tasks.length === 0 ? (
-                  <p className="text-sm text-muted-foreground">Không có task đến hạn hôm nay.</p>
+                  <p className="text-sm text-muted-foreground">Không có task trong ngày này.</p>
                 ) : (
                  tasks.map((task) => (
                    <div
@@ -744,18 +740,7 @@ export function DayDetailDialog({
                        task.status === 'completed' && 'opacity-70',
                      )}
                    >
-                     <Checkbox
-                       data-testid="calendar-day-task-toggle"
-                       aria-label={`Đổi trạng thái ${task.title}`}
-                       checked={task.status === 'completed'}
-                       onCheckedChange={(checked) => {
-                         toggleTaskStatus.mutate({
-                           taskId: task.id,
-                           status: checked === true ? 'completed' : 'open',
-                         })
-                       }}
-                        className="size-4 rounded-sm ml-1"
-                      />
+                     <TaskStatusToggle task={task} testId="calendar-day-task-toggle" className="ml-1 size-6 rounded-sm" />
                       <div className="min-w-0 flex-1">
                         <Button
                           variant="ghost"
@@ -764,11 +749,12 @@ export function DayDetailDialog({
                             'h-auto min-w-0 max-w-full flex-col items-start justify-start whitespace-normal [overflow-wrap:anywhere] p-1 text-left text-sm font-semibold hover:bg-transparent hover:underline',
                             task.status === 'completed' && 'line-through',
                           )}
-                          onClick={() => setTaskEdit(task)}
+                          onClick={() => openTaskEditor(task)}
                         >
                           {task.title}
                           {task.is_private ? <PrivateMarker /> : null}
                         </Button>
+                        <TaskOutcomeBadge status={task.status} />
                         <MoveFeedback status={moveStatus('task', task.id)} onCheck={() => onCheckMove('task', task.id)} />
                       </div>
                       {onRequestMove ? <Button
@@ -779,11 +765,11 @@ export function DayDetailDialog({
                         data-testid="calendar-task-move"
                         aria-label={`Chuyển ngày ${task.title}`}
                         title="Chuyển ngày"
-                        onClick={() => onRequestMove({ kind: 'task', item: task, grabbedDay: day })}
+                        onClick={event => onRequestMove({ kind: 'task', item: task, grabbedDay: day }, event.currentTarget)}
                       >
                         <Calendar aria-hidden="true" className="size-4" />
                       </Button> : null}
-                      <Button
+                      {!isTaskOutcome(task.status) && <Button
                         data-testid="calendar-day-task-delete"
                         size="icon-sm"
                         variant="ghost"
@@ -793,7 +779,7 @@ export function DayDetailDialog({
                         onClick={() => deleteTask.mutate(task.id)}
                       >
                         <Trash2 />
-                      </Button>
+                      </Button>}
                     </div>
                   ))
                 )}
@@ -804,9 +790,8 @@ export function DayDetailDialog({
                 day={day}
                 open={open}
                 privateLocked={privateLocked}
-                onEditTask={(task) => setTaskEdit(task)}
+                onEditTask={openTaskEditor}
                 onMoveTask={(task) => moveTask(task)}
-                onToggleStatus={(vars) => toggleTaskStatus.mutate(vars)}
                 onDeleteTask={(taskId) => deleteTask.mutate(taskId)}
                 moveStatus={moveStatus}
                 onCheckMove={onCheckMove}
@@ -905,28 +890,29 @@ export function DayDetailDialog({
         </DialogContent>
       </Dialog>
 
-      <Dialog open={taskEdit !== null} onOpenChange={(next) => !next && setTaskEdit(null)}>
+      <Dialog open={taskEdit !== null} onOpenChange={(next) => !next && closeTaskEditor()}>
         <DialogContent className="max-h-[85vh] overflow-y-auto sm:max-w-lg">
           <DialogHeader>
             <DialogTitle>Sửa · {taskEdit?.title}</DialogTitle>
             <DialogDescription>Cập nhật nội dung, ưu tiên, hạn hoặc chế độ riêng tư.</DialogDescription>
           </DialogHeader>
-          {taskEdit ? (
+          {currentTaskEdit ? <>
+            <TaskStatusActions task={currentTaskEdit} />
+            {onRequestMove ? <CalendarTaskDateControls task={currentTaskEdit} anchorDay={day}
+              onRequestMove={(target, opener) => onRequestMove(target, opener, true)} /> : null}
             <TaskForm
-              initial={taskEdit}
+              key={currentTaskEdit.id}
+              initial={currentTaskEdit}
+              pickerReceipt={pickerReceipt}
+              submitError={editTask.error}
               submitLabel="Lưu thay đổi"
               pending={editTask.isPending}
-              onSubmit={(payload) =>
-                editTask.mutate({ taskId: taskEdit.id, payload })
+              onSubmit={(patch) =>
+                editTask.mutate({ taskId: currentTaskEdit.id, payload: patch })
               }
-              onCancel={() => setTaskEdit(null)}
+              onCancel={closeTaskEditor}
             />
-          ) : null}
-          {editTask.isError ? (
-            <p className="text-sm text-bad" role="alert">
-              {importErrorMessage(editTask.error)}
-            </p>
-          ) : null}
+          </> : null}
         </DialogContent>
       </Dialog>
 

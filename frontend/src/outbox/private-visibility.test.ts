@@ -34,6 +34,22 @@ it('prunes only disconnected forms across visibility changes, preserving the ori
   expect(baselines.get(publicForm)).toBe('original public value')
 })
 
+it('masks a stale public Task and its reminder after a private acknowledgement', () => {
+  const client = new QueryClient()
+  const stale = {id:'task-id',is_private:false,title:'old public'}
+  const reminder = {id:'reminder-id',is_private:false,source_kind:'task',source_id:stale.id}
+  client.setQueryData(['calendar','tasks'], [stale])
+  client.setQueryData(['tasks','all'], {items:[stale]})
+  client.setQueryData(['reminders','detail','task',stale.id], stale)
+  client.setQueryData(['reminders','center'], {items:[reminder]})
+  maskPrivateQueries(client,new Set([stale.id]))
+  expect(client.getQueryData(['calendar','tasks'])).toEqual([])
+  expect(client.getQueryData(['tasks','all'])).toMatchObject({items:[]})
+  expect(client.getQueryData(['reminders','detail','task',stale.id])).toBeUndefined()
+  expect(client.getQueryData(['reminders','center'])).toMatchObject({items:[]})
+  client.clear()
+})
+
 it('lets an authoritative session error settle when it triggers privacy masking', async () => {
   const client=new QueryClient()
   await expect(client.fetchQuery({queryKey:['session'],retry:false,queryFn:async()=>{

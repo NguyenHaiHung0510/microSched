@@ -110,6 +110,8 @@ class Settings(BaseSettings):
         return value.rstrip("/")
 
     enable_inprocess_cron: bool = False
+    # Activate additional Task outcomes after every serving instance understands them.
+    task_outcomes_enabled: bool = False
     vapid_private_key: str | None = None
     vapid_public_key: str | None = None
     vapid_claims_sub: str | None = None

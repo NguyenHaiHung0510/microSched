@@ -22,6 +22,14 @@ Actions: create, edit, soft_delete, restore and compensating undo. Patch fields:
 null means clear. Non-null fields reject null/blank; dates are civil Vietnam dates,
 instants require timezone. ID/timestamps/completed_at are server-owned; completion
 derives completed_at. Privacy transitions, hard delete and recurrence are rejected.
+
+For an existing Task range, the collection writer preserves `starts_on` and checks that any
+new deadline falls on or after it. Use the Task screen to reopen or edit a Task with a
+`skipped`, `partial` or `unsatisfactory` outcome. An earlier frozen collection must still
+match the current aggregate version before it can apply.
+After a Task uses the explicit transition endpoint, change its status through the Task screen.
+Mimi can still edit an eligible open or Done Task without changing its status. The server
+checks this boundary when freezing previews, confirming them, and preparing undo.
 Body is preserved verbatim up to the command bound, never display-truncated storage.
 
 Checklist operations: append, patch content/completion/position, full active-ID

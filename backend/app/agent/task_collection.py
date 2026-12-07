@@ -23,11 +23,13 @@ from sqlalchemy.orm import load_only
 from app.domain.models import AuthSession, OneShotReminder, Task, TaskItem
 from app.domain.one_shot import ACTIVE, ReminderWrite, resolve_due, save_reminder
 from app.domain.tasks import (
+    ScheduledTaskCreate,
     TaskCreate,
     TaskDuePrecision,
     TaskItemUpdate,
     TaskUpdate,
     _mark_v2_due_writer,
+    task_read_status,
 )
 from app.web.deps import CRON_TIMER_RELOAD_INFO_KEY
 
@@ -51,6 +53,11 @@ def digest(value: Any) -> str:
 
 def conflict(reason: str):
     raise HTTPException(409, reason)
+
+
+def _require_status_write_allowed(task: Task, next_status: str) -> None:
+    if task.last_transition_id is not None and next_status != task.status:
+        conflict("task_collection_status_requires_task_screen")
 
 
 class ChildCommand(BaseModel):
@@ -292,11 +299,14 @@ class PreparedCollection(BaseModel):
 
 
 def snapshot(task: Task, children: list[TaskItem], reminder: OneShotReminder | None) -> dict:
+    fields = {k: getattr(task, k) for k in TASK_FIELDS}
+    fields["status"] = task_read_status(task)
     return {
         "id": str(task.id),
         "collection_version": task.collection_version,
         "updated_at": task.updated_at.isoformat(),
-        "fields": json.loads(canonical({k: getattr(task, k) for k in sorted(TASK_FIELDS)})),
+        "fields": json.loads(canonical(fields)),
+        **({"starts_on": task.starts_on.isoformat()} if task.starts_on is not None else {}),
         "deleted_at": task.deleted_at.isoformat() if task.deleted_at else None,
         "children": [
             {
@@ -405,7 +415,9 @@ def proposed_fields(command: TaskCommand, before: dict | None) -> dict:
         parsed = TaskUpdate.model_validate(command.fields)
         fields.update(parsed.model_dump(mode="json", exclude_unset=True))
     # Revalidate the effective full logical shape, including omission/preserve semantics.
-    TaskCreate.model_validate({k: v for k, v in fields.items() if k != "pinned"})
+    ScheduledTaskCreate.model_validate(
+        {**fields, "starts_on": before.get("starts_on") if before else None}
+    )
     if not isinstance(fields.get("pinned"), bool):
         raise ValueError("task_pinned_requires_boolean")
     return fields
@@ -531,6 +543,9 @@ async def freeze_collection(
                 conflict("task_collection_source_stale")
             if (task.deleted_at is not None) != (command.action == "restore"):
                 conflict("task_collection_lifecycle_stale")
+            if task.terminal_outcome is not None:
+                conflict("task_collection_terminal_outcome_requires_task_screen")
+            _require_status_write_allowed(task, command.fields.get("status", task.status))
             before = snapshot(task, children, active)
         fields = proposed_fields(command, before)
         children_after = proposed_children(command, before, now)
@@ -557,8 +572,14 @@ async def validate_prepared(db: AsyncSession, plan: PreparedCollection) -> dict[
         if entry.before is None:
             if current is not None:
                 conflict("task_collection_reserved_id_exists")
-        elif current is None or digest(snapshot(*current)) != digest(entry.before):
+        elif (
+            current is None
+            or current[0].terminal_outcome is not None
+            or digest(snapshot(*current)) != digest(entry.before)
+        ):
             conflict("task_collection_source_stale")
+        else:
+            _require_status_write_allowed(current[0], entry.after["fields"]["status"])
         # Re-check time-dependent future effects, not just their frozen arithmetic.
         if entry.reminder_effect["action"] == "configure" and (
             datetime.fromisoformat(entry.reminder_effect["due_at"]) <= datetime.now(UTC)
@@ -700,6 +721,7 @@ async def freeze_undo(db, receipt_id, recovery, *, now=None):
                     for field in ("content", "is_completed", "position", "deleted_at"):
                         if old[field] != proposed[field]:
                             child[field] = old[field]
+        _require_status_write_allowed(current[0], fields["status"])
         # Reminder state/history is not reverted blindly. Restore scheduling only
         # as a NEW future configure, and only if that schedule was changed here.
         reminder = ReminderCommand()

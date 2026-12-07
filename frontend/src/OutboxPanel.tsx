@@ -14,10 +14,10 @@ export function OutboxPanel({compact=false}:{compact?:boolean}) {
   const state=useOutbox(),[open,setOpen]=useState(false),[discard,setDiscard]=useState<string|null>(null),[error,setError]=useState('')
   const [retrying, setRetrying] = useState<string | null>(null)
   const rows=state.rows.filter(r => r.principal===state.context.principal)
-  const { principal, privateUntil, verified } = state.context
+  const { principal, privateUntil, taskContractVersion, verified } = state.context
   useEffect(() => {
     if (open && verified && privateUntil > Date.now()) void loadPrivateScheduleTargets()
-  }, [open, principal, privateUntil, verified, state.rows.length])
+  }, [open, principal, privateUntil, taskContractVersion, verified, state.rows.length])
 
   async function retrySchedule(row: Command) {
     if (retrying !== null) return
@@ -55,7 +55,7 @@ export function OutboxPanel({compact=false}:{compact?:boolean}) {
             const task=row.kind.startsWith('task'),parent=known(task?'task':'tracker',row.parent)
             const label=row.invalid?'Lệnh cần kiểm tra định dạng':hidden?'Thay đổi riêng tư':String(p.title??parent?.[task?'title':'name']??(task?'Task':'Bản ghi'))
             const canRetry = canRetryPrivateSchedule(row)
-            const status=row.state==='rejected'?'Chưa gửi được · Nội dung cần kiểm tra':
+            const status=row.state==='rejected'?row.reason || 'Chưa gửi được · Nội dung cần kiểm tra':
               canRetry?'Đang giữ lệnh chuyển ngày. Có thể thử gửi lại.':
               row.reason||(!navigator.onLine?'Chờ kết nối':row.state==='sending'?'Đang gửi':'Đang chờ gửi')
             return <div key={row.id} data-testid="outbox-row" className="flex min-w-0 items-start gap-3 rounded-xl border border-border bg-card p-4 shadow-1">

@@ -5,9 +5,11 @@ import { planCalendarMove, validMoveDay, type CalendarMoveOperation, type Calend
 import { Button } from '@/components/ui/button'
 import { Dialog, DialogContent, DialogDescription, DialogHeader, DialogTitle } from '@/components/ui/dialog'
 import { Input } from '@/components/ui/input'
+import { taskDateRange } from '@/task-ui'
 
-export function CalendarMoveDialog({ target, onMove, onClose }: {
+export function CalendarMoveDialog({ target, opener, onMove, onClose }: {
   target: CalendarMoveTarget
+  opener: HTMLElement | null
   onMove: (day: string) => Promise<void>
   onClose: () => void
 }) {
@@ -29,6 +31,10 @@ export function CalendarMoveDialog({ target, onMove, onClose }: {
   }
   const dates = plan?.kind === 'annotation' ? plan.after : null
   const schedule = plan?.kind === 'task' ? plan.after : null
+  const taskDays = schedule && taskDateRange(schedule)
+  const intent = target.kind === 'task' ? target.intent : undefined
+  const label = intent === 'copy' ? 'Nhân bản sang ngày…' : intent === 'start' ? 'Chỉnh ngày bắt đầu'
+    : intent === 'end' ? 'Chỉnh ngày kết thúc' : 'Chuyển ngày'
 
   async function submit() {
     if (!valid || planError) {
@@ -60,14 +66,20 @@ export function CalendarMoveDialog({ target, onMove, onClose }: {
       onEscapeKeyDown={event => { if (submitting.current) event.preventDefault() }}
       onInteractOutside={event => { if (submitting.current) event.preventDefault() }}
       onCloseAutoFocus={event => {
-        event.preventDefault()
-        document.querySelector<HTMLButtonElement>(
+        const focus = opener?.isConnected ? opener : document.querySelector<HTMLButtonElement>(
           `[data-testid="calendar-day-cell"][data-day="${target.grabbedDay}"] [data-testid="calendar-day-open"], [data-testid="calendar-agenda-day-button"][data-day="${target.grabbedDay}"]`,
-        )?.focus({ preventScroll: true })
+        )
+        if (focus) {
+          event.preventDefault()
+          focus.focus({ preventScroll: true })
+        }
       }}>
       <DialogHeader>
-        <DialogTitle>Chuyển ngày</DialogTitle>
-        <DialogDescription>{target.kind === 'task' ? 'Giữ nguyên nội dung và giờ của việc.' : 'Giữ nguyên độ dài dấu ngày; ngày đang chọn được chuyển tới ngày mới.'}</DialogDescription>
+        <DialogTitle>{label}</DialogTitle>
+        <DialogDescription>{intent === 'copy' ? 'Tạo task mở ở ngày mới với checklist chưa đánh dấu.'
+          : intent === 'start' || intent === 'end' ? 'Chọn ngày cho đầu khoảng này.'
+          : target.kind === 'task' ? 'Giữ lịch và giờ của việc theo cùng độ dời.'
+          : 'Giữ nguyên độ dài dấu ngày; ngày đang chọn được chuyển tới ngày mới.'}</DialogDescription>
       </DialogHeader>
       <p className="min-w-0 break-words text-sm font-bold [overflow-wrap:anywhere]">{target.kind === 'task' ? target.item.title : target.item.label}</p>
       <form className="space-y-4" onSubmit={event => {
@@ -83,8 +95,10 @@ export function CalendarMoveDialog({ target, onMove, onClose }: {
         {dates ? <p data-testid="calendar-move-preview" className="break-words rounded-lg bg-accent p-3 text-sm">
           Sau khi chuyển: {formatFullVietnameseDate(dates.starts_on)} – {formatFullVietnameseDate(dates.ends_on)}
           {' · '}{(Date.parse(dates.ends_on) - Date.parse(dates.starts_on)) / 86400000 + 1} ngày
-        </p> : schedule ? <p data-testid="calendar-move-preview" className="break-words text-sm">
-          {formatFullVietnameseDate(day)}{schedule.due_at ? ` · ${formatVietnamTime({ starts_at: schedule.due_at, ends_at: schedule.due_at, all_day: false }).split('–')[0]}` : ''}
+        </p> : taskDays ? <p data-testid="calendar-move-preview" className="break-words text-sm">
+          {formatFullVietnameseDate(taskDays.starts_on)}
+          {taskDays.ends_on !== taskDays.starts_on ? ` – ${formatFullVietnameseDate(taskDays.ends_on)}` : ''}
+          {schedule?.due_at ? ` · ${formatVietnamTime({ starts_at: schedule.due_at, ends_at: schedule.due_at, all_day: false }).split('–')[0]}` : ''}
         </p> : null}
         {message ? <p id={errorId} data-testid="calendar-move-error" role="alert" className="break-words text-sm text-bad">{message}</p> : null}
         {pending ? <p ref={progress} tabIndex={-1} role="status" className="text-xs text-muted-foreground">
@@ -92,7 +106,9 @@ export function CalendarMoveDialog({ target, onMove, onClose }: {
         </p> : null}
         <div className="flex flex-wrap gap-2">
           <Button type="button" variant="outline" className="min-h-11" onClick={requestClose} disabled={pending}>Huỷ</Button>
-          <Button type="submit" className="min-h-11" disabled={pending}>{pending ? 'Đang chuyển ngày…' : 'Chuyển ngày'}</Button>
+          <Button type="submit" className="min-h-11" disabled={pending || target.kind === 'task' && (Boolean(planError) || day === target.grabbedDay)}>
+            {pending ? 'Đang xác minh…' : label}
+          </Button>
         </div>
       </form>
     </DialogContent>

@@ -96,7 +96,16 @@ def assemble_context(
             if task_context
             else {"mode": "on_demand", "private": False}
         ),
-        projection=("id", "title", "status", "priority", "due_precision", "due_on", "due_at"),
+        projection=(
+            "id",
+            "title",
+            "status",
+            "priority",
+            "due_precision",
+            "starts_on",
+            "due_on",
+            "due_at",
+        ),
         version=_source_hash([item.get("source_version") for item in task_context]),
         content_sha256=_source_hash(task_context),
         count=len(task_context),

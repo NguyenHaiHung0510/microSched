@@ -5,6 +5,7 @@ const taskId = '019a0e2e-0000-7000-8005-000000000001'
 const LONG = 'Nội dung tiếng Việt đầy đủ 🌸\n' + 'Đ'.repeat(100) + '\n' + 'Chi tiết kiểm tra bố cục. '.repeat(80)
 const task = (id: string, patch: Partial<FixtureTask> = {}): FixtureTask => ({ id, title: 'Chuẩn bị bản xem trước lịch tháng 10', body_md: 'Mô tả tổng hợp để chụp tooltip của tiêu đề task.',
   status: 'open', priority: 'p1', due_precision: 'date', due_on: '2026-10-20', due_at: null, is_private: false, pinned: true,
+  starts_on: null, version: 1, status_transition_required: false, completed_at: null, closed_at: null,
   items: [{ id: 'first', content: 'Kiểm tra luồng xem lịch', is_completed: true, position: 0 }, { id: 'second', content: 'Chụp ảnh desktop và mobile', is_completed: false, position: 1 }],
   created_at: '2026-10-20T00:00:00Z', updated_at: '2026-10-20T00:00:00Z', ...patch })
 const test = base.extend<{ previewApi: { tasks: FixtureTask[]; requests: string[]; writes: object[]; errors: string[] } }>({
@@ -93,15 +94,19 @@ test('shared rich light preview on Task title and month chip; keyboard focus and
 
 test('task and calendar completion controls remain independent; drag keeps reschedule payload and closes preview', async ({ page, previewApi }, info) => {
   test.skip(info.project.name !== 'desktop', 'Desktop drag/checkbox path.')
+  const canonicalTask = () => previewApi.tasks.find(row => row.id === taskId)
   await page.goto('/')
   await card(page).getByTestId('task-title').hover()
   await card(page).getByTestId('task-checkbox').first().click()
   await expect(page.getByTestId('task-detail-dialog')).toHaveCount(0)
   await expect.poll(() => previewApi.writes.at(-1)).toMatchObject({ status: 'completed' })
+  await expect.poll(canonicalTask).toMatchObject({ status: 'completed', version: 2 })
   await calendar(page)
   await chip(page).getByTestId('calendar-chip-task-toggle').click()
   await expect(page.getByTestId('calendar-day-dialog')).toHaveCount(0)
   await expect.poll(() => previewApi.writes.at(-1)).toMatchObject({ status: 'open' })
+  await expect.poll(canonicalTask).toMatchObject({ status: 'open', version: 3 })
+  const reopenedAt = canonicalTask()!.updated_at
   await chip(page).getByTestId('calendar-task-title').hover()
   await expect(preview(page)).toBeVisible()
   const body = chip(page).getByTestId('calendar-task-title')
@@ -122,11 +127,26 @@ test('task and calendar completion controls remain independent; drag keeps resch
       root.previewDragTrace.push({ type, target: (event.target as Element).closest('[data-day]')?.getAttribute('data-day'), allowed: drag.dataTransfer?.effectAllowed, drop: drag.dataTransfer?.dropEffect })
     })
   })
-  await body.dragTo(target)
-  await info.attach('native-drag-trace', { body: JSON.stringify(await page.evaluate(() => (window as unknown as { previewDragTrace: unknown[] }).previewDragTrace)), contentType: 'application/json' })
-  await expect.poll(() => previewApi.writes.some(write => (write as { due_on?: string }).due_on === '2026-10-21')).toBe(true)
-  const trace = await page.evaluate(() => (window as unknown as { previewDragTrace: Array<{ type: string; drop?: string }> }).previewDragTrace)
-  expect(trace.some(event => event.type === 'drop' && event.drop === 'move')).toBe(true)
+  const [scheduleAck] = await Promise.all([
+    page.waitForResponse(response => response.request().method() === 'PATCH' &&
+      new URL(response.url()).pathname === `/api/tasks/${taskId}/schedule`),
+    body.dragTo(target).then(async () => {
+      await info.attach('native-drag-trace', { body: JSON.stringify(await page.evaluate(() => (window as unknown as { previewDragTrace: unknown[] }).previewDragTrace)), contentType: 'application/json' })
+    }),
+  ])
+  const moved = { due_precision: 'date', starts_on: null, due_on: '2026-10-21', due_at: null }
+  expect(scheduleAck.request().postDataJSON()).toEqual({
+    ...moved,
+    expected_version: 3,
+    expected_schedule: { ...moved, due_on: '2026-10-20', is_private: false, updated_at: reopenedAt },
+  })
+  expect(scheduleAck.status()).toBe(200)
+  const saved = await scheduleAck.json()
+  expect(saved).toMatchObject({ ...moved, id: taskId, status: 'open', version: 4, updated_at: expect.any(String) })
+  expect(saved.updated_at).not.toBe(reopenedAt)
+  await expect(page.getByRole('button', { name: 'Hoàn tác', exact: true })).toBeVisible()
+  const trace = await page.evaluate(() => (window as unknown as { previewDragTrace: Array<{ type: string; target?: string; drop?: string }> }).previewDragTrace)
+  expect(trace).toEqual(expect.arrayContaining([expect.objectContaining({ type: 'drop', target: '2026-10-21', drop: 'move' })]))
   await page.getByTestId('calendar-quick-task-input').fill('Synthetic quick copy')
   await page.getByTestId('calendar-quick-task-draggable').dragTo(day(page, '2026-10-22'))
   await expect.poll(() => previewApi.requests.some(request => request === 'POST /api/tasks')).toBe(true)

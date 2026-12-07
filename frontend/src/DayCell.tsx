@@ -5,15 +5,14 @@ import { startCalendarDrag } from '@/calendar-drag'
 import { formatVietnamTime, sourceColorToken, sourceTone, type CalendarEvent } from '@/calendar-ui'
 import { formatFullVietnameseDate, mergeDayChips, type TaskSummary } from '@/calendar-scroll'
 import { Button } from '@/components/ui/button'
-import { Checkbox } from '@/components/ui/checkbox'
 import { cn } from '@/lib/utils'
 import { TaskPreview } from '@/TaskPreview'
+import { TaskOutcomeBadge, TaskStatusToggle } from '@/TaskStatusActions'
 
-function TaskChip({ task, day, onSelect, onToggle, previewDisabled, moveMessage }: {
+function TaskChip({ task, day, onSelect, previewDisabled, moveMessage }: {
   task: TaskSummary
   day: string
   onSelect: (day: string, opener: HTMLElement) => void
-  onToggle: (taskId: string, status: 'open' | 'completed') => void
   previewDisabled: boolean
   moveMessage?: string
 }) {
@@ -56,20 +55,16 @@ function TaskChip({ task, day, onSelect, onToggle, previewDisabled, moveMessage 
           {moveMessage ? <span role="status" className="w-full truncate text-xs">{moveMessage}</span> : null}
         </Button>
       </TaskPreview>
-      <Checkbox
-        checked={completed}
-        onCheckedChange={checked => onToggle(task.id, checked ? 'completed' : 'open')}
-        data-testid="calendar-chip-task-toggle"
-        aria-label={`Đổi trạng thái ${task.title}`}
-        className="size-6 shrink-0 rounded-sm after:inset-0"
-      />
+      <TaskStatusToggle task={{...task,is_private:task.is_private ?? false}} testId="calendar-chip-task-toggle"
+        className="size-6 shrink-0 rounded-sm after:inset-0" />
+      <TaskOutcomeBadge status={task.status} compact />
     </div>
   )
 }
 
 export function DayCell({
-  day, column, isToday, isDesktop, isDragOver, events, tasks, chipLimit, rangeLanes, rangeOverflow,
-  sourceColorOf, onSelect, onToggleTask, previewDisabled, moveMessage,
+  day, column, isToday, isDesktop, isDragOver, events, tasks, chipLimit, rangeLanes, rangeOverflow, taskRangeOverflow,
+  sourceColorOf, onSelect, previewDisabled, moveMessage,
 }: {
   day: string
   column: number
@@ -81,9 +76,9 @@ export function DayCell({
   chipLimit: number
   rangeLanes: number
   rangeOverflow: number
+  taskRangeOverflow: number
   sourceColorOf: (sourceId: string) => string | null
   onSelect: (day: string, opener: HTMLElement) => void
-  onToggleTask: (taskId: string, newStatus: 'open' | 'completed') => void
   previewDisabled: boolean
   moveMessage?: (id: string) => string | undefined
 }) {
@@ -131,6 +126,14 @@ export function DayCell({
               +{rangeOverflow}
             </Button>
           ) : null}
+          {taskRangeOverflow > 0 ? (
+            <Button type="button" variant="ghost" size="xs" data-testid="calendar-task-range-overflow"
+              aria-label={`Xem thêm ${taskRangeOverflow} task · ${dateLabel}`}
+              onClick={event => onSelect(day,event.currentTarget)}
+              className="pointer-events-auto h-6 w-fit max-w-full self-start px-1 text-muted-foreground">
+              +{taskRangeOverflow} task
+            </Button>
+          ) : null}
           {merged.chips.map(chip => {
             if (chip.kind === 'event') {
               const event = chip.event
@@ -152,7 +155,7 @@ export function DayCell({
             const task = chip.task
             const message = moveMessage?.(task.id)
             return isDesktop ? (
-              <TaskChip key={task.id} task={task} day={day} onSelect={onSelect} onToggle={onToggleTask}
+              <TaskChip key={task.id} task={task} day={day} onSelect={onSelect}
                 previewDisabled={previewDisabled} moveMessage={message} />
             ) : (
               <Button
@@ -173,6 +176,7 @@ export function DayCell({
                   {task.is_private ? <LockKeyhole aria-label="Riêng tư" role="img" className="mr-1 inline size-3 text-primary" /> : null}
                   {task.title}
                 </span>
+                <TaskOutcomeBadge status={task.status} compact />
                 {message ? <span role="status" className="block truncate">{message}</span> : null}
               </Button>
             )

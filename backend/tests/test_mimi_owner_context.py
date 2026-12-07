@@ -2,6 +2,7 @@
 
 import hashlib
 import json
+from copy import deepcopy
 from dataclasses import FrozenInstanceError
 from datetime import UTC, datetime, timedelta
 from types import SimpleNamespace
@@ -10,6 +11,7 @@ from uuid import UUID
 import pytest
 from pydantic import SecretStr, ValidationError
 
+from app.agent.context import SourceManifest
 from app.agent.context_builder import (
     assemble_context,
     input_composition_observation,
@@ -450,6 +452,76 @@ def test_prompt_revision_helper_tracks_memory_without_changing_base_compatibilit
     )
 
 
+_PRE_R3_TASK_PROJECTION = ("id", "title", "status", "priority", "due_precision", "due_on", "due_at")
+_R3_TASK_QUERY_DESCRIPTION = (
+    "The due filters match deadlines; use Calendar reads for occupied days. "
+    "starts_on is the optional inclusive beginning of a scheduled range. "
+    "completed is Done. skipped, partial and unsatisfactory are distinct closed outcomes. "
+)
+
+
+def _pre_r3_tools(tools):
+    """Reverse only the R3 read contract changes, preserving tool order and other schemas."""
+    previous = []
+    filter_tools = {"task.query.v1", "task.aggregate.v1"}
+    projection_tools = {"task.query.v1", "task.inspect_batch.v1"}
+    for tool in tools:
+        name = tool["function"]["name"]
+        if name in filter_tools | projection_tools:
+            tool = deepcopy(tool)
+            function = tool["function"]
+            properties = function["parameters"]["properties"]
+            if name in filter_tools:
+                status = properties["filter"]["properties"]["status"]
+                assert status["enum"] == [
+                    "open",
+                    "completed",
+                    "skipped",
+                    "partial",
+                    "unsatisfactory",
+                    None,
+                ]
+                status["enum"] = ["open", "completed", None]
+            if name in projection_tools:
+                projection = properties["projection"]
+                fields = projection["items"]["enum"]
+                assert fields.count("starts_on") == fields.count("closed_at") == 1
+                assert projection["maxItems"] == len(fields)
+                prior_fields = [
+                    field for field in fields if field not in {"starts_on", "closed_at"}
+                ]
+                projection["items"]["enum"] = prior_fields
+                projection["maxItems"] = len(prior_fields)
+            if name == "task.query.v1":
+                assert function["description"].count(_R3_TASK_QUERY_DESCRIPTION) == 1
+                function["description"] = function["description"].replace(
+                    _R3_TASK_QUERY_DESCRIPTION, "", 1
+                )
+        previous.append(tool)
+    return tuple(previous)
+
+
+def _pre_b2_policy(*, collection_enabled, calendar_enabled=False):
+    from app.agent.policy import _CALENDAR_FACTS_POLICY
+
+    current = load_standard_policy(
+        collection_enabled=collection_enabled, calendar_enabled=calendar_enabled
+    )
+    text = current.text
+    if calendar_enabled:
+        assert text.endswith(_CALENDAR_FACTS_POLICY)
+        text = text.removesuffix(_CALENDAR_FACTS_POLICY)
+    if collection_enabled:
+        head, separator, tail = text.partition("\n### Undo in this Chat\n")
+        _, end, suffix = tail.partition("\n## Evidence gaps and limits")
+        assert separator and end
+        text = head + end + suffix
+    old_digest = hashlib.sha256(text.encode()).hexdigest()
+    if collection_enabled and not calendar_enabled:
+        assert old_digest == "5aebb79b0c2ad563c0ae05a08deac6f2c34f7673d538be8cb1ddee42ed4cf846"
+    return MimiPolicy(policy_id=current.policy_id, sha256=old_digest, text=text)
+
+
 @pytest.mark.parametrize(
     "collection,legacy_revision",
     [
@@ -457,18 +529,45 @@ def test_prompt_revision_helper_tracks_memory_without_changing_base_compatibilit
         (True, "099a5728365f411e7c959a14a4375d115bbd68ce9089c97051b901cee54a27cd"),
     ],
 )
-def test_no_memory_keeps_the_current_policy_prompt_epoch(collection, legacy_revision):
-    # The historical epoch is evidence, not the expected value after an approved policy change.
-    expected = context_revision(
-        settings_for(None, mimi_collection_enabled=collection), 7, CHECKPOINT_ID
-    )
-    assert (expected != legacy_revision) == collection
+def test_no_memory_keeps_the_current_policy_prompt_epoch(monkeypatch, collection, legacy_revision):
+    from app.agent import observations, policy
+    from app.agent.tools import registry
+
+    settings = settings_for(None, mimi_collection_enabled=collection)
+    current_tools_sha256 = registry.registry_hash(registry.tools_for_settings(settings))
+    signatures = []
+
+    def capture_signature(value, **kwargs):
+        signatures.append(value)
+        return json.dumps(value, **kwargs)
+
+    # Observe the revision inputs while keeping the production JSON encoding and hash.
+    monkeypatch.setattr(observations, "json", SimpleNamespace(dumps=capture_signature))
+    current = context_revision(settings, 7, CHECKPOINT_ID)
+    with monkeypatch.context() as previous:
+        previous.setattr(registry, "TOOLS", _pre_r3_tools(registry.TOOLS))
+        before_r3 = context_revision(settings, 7, CHECKPOINT_ID)
+        previous.setattr(policy, "load_standard_policy", _pre_b2_policy)
+        before_b2 = context_revision(settings, 7, CHECKPOINT_ID)
+
+    current_signature, pre_r3_signature, pre_b2_signature = signatures
+    assert before_b2 == legacy_revision
+    assert (before_r3 != legacy_revision) == collection  # Existing Chat Undo policy revision.
+    assert pre_r3_signature == {
+        **pre_b2_signature,
+        "policy_sha256": load_standard_policy(collection_enabled=collection).sha256,
+    }
+    assert current_tools_sha256 != pre_r3_signature["tool_registry_sha256"]
+    expected_signature = {**pre_r3_signature, "tool_registry_sha256": current_tools_sha256}
+    assert current_signature == expected_signature
+    assert {"system_prefix_sha256", "owner_memory"}.isdisjoint(current_signature)
+    expected = hashlib.sha256(json.dumps(expected_signature, sort_keys=True).encode()).hexdigest()
+    assert current == expected and current != before_r3
+
     for absent in (None, "", " \r\n\t"):
         selected = settings_for(absent, mimi_collection_enabled=collection)
         assert context_revision(selected, 7, CHECKPOINT_ID) == expected
-    injected_blank = settings_for(None, mimi_collection_enabled=collection).model_copy(
-        update={"mimi_owner_memory_v1": SecretStr(" \t")}
-    )
+    injected_blank = settings.model_copy(update={"mimi_owner_memory_v1": SecretStr(" \t")})
     assert context_revision(injected_blank, 7, CHECKPOINT_ID) == expected
 
 
@@ -599,6 +698,7 @@ def test_memory_off_wire_matches_current_policy_and_preserves_historical_evidenc
     monkeypatch, collection, calendar, memory
 ):
     from app.agent import context_builder, openrouter
+    from app.agent.tools import registry
     from app.agent.tools.registry import UNDO_CANDIDATE_TOOL
 
     class FrozenDateTime(datetime):
@@ -627,9 +727,15 @@ def test_memory_off_wire_matches_current_policy_and_preserves_historical_evidenc
     assert envelope.manifest.policy_sha256 == policy.sha256
     assert envelope.checkpoint == CHECKPOINT and envelope.transcript_suffix == HISTORY
     assert envelope.manifest.checkpoint_id == CHECKPOINT_ID
+    task_source = envelope.manifest.sources[0]
+    assert task_source.source_id == "task.reads.demand.v1"
+    expected_projection = (*_PRE_R3_TASK_PROJECTION[:-2], "starts_on", "due_on", "due_at")
+    assert task_source.projection == expected_projection
+    assert authority["context_manifest"]["sources"][0]["projection"] == list(expected_projection)
 
     request = build_request(messages, settings=selected, agent_contract=True)
     assert request == build_request(baseline_messages, settings=absent, agent_contract=True)
+    assert envelope.manifest.tool_registry_sha256 == registry.registry_hash(request["tools"])
     names = [tool["function"]["name"] for tool in request["tools"]]
     assert names == [
         "task.query.v1",
@@ -684,46 +790,22 @@ def test_memory_off_wire_matches_current_policy_and_preserves_historical_evidenc
     ):
         assert "system_prefix_sha256" not in dumped and "owner_memory" not in dumped
 
-    # Counterfactual projection removes the approved Chat Undo and Owner81
-    # Calendar-facts policy deltas and the Owner82 wire clock offset.
-    # Retain every historical golden byte/hash.
-    # This preserves the old oracle without claiming that the current policy is pre-B2.
-    def historical_policy(**kwargs):
-        from app.agent.policy import _CALENDAR_FACTS_POLICY
-
-        current = load_standard_policy(**kwargs)
-        text = current.text
-        if kwargs.get("calendar_enabled"):
-            assert text.endswith(_CALENDAR_FACTS_POLICY)
-            text = text.removesuffix(_CALENDAR_FACTS_POLICY)
-        if not kwargs.get("collection_enabled"):
-            return MimiPolicy(
-                policy_id=current.policy_id,
-                sha256=hashlib.sha256(text.encode()).hexdigest(),
-                text=text,
-            )
-        head, separator, tail = text.partition("\n### Undo in this Chat\n")
-        _, end, suffix = tail.partition("\n## Evidence gaps and limits")
-        assert separator and end
-        text = head + end + suffix
-        old_digest = hashlib.sha256(text.encode()).hexdigest()
-        if not kwargs.get("calendar_enabled"):
-            assert old_digest == "5aebb79b0c2ad563c0ae05a08deac6f2c34f7673d538be8cb1ddee42ed4cf846"
-        return MimiPolicy(policy_id=current.policy_id, sha256=old_digest, text=text)
-
-    def historical_tools(settings, **kwargs):
-        return tools_for_settings(settings)  # Default excludes the new Chat-only Undo tool.
+    # Apply the historical policy, tools, task source and clock before assembly
+    # so the original hashes also bind the independently serialized wire budget.
+    def historical_source(**values):
+        if values["source_id"] == "task.reads.demand.v1":
+            values["projection"] = _PRE_R3_TASK_PROJECTION
+        return SourceManifest(**values)
 
     with monkeypatch.context() as historical:
-        historical.setattr(context_builder, "vietnam_display_time", lambda instant: instant)
-        historical.setattr(context_builder, "load_standard_policy", historical_policy)
-        historical.setattr(context_builder, "tools_for_settings", historical_tools)
-        historical.setattr(openrouter, "tools_for_settings", historical_tools)
-        historical.setattr(
-            openrouter,
-            "TOOLS",
-            tuple(t for t in openrouter.TOOLS if t["function"]["name"] != UNDO_CANDIDATE_TOOL),
+        tools = _pre_r3_tools(
+            t for t in registry.TOOLS if t["function"]["name"] != UNDO_CANDIDATE_TOOL
         )
+        historical.setattr(registry, "TOOLS", tools)
+        historical.setattr(openrouter, "TOOLS", tools)
+        historical.setattr(context_builder, "vietnam_display_time", lambda instant: instant)
+        historical.setattr(context_builder, "load_standard_policy", _pre_b2_policy)
+        historical.setattr(context_builder, "SourceManifest", historical_source)
         prior, prior_messages = context_for(absent)
         prior_authority = json.loads(prior_messages[-2]["content"])
         prior_projection = input_projection_observation(prior, prior_messages, settings=absent)
