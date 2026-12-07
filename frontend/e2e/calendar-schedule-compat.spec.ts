@@ -1,5 +1,5 @@
 import type { Page } from '@playwright/test'
-import { expect, test, type FixtureTask } from './fixtures/tasks'
+import { expect, fixturePrivatePin, test, type FixtureTask } from './fixtures/tasks'
 import { canonical, hash, type Command } from '../src/outbox/protocol'
 
 const LOCK = 'microsched-outbox-flush'
@@ -124,6 +124,138 @@ test('claims only compatible legacy holds in place and preserves guarded transpo
     await expect.poll(() => supported.due_on).toBe(later)
     expect(requests.map(request => request.id)).toEqual([good.id, legacy404.id, publicAfterUnlock.id])
     expect((await rows(page)).find(row => row.id === privateHold.id)).toEqual(privateHold)
+    for (const task of tasks) expect(taskApi.count('PATCH', '/api/tasks/' + task.id)).toBe(0)
+  } finally {
+    await old.close()
+  }
+})
+
+test('private legacy schedule retries only the selected hold under the current unlock and preserves unidentified ACK', async ({ page, taskApi }) => {
+  taskApi.privateUntil = null
+  const [selected, peer, malformed] = taskApi.tasks.filter(task => !task.is_private).slice(0, 3)
+  const today = new Date(Date.now() + 7 * 3_600_000).toISOString().slice(0, 10)
+  const destination = new Date(Date.parse(today) + 86_400_000).toISOString().slice(0, 10)
+  const tasks = [selected, peer, malformed]
+  for (const task of tasks) Object.assign(task, { status: 'open', is_private: true, due_precision: 'date', due_on: today, due_at: null })
+  taskApi.tasks = tasks
+  const selectedHold = await heldSchedule(selected, 1, destination, { attempted: false, attempt: 0 })
+  const peerHold = await heldSchedule(peer, 2, destination)
+  const damaged = await heldSchedule(malformed, 3, destination, { envelope_digest: '0'.repeat(64) })
+  const patchPaths: string[] = []
+  const old = await page.context().newPage()
+
+  try {
+    await old.route('**/calendar-legacy-fixture', route => route.fulfill({ contentType: 'text/html', body: '<!doctype html><title>Legacy tab fixture</title>' }))
+    await old.goto('/calendar-legacy-fixture')
+    await page.route('**/api/calendar/**', route => route.fulfill({ json: { items: [] } }))
+    await page.route('**/api/tasks/*/schedule', async route => {
+      const path = new URL(route.request().url()).pathname
+      patchPaths.push(path)
+      const hold = [selectedHold, peerHold].find(row => path === '/api/tasks/' + row.entity + '/schedule')
+      expect(hold).toBeDefined()
+      if (!hold) return route.abort()
+      const sends = patchPaths.filter(candidate => candidate === path).length
+      expect(route.request().postData()).toBe(hold.payload)
+      expect(route.request().headers()['x-microsched-outbox-principal']).toBe(hold.principal)
+      expect(route.request().headers()['x-microsched-outbox-protocol']).toBe('1')
+      expect(await old.evaluate(lockName => navigator.locks.request(lockName, { ifAvailable: true }, lock => lock === null), LOCK)).toBe(true)
+      expect((await rows(page)).find(row => row.id === hold.id)).toMatchObject({
+        state: 'held', attempt: hold.attempt + sends, attempted: true, operation_id: hold.operation_id,
+        payload: hold.payload, requires_private: true,
+      })
+      if (hold === peerHold) {
+        if (sends === 1) return route.fulfill({ status: 404, json: { detail: 'Not Found' } })
+        return route.fallback()
+      }
+      if (sends === 1) {
+        selected.due_on = destination
+        selected.updated_at = new Date().toISOString()
+        return route.abort('failed')
+      }
+      return route.fulfill({
+        status: 409, json: { detail: 'Lịch đã ở ngày đã chọn.' },
+        headers: { 'X-MicroSched-Error-Code': 'CALENDAR_SCHEDULE_ALREADY_CURRENT' },
+      })
+    })
+    await page.goto('/')
+    await expect(page.getByTestId('private-unlock-open')).toBeVisible()
+    await page.waitForFunction(async name => (await indexedDB.databases()).some(db => db.name === name), STORE)
+    await holdInLegacyTab(old, [selectedHold, peerHold, damaged])
+    const trigger = page.getByTestId('outbox-trigger')
+    const panel = page.getByTestId('outbox-panel')
+    const retries = panel.getByTestId('outbox-private-schedule-retry')
+    await trigger.click()
+    await expect(panel.getByTestId('outbox-row')).toHaveCount(3)
+    await expect(retries).toHaveCount(0)
+    await expect(panel.getByText(selected.title)).toHaveCount(0)
+    await page.keyboard.press('Escape')
+
+    await page.getByTestId('private-unlock-open').click()
+    await page.getByTestId('private-pin-input').fill(fixturePrivatePin)
+    await page.getByTestId('private-unlock-submit').click()
+    await expect(page.getByTestId('private-lock-now')).toBeVisible()
+    await page.getByRole('tab', { name: 'Lịch', exact: true }).click()
+    await expect(page.locator(`[data-task-id="${selected.id}"]`).first()).toBeVisible()
+    await trigger.click()
+    await expect(retries).toHaveCount(2)
+    expect(await rows(page)).toEqual([selectedHold, peerHold, damaged])
+    expect(patchPaths).toEqual([])
+
+    const selectedRetry = panel.getByTestId('outbox-row').filter({ hasText: selected.title })
+      .getByTestId('outbox-private-schedule-retry')
+    const legacyLock = old.evaluate(lockName => navigator.locks.request(lockName, () => new Promise<void>(resolve => {
+      document.documentElement.dataset.legacyLocked = 'true'
+      window.addEventListener('release-legacy-lock', () => resolve(), { once: true })
+    })), LOCK)
+    await old.waitForFunction(() => document.documentElement.dataset.legacyLocked === 'true')
+    try {
+      await selectedRetry.click()
+      await expect(selectedRetry).toHaveText('Đang thử gửi…')
+      await page.getByTestId('private-lock-now').evaluate(button => (button as HTMLButtonElement).click())
+      await expect(retries).toHaveCount(0)
+      await expect(panel.getByText(selected.title)).toHaveCount(0)
+    } finally {
+      await old.evaluate(() => window.dispatchEvent(new Event('release-legacy-lock')))
+      await legacyLock
+    }
+    await expect(panel.getByText('Chưa xác minh được lượt thử gửi. Kiểm tra kết nối và quyền riêng tư rồi thử lại.')).toBeVisible()
+    expect(await rows(page)).toEqual([selectedHold, peerHold, damaged])
+    expect(patchPaths).toEqual([])
+
+    await page.keyboard.press('Escape')
+    await page.getByTestId('private-unlock-open').click()
+    await page.getByTestId('private-pin-input').fill(fixturePrivatePin)
+    await page.getByTestId('private-unlock-submit').click()
+    await expect(page.getByTestId('private-lock-now')).toBeVisible()
+    await expect(page.locator(`[data-task-id="${selected.id}"]`).first()).toBeVisible()
+    await trigger.click()
+    await selectedRetry.click()
+    await expect(panel.getByText('Chưa xác minh được lượt thử gửi. Kiểm tra kết nối và quyền riêng tư rồi thử lại.')).toBeVisible()
+    await expect.poll(() => patchPaths.length).toBe(1)
+    const afterUnknown = (await rows(page)).find(row => row.id === selectedHold.id)!
+    expect(afterUnknown).toMatchObject({ state: 'held', attempted: true, attempt: 1, payload: selectedHold.payload })
+    await page.waitForFunction(due => Date.now() >= due, afterUnknown.next_due)
+    expect(patchPaths.length).toBe(1)
+    await selectedRetry.click()
+    await expect(panel.getByText('Lịch hiện tại đã khớp. Lần gửi trước vẫn chưa được xác minh.')).toBeVisible()
+    await expect(page.getByRole('button', { name: 'Hoàn tác', exact: true })).toHaveCount(0)
+    expect(await rows(page)).toEqual([peerHold, damaged])
+    expect(patchPaths).toEqual(Array(2).fill('/api/tasks/' + selected.id + '/schedule'))
+    expect(selected.due_on).toBe(destination)
+
+    const peerRetry = panel.getByTestId('outbox-row').filter({ hasText: peer.title })
+      .getByTestId('outbox-private-schedule-retry')
+    await peerRetry.click()
+    await expect(panel.getByText('Chưa xác minh được lượt thử gửi. Kiểm tra kết nối và quyền riêng tư rồi thử lại.')).toBeVisible()
+    const afterUnsupported = (await rows(page)).find(row => row.id === peerHold.id)!
+    expect(afterUnsupported).toMatchObject({ state: 'held', attempt: peerHold.attempt + 1, payload: peerHold.payload })
+    expect(peer.due_on).toBe(today)
+    await page.waitForFunction(due => Date.now() >= due, afterUnsupported.next_due)
+    await peerRetry.click()
+    await expect.poll(() => peer.due_on).toBe(destination)
+    await expect.poll(() => rows(page)).toEqual([damaged])
+    expect(patchPaths).toEqual([selected, selected, peer, peer].map(task => '/api/tasks/' + task.id + '/schedule'))
+    await expect(page.getByRole('button', { name: 'Hoàn tác', exact: true })).toHaveCount(0)
     for (const task of tasks) expect(taskApi.count('PATCH', '/api/tasks/' + task.id)).toBe(0)
   } finally {
     await old.close()

@@ -23,6 +23,7 @@ type Lane = {
 }
 
 type Undo = { run: () => void; release: () => void }
+type PrivateDraftNotice = 'unsent' | 'uncertain'
 type Dependencies = {
   access: () => { principal: string; privateOpen: boolean }
   execute: (operation: CalendarMoveOperation, principal: string, retryUnknownAnnotation?: boolean) => Promise<CalendarMoveConfirmation>
@@ -31,7 +32,7 @@ type Dependencies = {
   refresh: (kind: CalendarMoveKind) => void
   saved: (undo?: Undo) => (() => void) | void
   unconfirmed: (awaitingOutbox: boolean) => void
-  privateDraftDropped: () => void
+  privateDraftDropped: (notice: PrivateDraftNotice) => void
   failed: (error: unknown) => void
   watch: (callback: () => void) => () => void
 }
@@ -61,7 +62,7 @@ export function createCalendarMoveQueue(dependencies: Dependencies) {
   function environmentChanged() {
     const access = dependencies.access()
     let changed = false
-    let droppedPrivateDraft = false
+    let privateNotice: PrivateDraftNotice | undefined
     for (const [id, ticket] of undoTickets) {
       if (ticket.principal !== access.principal || ticket.isPrivate && !access.privateOpen) {
         undoTickets.delete(id)
@@ -74,7 +75,11 @@ export function createCalendarMoveQueue(dependencies: Dependencies) {
         lanes.delete(id)
         changed = true
       } else if (lane.operation.isPrivate && !access.privateOpen) {
-        droppedPrivateDraft ||= Boolean(lane.queued) || (lane.phase === 'blocked' && lane.keepDraft)
+        if (lane.keepDraft && (lane.phase === 'saving' || lane.phase === 'checking' || lane.phase === 'unknown')) {
+          privateNotice = 'uncertain'
+        } else if (lane.queued || (lane.phase === 'blocked' && lane.keepDraft)) {
+          privateNotice ??= 'unsent'
+        }
         lanes.delete(id)
         changed = true
       } else if (lane.phase === 'unknown' && lane.waitForOutbox &&
@@ -83,7 +88,15 @@ export function createCalendarMoveQueue(dependencies: Dependencies) {
       }
     }
     if (changed) publish()
-    if (droppedPrivateDraft) dependencies.privateDraftDropped()
+    if (privateNotice) dependencies.privateDraftDropped(privateNotice)
+  }
+
+  function canFinish(id: string, lane: Lane): boolean {
+    if (lanes.get(id) !== lane) return false
+    const access = dependencies.access()
+    if (access.principal === lane.principal && (!lane.operation.isPrivate || access.privateOpen)) return true
+    environmentChanged()
+    return false
   }
 
   function showSaved(id: string, lane: Lane, confirmed?: CalendarMoveConfirmation) {
@@ -124,7 +137,7 @@ export function createCalendarMoveQueue(dependencies: Dependencies) {
           ? await dependencies.execute(operation, lane.principal, true)
           : await dependencies.execute(operation, lane.principal)
     } catch (error) {
-      if (lanes.get(id) !== lane) return
+      if (!canFinish(id, lane)) return
       if (error instanceof CalendarMoveUnconfirmed) {
         lane.phase = 'unknown'
         lane.waitForOutbox = error.waitForOutbox
@@ -149,13 +162,7 @@ export function createCalendarMoveQueue(dependencies: Dependencies) {
       throw error
     }
 
-    if (lanes.get(id) !== lane) return
-    const access = dependencies.access()
-    if (access.principal !== lane.principal || operation.isPrivate && !access.privateOpen) {
-      lanes.delete(id)
-      publish()
-      return
-    }
+    if (!canFinish(id, lane)) return
 
     dependencies.refresh(operation.kind)
     const writeAcknowledged = result.undoEligible && result.updatedAt !== null
@@ -230,14 +237,14 @@ export function createCalendarMoveQueue(dependencies: Dependencies) {
     try {
       updatedAt = await dependencies.reconcile(lane.operation, lane.principal)
     } catch (error) {
-      if (lanes.get(id) !== lane) return
+      if (!canFinish(id, lane)) return
       if (!lane.queued) lanes.delete(id)
       else lane.phase = 'confirm'
       publish()
       dependencies.failed(error)
       return
     }
-    if (lanes.get(id) !== lane) return
+    if (!canFinish(id, lane)) return
     if (!lane.queued) {
       lanes.delete(id)
       publish()

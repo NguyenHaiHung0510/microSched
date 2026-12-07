@@ -44,7 +44,11 @@ function queueFor(client: QueryClient) {
         ? 'Lần chuyển ngày đang chờ đồng bộ và xác minh.'
         : 'Chưa xác minh được lần chuyển ngày. Xem trạng thái tại mục trên lịch.')
     },
-    privateDraftDropped: () => { toast('Đã bỏ đích chuyển chưa gửi khi khóa riêng tư.') },
+    privateDraftDropped: notice => {
+      toast(notice === 'uncertain'
+        ? 'Chưa rõ lần chuyển đã lưu hay chưa. Kiểm tra lại sau khi mở khóa riêng tư.'
+        : 'Đã bỏ đích chuyển chưa gửi khi khóa riêng tư.')
+    },
     failed: error => { toast.error(importErrorMessage(error)) },
     watch: callback => {
       const unsubscribe = subscribe(callback)

@@ -159,8 +159,33 @@ it('purges the private in-session intent on lock and discards a late readback', 
   await vi.waitFor(() => expect(queue.status('task', 'private')).toBeUndefined())
   expect(execute).toHaveBeenCalledTimes(1)
   expect(saved).not.toHaveBeenCalled()
-  expect(privateDraftDropped.mock.calls).toEqual([[]])
+  expect(privateDraftDropped.mock.calls).toEqual([['unsent']])
   environmentChanged()
+  expect(privateDraftDropped).toHaveBeenCalledTimes(1)
+})
+
+it.each([true, false])('reports an uncertain private follow-up when the lease closes during saving (lock event: %s)', async (notify) => {
+  const { queue, execute, saved, failed, access, privateDraftDropped, environmentChanged } = setup()
+  const first = pendingConfirmation()
+  const followUp = pendingConfirmation()
+  const stamp = '2026-12-06T11:30:00Z'
+  execute.mockReturnValueOnce(first.promise).mockReturnValueOnce(followUp.promise)
+  const moving = queue.submit({ ...task('private', '06', '07'), isPrivate: true }, 'synthetic')
+  await queue.submit({ ...task('private', '07', '09'), isPrivate: true }, 'synthetic')
+  first.resolve({ updatedAt: stamp, undoEligible: true })
+  await moving
+  expect(execute).toHaveBeenCalledTimes(2)
+  expect(queue.pending()[0]).toMatchObject({ queued: false })
+
+  access.privateOpen = false
+  if (notify) environmentChanged()
+  followUp.resolve({ updatedAt: '2026-12-06T11:31:00Z', undoEligible: true })
+  await vi.waitFor(() => expect(privateDraftDropped.mock.calls).toEqual([['uncertain']]))
+  environmentChanged()
+  expect(queue.pending()).toEqual([])
+  expect(queue.hasUnsaved()).toBe(false)
+  expect(saved).not.toHaveBeenCalled()
+  expect(failed).not.toHaveBeenCalled()
   expect(privateDraftDropped).toHaveBeenCalledTimes(1)
 })
 
