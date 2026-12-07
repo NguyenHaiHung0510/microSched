@@ -16,8 +16,9 @@ function task(id: string, before: string, after: string): CalendarMoveOperation 
 
 function pendingConfirmation() {
   let resolve!: (value: CalendarMoveConfirmation) => void
-  const promise = new Promise<CalendarMoveConfirmation>(done => { resolve = done })
-  return { promise, resolve }
+  let reject!: (error: Error) => void
+  const promise = new Promise<CalendarMoveConfirmation>((done, fail) => { resolve = done; reject = fail })
+  return { promise, resolve, reject }
 }
 
 function setup() {
@@ -469,5 +470,61 @@ it.each(['task', 'annotation'] as const)('verifies whether a stale %s drag outsi
   expect(verify).toHaveBeenCalledTimes(1)
   expect(verify.mock.calls[0][0]).toMatchObject({ after: { starts_on: '2026-12-10', [end]: '2026-12-13' } })
   await expect(queue.submit(drop('2026-12-12'), 'synthetic')).rejects.toThrow(/lịch/i)
+  expect(execute).toHaveBeenCalledTimes(1)
+})
+
+it.each([
+  ['task', 'rejects'],
+  ['task', 'resolves'],
+  ['annotation', 'rejects'],
+  ['annotation', 'resolves'],
+] as const)('keeps the latest %s Undo when a superseded covered extension read %s', async (kind, settles) => {
+  const { queue, execute, verify } = setup()
+  const { end, drop, revision2 } = extensionFixture(kind)
+  const firstRange = { starts_on: '2026-12-10', [end]: '2026-12-13' }
+  const latestRange = { ...firstRange, [end]: '2026-12-16' }
+  const revision3 = { updatedAt: thirdUpdate, version: 3, undoEligible: true }
+  execute.mockResolvedValueOnce(revision2).mockResolvedValueOnce(revision3)
+  await queue.submit(drop('2026-12-10'), 'synthetic')
+  const previousRead = pendingConfirmation()
+  verify.mockReturnValueOnce(previousRead.promise)
+  const covered = queue.submit(drop('2026-12-11'), 'synthetic', { reportToOutbox: true })
+  expect(verify).toHaveBeenCalledExactlyOnceWith(expect.objectContaining({ after: expect.objectContaining(firstRange) }), 'synthetic')
+
+  await queue.submit(drop('2026-12-16'), 'synthetic', { reportToOutbox: true })
+  const result = {
+    tone: 'success', message: 'Đã chuyển ngày',
+    destination: expect.objectContaining(latestRange), undo: expect.any(Function),
+  }
+  expect(queue.notices()).toEqual([expect.objectContaining(result)])
+  if (settles === 'rejects') previousRead.reject(Error('Lượt đọc cũ thất bại.'))
+  else previousRead.resolve(revision2)
+  await covered
+
+  expect(queue.notices()).toEqual([expect.objectContaining(result)])
+  expect(execute).toHaveBeenCalledTimes(2)
+  queue.notices()[0].undo?.()
+  expect(execute.mock.calls[2][0]).toMatchObject({
+    before: latestRange, after: firstRange, expectedUpdatedAt: thirdUpdate,
+    ...(kind === 'task' ? { expectedVersion: 3 } : {}),
+  })
+})
+
+it.each(['task', 'annotation'] as const)('drops an old %s read after Private locks and reopens', async kind => {
+  const { queue, execute, verify, access, environmentChanged } = setup()
+  const { drop, revision2 } = extensionFixture(kind)
+  execute.mockResolvedValueOnce(revision2)
+  await queue.submit({ ...drop('2026-12-10'), isPrivate: true }, 'synthetic')
+  const previousRead = pendingConfirmation()
+  verify.mockReturnValueOnce(previousRead.promise)
+  const covered = queue.submit({ ...drop('2026-12-11'), isPrivate: true }, 'synthetic', { reportToOutbox: true })
+  expect(verify).toHaveBeenCalledTimes(1)
+  access.privateOpen = false
+  environmentChanged()
+  access.privateOpen = true
+  environmentChanged()
+  previousRead.reject(Error('Lượt đọc bị chặn khi khóa.'))
+  await covered
+  expect(queue.notices()).toEqual([])
   expect(execute).toHaveBeenCalledTimes(1)
 })

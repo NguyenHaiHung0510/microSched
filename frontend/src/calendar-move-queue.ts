@@ -121,13 +121,14 @@ export function createCalendarMoveQueue(dependencies: Dependencies) {
   const notices = new Map<string, Notice>()
   // Preserve the latest exact write receipts during list revalidation, with a fixed bound.
   const acknowledgedExtensions = new Map<string, AcknowledgedExtension>()
+  const coveredExtensionReads = new Map<string, AcknowledgedExtension>()
   const listeners = new Set<() => void>()
   let stopWatching: (() => void) | undefined
   let revision = 0
 
   function publish() {
     revision += 1
-    if (lanes.size || notices.size || acknowledgedExtensions.size) {
+    if (lanes.size || notices.size || acknowledgedExtensions.size || coveredExtensionReads.size) {
       stopWatching ??= dependencies.watch(environmentChanged)
     } else if (stopWatching) {
       stopWatching()
@@ -160,6 +161,10 @@ export function createCalendarMoveQueue(dependencies: Dependencies) {
     const access = dependencies.access()
     let changed = false
     let privateNotice: PrivateDraftNotice | undefined
+    for (const [id, read] of coveredExtensionReads) {
+      if (read.principal !== access.principal || privateClosed(read.operation, access))
+        changed = coveredExtensionReads.delete(id) || changed
+    }
     for (const [id, entry] of acknowledgedExtensions) {
       const knownVersion = entry.operation.kind === 'task' ? access.taskVersion?.(entry.operation.id) : undefined
       if (entry.principal !== access.principal || privateClosed(entry.operation, access) ||
@@ -324,17 +329,19 @@ export function createCalendarMoveQueue(dependencies: Dependencies) {
     const access = dependencies.access()
     if (!principal || principal !== access.principal) return
     const id = key(kind, item.id)
+    const read = coveredExtensionReads.get(id)
+    const visibilityChanged = read && read.operation.isPrivate !== item.is_private
+    if (visibilityChanged) coveredExtensionReads.delete(id)
     const observed = { updatedAt: item.updated_at ?? null, version: item.version }
     const lane = lanes.get(id)
     if (lane?.principal === principal && !privateClosed(lane.operation, access) &&
       (!lane.newestCanonical || newerRevision(kind, observed, lane.newestCanonical)))
       lane.newestCanonical = observed
     const receipt = acknowledgedExtensions.get(id)
-    if (receipt?.principal === principal &&
-      (item.is_private !== receipt.operation.isPrivate || newerRevision(kind, observed, receipt.revision))) {
-      acknowledgedExtensions.delete(id)
-      publish()
-    }
+    const invalidatedReceipt = receipt?.principal === principal &&
+      (item.is_private !== receipt.operation.isPrivate || newerRevision(kind, observed, receipt.revision))
+    if (invalidatedReceipt) acknowledgedExtensions.delete(id)
+    if (invalidatedReceipt || visibilityChanged) publish()
   }
 
   function rebaseAcknowledgedExtension(operation: CalendarMoveOperation, principal: string) {
@@ -351,21 +358,34 @@ export function createCalendarMoveQueue(dependencies: Dependencies) {
     return { operation: withRevision(rebaseCalendarExtension(operation, receipt.operation.after), receipt.revision), receipt }
   }
 
-  async function verifyCoveredExtension(id: string, receipt: AcknowledgedExtension) {
+  async function verifyCoveredExtension(
+    id: string, receipt: AcknowledgedExtension, request: CalendarMoveOperation, reportToOutbox: boolean,
+  ) {
+    // The read belongs to this drop, even if the calendar fetch removes its receipt.
+    const read = { ...receipt }
+    coveredExtensionReads.set(id, read)
+    let current: CalendarMoveRevision | undefined
     try {
-      const current = await dependencies.reconcile(receipt.operation, receipt.principal)
-      const access = dependencies.access()
-      if (acknowledgedExtensions.get(id) === receipt && access.principal === receipt.principal &&
-        !privateClosed(receipt.operation, access) &&
-        (receipt.operation.kind !== 'task' || current.version === receipt.revision.version) &&
-        sameTaskInstant(current.updatedAt, receipt.revision.updatedAt)) return
+      current = await dependencies.reconcile(receipt.operation, receipt.principal)
     } catch { /* The saved range needs a fresh read before it can explain this drop. */ }
-    if (acknowledgedExtensions.get(id) === receipt) {
-      acknowledgedExtensions.delete(id)
-      publish()
+
+    if (coveredExtensionReads.get(id) !== read) return
+    coveredExtensionReads.delete(id)
+    const access = dependencies.access()
+    if (access.principal !== receipt.principal || privateClosed(receipt.operation, access)) {
+      environmentChanged()
+      return
     }
+    const sameReceipt = acknowledgedExtensions.get(id) === receipt
+    if (sameReceipt && current &&
+      (receipt.operation.kind !== 'task' || current.version === receipt.revision.version) &&
+      sameTaskInstant(current.updatedAt, receipt.revision.updatedAt)) return
+    if (sameReceipt) acknowledgedExtensions.delete(id)
+    const error = Error('Chưa xác minh được lịch hiện tại. Kiểm tra lại mục trước khi kéo tiếp.')
+    if (reportToOutbox) reportFailure(error, receipt.principal, request)
+    else publish()
     dependencies.refresh(receipt.operation.kind)
-    throw Error('Chưa xác minh được lịch hiện tại. Kiểm tra lại mục trước khi kéo tiếp.')
+    if (!reportToOutbox) throw error
   }
 
   function extensionRange(operation: CalendarMoveOperation, principal: string) {
@@ -424,10 +444,11 @@ export function createCalendarMoveQueue(dependencies: Dependencies) {
     }
     if (active && isUndo) throw Error('Mục đang có lần chuyển khác. Mở lại mục để chọn ngày.')
     if (isSameCalendarPosition(operation)) {
-      if (receipt && !isSameCalendarPosition(request)) await verifyCoveredExtension(id, receipt)
+      if (receipt && !isSameCalendarPosition(request)) await verifyCoveredExtension(id, receipt, request, reportToOutbox)
       if (active && !operation.extension) { lanes.delete(id); publish() }
       return
     }
+    coveredExtensionReads.delete(id)
     removeNotice(id)
     const lane: Lane = { operation, principal, phase: 'saving', waitForOutbox: false, allowUndo: !isUndo, reportToOutbox,
       keepDraft: keepDraft || Boolean(active) }
@@ -530,6 +551,7 @@ export function createCalendarMoveQueue(dependencies: Dependencies) {
     const id = key('annotation', itemId)
     const lane = lanes.get(id)
     const hadNotice = notices.has(id)
+    const hadRead = coveredExtensionReads.delete(id)
     const hadReceipt = acknowledgedExtensions.delete(id)
     if (hadNotice) removeNotice(id)
     const visibilityChanged = lane && lane.operation.isPrivate !== isPrivate
@@ -545,7 +567,7 @@ export function createCalendarMoveQueue(dependencies: Dependencies) {
         message: lane.phase === 'blocked' ? message : `${message} Lần chuyển đã gửi trước đó vẫn có thể hoàn tất.`,
       })
     }
-    if (hadNotice || hadReceipt || visibilityChanged) publish()
+    if (hadNotice || hadRead || hadReceipt || visibilityChanged) publish()
   }
 
   return {
