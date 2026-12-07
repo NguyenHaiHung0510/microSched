@@ -323,15 +323,17 @@ function optionalSource(page: Page, mode: 'ok' | '503' | 'held' | 'timeout') {
 async function ackPanel(page: Page, info: import('@playwright/test').TestInfo, server: () => unknown, check: () => Promise<void>) {
   await expect.poll(() => pendingRows(page)).toBe(0)
   const panel = page.getByTestId('outbox-panel')
-  await expect(panel.getByText('Đã gửi hết', { exact: true })).toBeVisible()
+  const sent = panel.getByText('Đã gửi hết', { exact: true })
+  const reconciling = panel.getByText('Đang đối chiếu dữ liệu vừa gửi…', { exact: true })
+  await expect(sent.or(reconciling)).toHaveCount(1)
   const receipt = { server: server(), durablePending: await pendingRows(page),
-    reconcilingVisible: await panel.getByText('Đang đối chiếu dữ liệu vừa gửi…', { exact: true }).count() }
+    reconcilingVisible: await reconciling.count() }
   await info.attach('server-ack-vs-reconciliation', { body: JSON.stringify(receipt, null, 2), contentType: 'application/json' })
   await page.screenshot({ path: info.outputPath('ack-vs-reconciliation.png') })
   await check()
   await info.attach('settled-reconciliation', { body: JSON.stringify({ server: server(),
     durablePending: await pendingRows(page),
-    reconcilingVisible: await panel.getByText('Đang đối chiếu dữ liệu vừa gửi…', { exact: true }).count(),
+    reconcilingVisible: await reconciling.count(),
   }, null, 2), contentType: 'application/json' })
   await page.screenshot({ path: info.outputPath('reconciliation-settled.png') })
 }
@@ -525,7 +527,9 @@ test('B3-1 required canonical failure retains reconciliation barrier', async ({ 
     await Promise.all([deleteAck, canonicalFailure])
     expect(task.items).toHaveLength(0)
     await ackPanel(page, info, () => ({ canonicalFails, deleted: task.items.length === 0 }), async () => {
-      await expect(page.getByTestId('outbox-panel').getByText('Đang đối chiếu dữ liệu vừa gửi…', { exact: true })).toBeVisible()
+      const panel = page.getByTestId('outbox-panel')
+      await expect(panel.getByText('Đang đối chiếu dữ liệu vừa gửi…', { exact: true })).toBeVisible()
+      await expect(panel.getByText('Đã gửi hết', { exact: true })).toHaveCount(0)
     })
     await page.keyboard.press('Escape')
     await cell.getByTestId('calendar-day-number').click()

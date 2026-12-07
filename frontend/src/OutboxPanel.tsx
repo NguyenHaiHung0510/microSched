@@ -125,8 +125,7 @@ export function OutboxPanel() {
         {state.error && <p role="alert" className="text-sm text-bad">{state.error}</p>}
         {rows.length > 0 && <p role="status" className="text-sm text-muted-foreground">{state.capability}</p>}
         <div className="min-h-0 flex-1 space-y-3 overflow-y-auto">
-          {rows.length===0 && movement.pending.length===0 && movement.notices.length===0 && !state.error &&
-            <p role="status">Đã gửi hết</p>}
+          {!hasActivity && <p role="status">Đã gửi hết</p>}
           {rows.map(row => {
             const hidden=row.invalid || effectivePrivate(row)&&!unlocked(),p=hidden?{}:JSON.parse(row.payload) as Fields
             const task=row.kind.startsWith('task'),parent=known(task?'task':'tracker',row.parent)
