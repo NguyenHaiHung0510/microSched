@@ -71,6 +71,8 @@ def assemble_context(
     working_history: dict[str, Any] | None = None,
     preview_lifecycle: dict[str, Any] | None = None,
     pending_preview_content_available: bool = True,
+    command_at: datetime | None = None,
+    include_legacy_create: bool = False,
 ) -> tuple[ContextEnvelope, list[dict[str, Any]]]:
     """Return ephemeral plaintext and provider messages; callers persist only metadata."""
 
@@ -86,7 +88,9 @@ def assemble_context(
         else (policy.text, None)
     )
     prefix_sha256 = hashlib.sha256(prefix_text.encode("utf-8")).hexdigest()
-    tools = tools_for_settings(settings, include_chat_undo=True)
+    tools = tools_for_settings(
+        settings, include_chat_undo=True, include_legacy_create=include_legacy_create
+    )
     tools_sha256 = registry_hash(tools)
     source = SourceManifest(
         source_id="task.recent.standard.v1" if task_context else "task.reads.demand.v1",
@@ -163,7 +167,7 @@ def assemble_context(
     authority = AuthorityEnvelope(
         lease_id=lease.lease_id,
         reserved_task_id=reserved_task_id,
-        current_time=datetime.now(UTC),
+        current_time=command_at or lease.issued_at,
         deadline=lease.deadline,
         sensitivity="standard",
         write_mode="normal",

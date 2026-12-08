@@ -58,7 +58,7 @@ def test_c2_confirm_six_wakes_fences_old_socket_and_seeds_only_committed_scalar(
         result = confirm(rt, pending)
         assert result.is_success, result.text
         observed = receive_to(ws, "action_updated")
-        assert any(f["type"] == "interrupted" for f in observed)
+        assert any(f["type"] == "reconnecting" for f in observed[:-1])
         assert observed[-1]["receipt_id"] == result.json()["id"]
         # This event comes from the obsolete model AFTER receipt observation.
         sockets[0].emit(

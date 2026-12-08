@@ -32,6 +32,10 @@ const CAPTURE_LOST = 'Micro đã ngắt. Bạn có thể tiếp tục bằng tin
 const PLAYBACK_FAILED = 'Không phát được âm thanh. Bạn có thể tiếp tục bằng tin nhắn.'
 type Ticket = { ticket: string; run_id: string; expires_in: number; max_seconds: number }
 type VoiceOptions = { v2?: boolean; actionUpdated?: (status: VoiceActionStatus) => void }
+
+function isDurableAction(status: VoiceActionStatus | null) {
+  return status === 'preview' || status === 'applied' || status === 'undone'
+}
 export type VoiceDependencies = {
   audioContext: () => AudioContext
   microphone: () => Promise<MediaStream>
@@ -77,10 +81,11 @@ export class MimiVoiceSession {
   private playbackQueue: { data: ArrayBuffer; offset: number }[] = []
   private playbackBytes = 0
   private dropOutputUntilBoundary = false
+  private providerBoundaryAvailable = false
   private turnActive = false
   private interruptedBeforeResume = false
   private captureResetSequence = 0
-  private pendingCaptureReset: number | null = null
+  private pendingCaptureReset: { id: number; notice: string } | null = null
   private captureTimer?: ReturnType<typeof setTimeout>
   private lastCaptureAt = 0
   private micStartedMonotonic = 0
@@ -182,8 +187,10 @@ export class MimiVoiceSession {
     this.microphoneSource.connect(this.filter).connect(this.capture).connect(this.silent).connect(context.destination)
     capture.port.onmessage = event => {
       if (this.closed || this.ending || this.capture !== capture) return
-      if (this.pendingCaptureReset !== null && event.data?.captureReset === this.pendingCaptureReset) {
+      const reset = this.pendingCaptureReset
+      if (reset && event.data?.captureReset === reset.id) {
         this.pendingCaptureReset = null
+        if (!this.checkDeadline()) this.update({ phase: 'listening', notice: this.checkSavedNotice(reset.notice) })
         return
       }
       if (!(event.data instanceof ArrayBuffer)) return
@@ -192,7 +199,7 @@ export class MimiVoiceSession {
         this.lastCaptureAt = performance.now()
         if (this.checkDeadline()) return
       }
-      if (!this.ready || this.state.muted || this.state.phase === 'reconnecting' || this.pendingCaptureReset !== null) return
+      if (!this.ready || this.state.muted || this.state.phase === 'reconnecting') return
       if (event.data.byteLength !== CAPTURE_FRAME_BYTES || !this.socket ||
           this.socket.bufferedAmount + (this.options.v2 ? event.data.byteLength : 0) > SEND_BUFFER_BYTES) {
         // Truncating an arbitrary spoken command under pressure is unsafe.
@@ -308,36 +315,45 @@ export class MimiVoiceSession {
             clearTimeout(connectionTimer)
             this.timers.delete(connectionTimer)
             this.ready = true
+            this.providerBoundaryAvailable = this.options.v2 === true && message.provider_boundary === true
             this.update({ phase: 'listening', startedAt: this.state.startedAt ?? Date.now() })
             if (!this.options.v2) this.later(() => this.stop('Phiên giọng nói đã hết thời lượng. Bạn có thể bắt đầu phiên mới.'), ticket.max_seconds * 1000)
           } else if (message.type === 'interrupted') {
             this.clearPlayback()
-            if (this.state.phase !== 'reconnecting') this.update({ phase: 'listening', caption: '', actionStatus: null })
+            if (this.providerBoundaryAvailable) this.dropOutputUntilBoundary = true
+            if (this.state.phase !== 'reconnecting') this.update({ phase: 'listening', caption: '',
+              actionStatus: isDurableAction(this.state.actionStatus) ? this.state.actionStatus : null })
           } else if (message.type === 'transcript' && ['user', 'assistant'].includes(message.role) && typeof message.text === 'string' && message.text.length <= 16_384) {
-            if (this.state.phase === 'reconnecting') return
+            if (this.state.phase === 'reconnecting' || this.dropOutputUntilBoundary) return
             const userSpoke = this.options.v2 && message.role === 'user' && !!message.text.trim()
-            const nextTurn = userSpoke && !this.turnActive
+            const nextTurn = !this.turnActive && (userSpoke || (
+              this.providerBoundaryAvailable && message.role === 'assistant' && !!message.text.trim()
+            ))
             if (nextTurn) this.interruptedBeforeResume = false
             if (this.options.v2 && message.text.trim()) this.turnActive = true
             // Input fragments have no turn ID; never carry a write cue into user speech.
             this.update({ caption: message.text, captionRole: message.role,
-              ...(userSpoke ? { actionStatus: null } : {}), ...(nextTurn ? { notice: null } : {}) })
+              ...(userSpoke || nextTurn ? { actionStatus: null } : {}), ...(nextTurn ? { notice: null } : {}) })
           } else if (message.type === 'transcript_saved') {
             this.update({ caption: '' })
             this.saved()
           } else if (message.type === 'turn_complete') {
-            // Audio may still be scheduled. Only source.onended means playback ended.
+            if (this.state.phase === 'reconnecting') return
+            // Older v2 servers also send this control after app action settle.
+            if (this.options.v2 && this.dropOutputUntilBoundary && message.provider_boundary !== true) return
             this.turnActive = this.dropOutputUntilBoundary = false
-            if (this.state.phase !== 'reconnecting' && !this.playing.size && !this.playbackBytes) this.update({ phase: 'listening' })
+            // Already scheduled PCM still owns the speaking phase until it drains.
+            if (!this.playing.size && !this.playbackBytes) this.update({ phase: 'listening' })
           } else if (this.options.v2 && this.ready && message.type === 'reconnecting') {
             this.pendingCaptureReset = null
             if (this.state.phase === 'reconnecting') return
             this.interruptedBeforeResume = this.turnActive || !!this.playing.size || !!this.playbackBytes
             this.clearPlayback()
-            this.update({ phase: 'reconnecting', caption: '', actionStatus: null,
+            this.update({ phase: 'reconnecting', caption: '',
+              actionStatus: isDurableAction(this.state.actionStatus) ? this.state.actionStatus : null,
               notice: this.interruptedBeforeResume ? `Lượt vừa rồi có thể chưa hoàn tất. ${CHECK_SAVED_RESULT}` : CHECK_SAVED_RESULT })
           } else if (this.options.v2 && this.ready && message.type === 'resumed') {
-            if (this.state.phase !== 'reconnecting') return
+            if (this.state.phase !== 'reconnecting' || this.pendingCaptureReset) return
             if (!this.capture || performance.now() - this.lastCaptureAt >= CAPTURE_LOSS_MS) {
               this.fail(CAPTURE_LOST)
               return
@@ -345,19 +361,25 @@ export class MimiVoiceSession {
             this.turnActive = this.dropOutputUntilBoundary = false
             // MessagePort replies in order: frames queued before resume and
             // samples from before the worklet reset cannot become new input.
-            const reset = this.pendingCaptureReset = ++this.captureResetSequence
-            this.capture.port.postMessage({ captureReset: reset })
-            this.later(() => { if (this.pendingCaptureReset === reset) this.fail(CAPTURE_LOST) }, CAPTURE_LOSS_MS)
             const resumeNotice = message.context_retained === false ? 'Đã nối lại. Một phần ngữ cảnh trước đó có thể thiếu.'
               : this.interruptedBeforeResume ? 'Đã nối lại. Lượt trước có thể chưa hoàn tất.' : 'Đã nối lại.'
-            this.update({ phase: 'listening', actionStatus: null, notice: this.checkSavedNotice(resumeNotice) })
+            const reset = ++this.captureResetSequence
+            this.pendingCaptureReset = { id: reset, notice: resumeNotice }
+            this.capture.port.postMessage({ captureReset: reset })
+            this.later(() => { if (this.pendingCaptureReset?.id === reset) this.fail(CAPTURE_LOST) }, CAPTURE_LOSS_MS)
             this.saved(true)
           } else if (this.options.v2 && this.ready && message.type === 'action_updated' &&
             (message.status === 'preview' || message.status === 'applied' || message.status === 'undone' ||
               message.status === 'rejected' || message.status === 'needs_clarification')) {
             if (message.run_id !== undefined && message.run_id !== this.runId) throw new Error('invalid_session')
-            if (!this.ending && this.state.phase !== 'reconnecting') this.update({ actionStatus: message.status })
-            this.options.actionUpdated?.(message.status)
+            const status: VoiceActionStatus = message.status
+            if (!this.ending && (isDurableAction(status) || (
+              this.state.phase !== 'reconnecting' && !this.dropOutputUntilBoundary
+            ))) {
+              if (this.providerBoundaryAvailable) this.turnActive = true
+              this.update({ actionStatus: status })
+            }
+            this.options.actionUpdated?.(status)
           } else if (message.type === 'ended') {
             const stopped = this.options.v2 ? this.state.notice : null
             this.finish(message.reason === 'voice_stopped' ? stopped
@@ -386,7 +408,12 @@ export class MimiVoiceSession {
     if (!context || !this.ready || !data.byteLength || data.byteLength % 2 || data.byteLength > MAX_AUDIO_FRAME_BYTES) throw new Error('invalid_pcm')
     if (this.options.v2) {
       if (this.dropOutputUntilBoundary) return
+      const nextTurn = this.providerBoundaryAvailable && !this.turnActive
       this.turnActive = true
+      if (nextTurn) {
+        this.interruptedBeforeResume = false
+        if (this.state.actionStatus || this.state.notice) this.update({ actionStatus: null, notice: null })
+      }
       const scheduledBytes = Math.max(0, this.nextPlayback - context.currentTime) * OUTPUT_BYTES_PER_SECOND
       if (this.playbackQueue.length >= V2_MAX_QUEUED_FRAMES ||
           this.playbackBytes + data.byteLength + scheduledBytes > V2_PLAYBACK_BUDGET) {
@@ -394,7 +421,8 @@ export class MimiVoiceSession {
         // Do not disconnect, replay the turn, or queue its tail behind newer audio.
         this.clearPlayback()
         this.dropOutputUntilBoundary = true
-        this.update({ phase: 'listening', notice: this.checkSavedNotice('Âm thanh đến dồn dập nên không phát hết câu trả lời.') })
+        this.update({ phase: 'listening', caption: '',
+          notice: this.checkSavedNotice('Âm thanh đến dồn dập nên không phát hết câu trả lời.') })
         return
       }
       this.playbackQueue.push({ data, offset: 0 })

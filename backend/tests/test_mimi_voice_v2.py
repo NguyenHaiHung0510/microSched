@@ -8,20 +8,22 @@ from types import SimpleNamespace
 from uuid import uuid4
 
 import pytest
+from fastapi import HTTPException
 
-from app.agent import voice_bridge, voice_v2_bridge
+from app.agent import voice_bridge, voice_v2_bridge, voice_v2_intent, voice_v2_store
 from app.agent.task_collection import (
     PreparedCollection,
     PreparedEntry,
     TaskCommand,
+    freeze_collection,
     proposed_fields,
 )
 from app.agent.voice_protocol import setup
 from app.agent.voice_v2_bridge import VoiceV2Bridge
-from app.agent.voice_v2_intent import SpeechWindow, VoiceTurnBinding
+from app.agent.voice_v2_intent import SignalWindow, SpeechWindow, VoiceTurnBinding
 from app.agent.voice_v2_outcome import committed
 from app.agent.voice_v2_protocol import setup_v2
-from app.agent.voice_v2_store import VoiceContextChanged, VoiceSources
+from app.agent.voice_v2_store import VoiceContextChanged, VoiceSources, VoiceV2Store
 from app.core.settings import Settings
 
 PCM = b"\x01\x00" * 3200
@@ -100,7 +102,7 @@ class Store:
     async def transcript(self, turn, user, assistant, *, partial, sources):
         self.saved.append((turn, user, assistant, partial))
 
-    async def act(self, turn, epoch, proposals, proof, sources, is_active):
+    async def act(self, turn, epoch, proposals, proof, sources, is_active, **kwargs):
         assert is_active()
         assert isinstance(proof, VoiceTurnBinding)
         self.actions.append((turn, epoch, proposals, proof))
@@ -227,6 +229,7 @@ def test_early_live_drop_resumes_same_mic_without_audio_asr_or_actions_replay(mo
         ready = await browser.until("ready")
         await sockets[0].sent.get()  # initial setup
         assert ready["deadline"] == absolute.isoformat()
+        assert ready["provider_boundary"] is True
         for turn in range(3):
             await audio(browser, sockets[0])
             sockets[0].emit(*speech(f"Lượt {turn + 1}", base=turn * 0.2))
@@ -454,6 +457,7 @@ def test_source_backed_pcm_burst_does_not_recheck_each_envelope_after_slow_valid
         monkeypatch.setattr(store, "live_gate", slow_gate)
         bridge = VoiceV2Bridge(browser, store)
         bridge.deadline = datetime.now(UTC) + timedelta(seconds=3)
+        bridge.online = True
         bridge.authority_until = 10
         bridge.sources = VoiceSources().plus(
             "task.aggregate.v1",
@@ -541,3 +545,508 @@ def test_late_asr_is_display_only_and_cannot_grant_or_revoke_live_action(monkeyp
         assert await task == "voice_browser_disconnected"
 
     asyncio.run(scenario())
+
+
+def test_action_settle_and_generation_complete_do_not_end_provider_playback(monkeypatch):
+    async def scenario():
+        browser, store, live = Browser(), Store(), Live()
+
+        @asynccontextmanager
+        async def connect(_settings, *, run_id):
+            yield live
+
+        monkeypatch.setattr(voice_bridge, "connect_provider", connect)
+        now = datetime.now(UTC)
+        bridge = VoiceV2Bridge(browser, store)
+        task = asyncio.create_task(
+            bridge.run(setup_v2(now, store.settings), None, now + timedelta(seconds=8))
+        )
+        try:
+            await browser.until("ready")
+            await live.sent.get()
+            await audio(browser, live)
+            live.emit(*speech("Fixture request.", outputs=False), proposal("first", ["Task"]))
+            action = await browser.until("action_updated")
+            assert action["status"] == "applied" and len(store.actions) == 1
+            result = await asyncio.wait_for(live.sent.get(), timeout=2)
+            assert result["toolResponse"]["functionResponses"][0]["id"] == "first"
+
+            live.emit(
+                {
+                    "serverContent": {
+                        "inputTranscription": {"text": "Late input from the saved request."},
+                        "generationComplete": True,
+                    },
+                },
+                {"serverContent": {"turnComplete": True, "interactionStatus": "ACTIVE"}},
+                {
+                    "serverContent": {
+                        "modelTurn": {
+                            "parts": [
+                                {
+                                    "inlineData": {
+                                        "mimeType": "audio/pcm;rate=24000",
+                                        "data": "AQACAA==",
+                                    }
+                                }
+                            ],
+                        },
+                        "outputTranscription": {"text": "Result audio"},
+                        "turnComplete": True,
+                        "interactionStatus": "IDLE",
+                    }
+                },
+            )
+            frame = await asyncio.wait_for(browser.frames.get(), timeout=2)
+            assert frame == b"\x01\x00\x02\x00"
+            assert (await browser.until("transcript"))["text"] == "Result audio"
+            assert (await browser.until("turn_complete"))["provider_boundary"] is True
+            assert len(store.actions) == 1
+        finally:
+            await browser.inbound.put({"type": "websocket.disconnect"})
+            assert await task == "voice_browser_disconnected"
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("status", ["applied", "preview", "undone"])
+def test_mic_transport_failure_keeps_a_submitted_action_result(monkeypatch, status):
+    async def scenario():
+        browser = Browser()
+        commit_submitted, commit_ack, send_failed = (asyncio.Event() for _ in range(3))
+
+        class PendingStore(Store):
+            async def act(self, turn, epoch, proposals, proof, sources, is_active, **kwargs):
+                await super().act(turn, epoch, proposals, proof, sources, is_active)
+                commit_submitted.set()
+                await commit_ack.wait()
+                return committed(status)
+
+        class FirstLive(Live):
+            async def send(self, raw):
+                if commit_submitted.is_set() and "audio" in json.loads(raw).get(
+                    "realtimeInput", {}
+                ):
+                    send_failed.set()
+                    raise OSError("fixture outbound transport loss")
+                await super().send(raw)
+
+        store, first, fresh = PendingStore(), FirstLive(), Live()
+        opened = []
+
+        @asynccontextmanager
+        async def connect(_settings, *, run_id):
+            live = first if not opened else fresh
+            opened.append(live)
+            yield live
+
+        monkeypatch.setattr(voice_bridge, "connect_provider", connect)
+        now = datetime.now(UTC)
+        bridge = VoiceV2Bridge(browser, store)
+        task = asyncio.create_task(
+            bridge.run(setup_v2(now, store.settings), None, now + timedelta(seconds=8))
+        )
+        try:
+            await browser.until("ready")
+            await first.sent.get()
+            await audio(browser, first)
+            first.emit(*speech("Fixture request.", outputs=False), proposal("bound", ["Task"]))
+            await asyncio.wait_for(commit_submitted.wait(), timeout=2)
+            await browser.inbound.put({"type": "websocket.receive", "bytes": PCM})
+            await asyncio.wait_for(send_failed.wait(), timeout=2)
+            async with asyncio.timeout(2):
+                while bridge.online:
+                    await asyncio.sleep(0)
+            await browser.until("reconnecting")
+            assert not any(event["type"] == "action_updated" for event in browser.sent)
+            commit_ack.set()
+            assert (await browser.until("action_updated"))["status"] == status
+            assert not any(event["type"] == "resumed" for event in browser.sent)
+            assert not (await browser.until("resumed"))["context_retained"]
+            assert len(store.actions) == 1
+            assert not any("toolResponse" in event for event in first.frames + fresh.frames)
+            notes = [event["clientContent"] for event in fresh.frames if "clientContent" in event]
+            assert len(notes) == 1 and notes[0]["turnComplete"] is False
+            expected = "preview_required" if status == "preview" else status
+            assert f'"status":"{expected}"' in notes[0]["turns"][0]["parts"][0]["text"]
+        finally:
+            commit_ack.set()
+            await browser.inbound.put({"type": "websocket.disconnect"})
+            assert await task == "voice_browser_disconnected"
+
+    asyncio.run(scenario())
+
+
+def test_plain_okay_without_tool_has_no_action_result(monkeypatch):
+    async def scenario():
+        browser, store, live = Browser(), Store(), Live()
+
+        @asynccontextmanager
+        async def connect(_settings, *, run_id):
+            yield live
+
+        monkeypatch.setattr(voice_bridge, "connect_provider", connect)
+        now = datetime.now(UTC)
+        task = asyncio.create_task(
+            VoiceV2Bridge(browser, store).run(
+                setup_v2(now, store.settings), None, now + timedelta(seconds=8)
+            )
+        )
+        try:
+            await browser.until("ready")
+            await live.sent.get()
+            await audio(browser, live)
+            live.emit(*speech("Okay."))
+            await browser.until("turn_complete")
+            assert not store.actions
+            assert not any(event["type"] == "action_updated" for event in browser.sent)
+            assert not any("toolResponse" in frame for frame in live.frames)
+        finally:
+            await browser.inbound.put({"type": "websocket.disconnect"})
+            assert await task == "voice_browser_disconnected"
+
+    asyncio.run(scenario())
+
+
+def test_new_interruption_invalidates_an_earlier_unsent_playback_boundary(monkeypatch):
+    async def scenario():
+        response_started, release_response = asyncio.Event(), asyncio.Event()
+
+        class PendingResponse(Live):
+            async def send(self, raw):
+                if "toolResponse" in json.loads(raw):
+                    response_started.set()
+                    await release_response.wait()
+                await super().send(raw)
+
+        browser, store, live = Browser(), Store(), PendingResponse()
+
+        @asynccontextmanager
+        async def connect(_settings, *, run_id):
+            yield live
+
+        monkeypatch.setattr(voice_bridge, "connect_provider", connect)
+        now = datetime.now(UTC)
+        bridge = VoiceV2Bridge(browser, store)
+        task = asyncio.create_task(
+            bridge.run(setup_v2(now, store.settings), None, now + timedelta(seconds=8))
+        )
+        try:
+            await browser.until("ready")
+            await live.sent.get()
+            await audio(browser, live)
+            utterance = speech("Fixture request.")
+            live.emit(*utterance[:-1], proposal("action", ["Task"]), utterance[-1])
+            assert (await browser.until("action_updated"))["status"] == "applied"
+            await asyncio.wait_for(response_started.wait(), timeout=2)
+            live.emit(
+                {"serverContent": {"turnComplete": True}},
+                {"serverContent": {"outputTranscription": {"text": "Stale buffered audio"}}},
+                {"serverContent": {"interrupted": True}},
+            )
+            await browser.until("interrupted")
+            live.emit(
+                {"serverContent": {"turnComplete": True}},
+                {"serverContent": {"outputTranscription": {"text": "Another stale burst"}}},
+                {"serverContent": {"interrupted": True}},
+                {"serverContent": {"outputTranscription": {"text": "Interrupted tail"}}},
+                {"serverContent": {"turnComplete": True}},
+            )
+            async with asyncio.timeout(2):
+                while not live.events.empty():
+                    await asyncio.sleep(0)
+            release_response.set()
+            assert await asyncio.wait_for(browser.frames.get(), timeout=2) == {
+                "type": "turn_complete",
+                "interrupted": True,
+                "provider_boundary": True,
+            }
+            await browser.until("reconnecting")
+            assert len([event for event in browser.sent if event["type"] == "turn_complete"]) == 1
+            assert not any(
+                event.get("text")
+                in {"Stale buffered audio", "Another stale burst", "Interrupted tail"}
+                for event in browser.sent
+            )
+            assert len(store.actions) == 1
+        finally:
+            release_response.set()
+            await browser.inbound.put({"type": "websocket.disconnect"})
+            assert await task == "voice_browser_disconnected"
+
+    asyncio.run(scenario())
+
+
+def test_voice_command_time_follows_each_accepted_speech_turn_and_resets_on_new_epoch(monkeypatch):
+    async def scenario():
+        first_start = datetime(2091, 4, 3, 16, 59, 59, tzinfo=UTC)
+        clock = [first_start]
+
+        class FixtureClock(datetime):
+            @classmethod
+            def now(cls, tz):
+                assert tz is UTC
+                return clock[0]
+
+        class RecordingStore(Store):
+            async def act(self, turn, epoch, proposals, proof, sources, is_active, **kwargs):
+                command_times.append((epoch, kwargs.get("command_at")))
+                return await super().act(turn, epoch, proposals, proof, sources, is_active)
+
+        browser, store = Browser(), RecordingStore()
+        first, fresh = Live(), Live()
+        opened, command_times = [], []
+
+        @asynccontextmanager
+        async def connect(_settings, *, run_id):
+            socket = first if not opened else fresh
+            opened.append(socket)
+            yield socket
+
+        monkeypatch.setattr(voice_bridge, "connect_provider", connect)
+        monkeypatch.setattr(voice_v2_bridge, "datetime", FixtureClock)
+        bridge = VoiceV2Bridge(browser, store)
+        task = asyncio.create_task(
+            bridge.run(
+                setup_v2(first_start, store.settings),
+                None,
+                first_start + timedelta(hours=1),
+            )
+        )
+
+        async def action(socket, identity, *, base, at):
+            clock[0] = at
+            await audio(browser, socket)
+            start, end, caption, terminal = speech("Fixture request.", base=base)
+            socket.emit(start, end, caption)
+            await browser.until("transcript")
+            clock[0] += timedelta(seconds=2)  # The first action crosses Vietnam midnight.
+            socket.emit(proposal(identity, ["Task"]), terminal)
+            assert (await browser.until("action_updated"))["status"] == "applied"
+            await browser.until("turn_complete")
+            await socket.sent.get()
+
+        try:
+            await browser.until("ready")
+            await first.sent.get()
+            await action(first, "one", base=0.0, at=first_start)
+            assert command_times == [(1, first_start)]
+            second_start = first_start + timedelta(seconds=10)
+            await action(first, "two", base=0.2, at=second_start)
+            assert command_times[-1] == (1, second_start)
+
+            # An unfinished turn cannot supply the new socket's clock.
+            clock[0] += timedelta(seconds=10)
+            await audio(browser, first)
+            start, _, caption = speech("Interrupted request.", base=0.4, outputs=False)
+            first.emit(start, caption)
+            await browser.until("transcript")
+            first.emit({"goAway": {}})
+            assert not (await browser.until("resumed"))["context_retained"]
+            assert bridge.command_at is None
+            await fresh.sent.get()
+            third_start = first_start + timedelta(seconds=60)
+            await action(fresh, "three", base=0.0, at=third_start)
+            assert command_times == [(1, first_start), (1, second_start), (2, third_start)]
+        finally:
+            await browser.inbound.put({"type": "websocket.disconnect"})
+            assert await task == "voice_browser_disconnected"
+
+    asyncio.run(scenario())
+
+
+@pytest.fixture
+def no_existing_collection_targets(monkeypatch):
+    async def empty_state(_db, ids):
+        assert not ids
+        return {}
+
+    monkeypatch.setattr("app.agent.task_collection.locked_state", empty_state)
+
+
+@pytest.mark.parametrize(
+    "mode", ["ordinary", "delayed_vad", "blocked_output", "held_mic", "late_signal"]
+)
+def test_pcm_clock_freezes_the_vietnam_date_across_delayed_vad(
+    monkeypatch, mode, no_existing_collection_targets
+):
+    async def scenario():
+        before = datetime(2026, 11, 26, 16, 59, 59, 900000, tzinfo=UTC)
+        after = before + timedelta(milliseconds=200)
+        clock = [before]
+        observed = []
+        blocked, release = asyncio.Event(), asyncio.Event()
+
+        class FixtureClock(datetime):
+            @classmethod
+            def now(cls, tz):
+                assert tz is UTC
+                return clock[0]
+
+        class HeldBrowser(Browser):
+            async def send_bytes(self, value):
+                blocked.set()
+                await release.wait()
+                await super().send_bytes(value)
+
+        class FreezingStore(Store):
+            async def act(self, turn, epoch, proposals, proof, sources, is_active, *, command_at):
+                _, candidate = voice_v2_store.voice_candidate(proposals, collection_enabled=True)
+                plan = await freeze_collection(
+                    None, candidate, covered_versions={}, command_at=command_at, now=clock[0]
+                )
+                observed.append((command_at, plan.entries[0].after["fields"]["due_on"]))
+                return await super().act(turn, epoch, proposals, proof, sources, is_active)
+
+        browser, live, store = HeldBrowser(), Live(), FreezingStore()
+
+        @asynccontextmanager
+        async def connect(_settings, *, run_id):
+            yield live
+
+        monkeypatch.setattr(voice_bridge, "connect_provider", connect)
+        monkeypatch.setattr(voice_v2_bridge, "datetime", FixtureClock)
+        bridge = VoiceV2Bridge(browser, store)
+        task = asyncio.create_task(
+            bridge.run(setup_v2(before, store.settings), None, before + timedelta(minutes=5))
+        )
+        try:
+            await browser.until("ready")
+            await live.sent.get()
+            base = 0.0
+            if mode == "blocked_output":
+                # Hold the outgoing audio of a distinct earlier turn at the browser.
+                await audio(browser, live)
+                live.emit(
+                    *speech("Earlier request.", outputs=False),
+                    {
+                        "serverContent": {
+                            "modelTurn": {
+                                "parts": [
+                                    {
+                                        "inlineData": {
+                                            "mimeType": "audio/pcm;rate=24000",
+                                            "data": "AQA=",
+                                        }
+                                    }
+                                ]
+                            },
+                            "turnComplete": True,
+                        }
+                    },
+                )
+                await asyncio.wait_for(blocked.wait(), timeout=2)
+                base = 0.2
+
+            if mode == "held_mic":
+                # Observe PCM at browser receive before its provider send can complete.
+                async with bridge.provider_lock:
+                    await browser.inbound.put({"type": "websocket.receive", "bytes": PCM})
+                    async with asyncio.timeout(2):
+                        while bridge.input_bytes < len(PCM):
+                            await asyncio.sleep(0)
+                    clock[0] = after
+                frame = await asyncio.wait_for(live.sent.get(), timeout=2)
+                assert "audio" in frame["realtimeInput"]
+            elif mode == "late_signal":
+                # A VAD start in leading silence cannot date the later audible frame.
+                await audio(browser, live, bytes(len(PCM) // 2))
+                clock[0] = after
+                await audio(browser, live, PCM[: len(PCM) // 2])
+            else:
+                await audio(browser, live)
+
+            start, end, caption, terminal = speech("Fixture task request.", base=base)
+            if mode == "delayed_vad":
+                clock[0] = after
+            live.emit(start, end, caption, proposal("clock-test", ["Fixture task"]), terminal)
+            if mode == "blocked_output":
+                clock[0] = after
+                release.set()
+            assert (await browser.until("action_updated"))["status"] == "applied"
+            expected = (after, "2026-11-27") if mode == "late_signal" else (before, "2026-11-26")
+            assert observed == [expected]
+            assert len(store.actions) == 1
+        finally:
+            release.set()
+            await browser.inbound.put({"type": "websocket.disconnect"})
+            assert await task == "voice_browser_disconnected"
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("explicit_schedule", [False, True], ids=["default-date", "absolute-date"])
+def test_store_does_not_infer_a_command_date_from_the_settle_clock(
+    monkeypatch, explicit_schedule, no_existing_collection_targets
+):
+    async def scenario():
+        settled = datetime(2026, 11, 26, 17, 0, 0, 100000, tzinfo=UTC)
+        frozen_dates = []
+
+        class StoreSession:
+            async def execute(self, _query):
+                pass
+
+            async def scalar(self, _query):
+                return None
+
+            async def scalars(self, _query):
+                return SimpleNamespace(all=lambda: [settled])
+
+        @asynccontextmanager
+        async def factory():
+            yield StoreSession()
+
+        store = VoiceV2Store(
+            factory, Settings(mimi_collection_enabled=True), None, uuid4(), uuid4()
+        )
+        prepare = store._prepare
+
+        async def boundary(_db):
+            return (
+                SimpleNamespace(id=store.conversation_id, dek_wrapped=b"fixture"),
+                SimpleNamespace(id=store.run_id, execution_lease={"last_turn": 1}),
+            )
+
+        async def freeze_then_stop(*args, **kwargs):
+            _, plan = await prepare(*args, **kwargs)
+            frozen_dates.append(plan.entries[0].after["fields"]["due_on"])
+            raise HTTPException(409, "fixture_stop_before_commit")
+
+        monkeypatch.setattr(store, "boundary", boundary)
+        monkeypatch.setattr(store, "_prepare", freeze_then_stop)
+        monkeypatch.setattr(voice_v2_store.crypto, "unwrap_dek", lambda _: b"fixture")
+        fields = {"title": "Fixture task"}
+        if explicit_schedule:
+            fields.update(due_precision="date", due_on="2026-11-29", due_at=None)
+        calls = (
+            ("task.collection_candidate.v1", {"entries": [{"action": "create", "fields": fields}]}),
+        )
+        binding = VoiceTurnBinding(1, 1, ("fixture-tool",), 10, 150)
+        outcome = await store.act(1, 1, calls, binding, VoiceSources(), lambda: True)
+        if explicit_schedule:
+            assert frozen_dates == ["2026-11-29"] and outcome.reason == "voice_plan_rejected"
+        else:
+            assert not frozen_dates
+            assert (
+                outcome.status == "needs_clarification" and outcome.subreason == "activity_timing"
+            )
+
+    asyncio.run(scenario())
+
+
+@pytest.mark.parametrize("limit", ["samples", "frames"])
+def test_speech_timestamp_window_does_not_guess_from_a_retained_suffix(monkeypatch, limit):
+    monkeypatch.setattr(voice_v2_intent, "SIGNAL_WINDOW_SAMPLES", 4 if limit == "samples" else 8)
+    monkeypatch.setattr(voice_v2_intent, "MAX_OBSERVED_FRAMES", 4 if limit == "samples" else 2)
+    before = datetime(2026, 11, 26, 16, 59, 59, tzinfo=UTC)
+    after = before + timedelta(seconds=10)
+    window = SignalWindow(16_000)  # An offset timeline carried across a native resume.
+    assert window.first_signal_observed_at(15_999, 16_000) is None
+    window.record(b"\x01\x00" * 2, before)
+    window.record(b"\x00\x00" * 2, before)
+    window.record(b"\x00\x00\x01\x00", after)
+    assert window.contains(16_000, 16_006)
+    assert window.first_signal_observed_at(16_000, 16_006) is None
+    assert window.first_signal_observed_at(16_002, 16_006) == after
+    assert window.first_signal_observed_at(16_002, 16_005) is None

@@ -235,11 +235,30 @@ server snapshot; receipt absence or a transport error remains UNKNOWN/no replay.
 
 ## Create repair and historical state
 
-Create advertisement requires `fields.title`; edit omission still preserves fields.
-Scheduling requires the complete triad, with civil dates distinct from timezone-aware
-instants. Independent creates with supplied facts need no selection/read. The policy
-checks item count and each corresponding date; general natural-language completeness
-still requires actual-model acceptance, not a schema-validity claim.
+With collection enabled, Chat and Voice use `task.collection_candidate.v1` for one
+or many new Tasks. An independent create needs only `fields.title` and no read or
+selection. Use `fields.due_on` for an explicit civil date or `fields.due_at` for an
+exact time with an offset. The server fills the Asia/Ho_Chi_Minh command date when
+the schedule is omitted or the caller sends the legacy `none` triad. Chat binds
+the original user turn, including on continuation. Voice supplies the current
+activity clock through its turn binding. The frozen operation records the chosen
+schedule before confirmation. For an explicit request to record already-done
+work, the candidate can set `fields.status=completed` in the same create.
+
+On edit, omission preserves the schedule. A change or clear uses the full
+`due_precision/due_on/due_at` triad. The existing historical operation reader
+revalidates its stored plan, including legacy undated Tasks. Confirm executes that
+stored plan. Undo compensates an exact receipt. The app Task API keeps its
+existing DTO and schedule rules.
+
+`task.query.v1` uses the server's update order in both model declarations. Old
+requests with the supported sort value and their continuations remain valid.
+For a named reference without a proven ID, start about 7 days before and 14
+after its referenced or command date. Broaden or clear both due bounds when
+needed to locate older or undated records. For a known active ID, refresh it
+with `task.inspect_batch.v1`. Distinct plausible matches call for clarification.
+Every existing-target proposal binds fresh read receipts to an exact selection
+and rechecks current versions at freeze and execution.
 
 Known shape/calendar errors return bounded allowlisted wire paths after the existing
 durable known-cost accounting gate. A repeated unresolved issue signature after

@@ -151,12 +151,11 @@ def test_semantic_chat_undo_is_native_manual_and_inside_chat_workflow_only():
 def test_undo_policy_retains_preceding_checkpoint_history_with_and_without_calendar():
     from app.agent.policy import checkpoint_policy_compatible
 
-    for calendar in (False, True):
+    for calendar, prior in (
+        (False, "5aebb79b0c2ad563c0ae05a08deac6f2c34f7673d538be8cb1ddee42ed4cf846"),
+        (True, "4e36aee3658e1bf42d7ca5dd7c9005f17d3b03481163366c176c287206592c02"),
+    ):
         current = load_standard_policy(collection_enabled=True, calendar_enabled=calendar)
-        head, separator, tail = current.text.partition("\n### Undo in this Chat\n")
-        _, end, suffix = tail.partition("\n## Evidence gaps and limits")
-        assert separator and end
-        prior = hashlib.sha256((head + end + suffix).encode()).hexdigest()
         assert current.sha256 != prior
         assert checkpoint_policy_compatible(prior, collection_enabled=True)
 

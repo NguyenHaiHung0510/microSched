@@ -4,6 +4,7 @@ import asyncio
 import copy
 import json
 from contextlib import asynccontextmanager
+from datetime import UTC, date, datetime
 from types import SimpleNamespace
 from uuid import UUID, uuid4
 
@@ -14,7 +15,7 @@ from langgraph.checkpoint.postgres.aio import AsyncPostgresSaver
 from sqlalchemy import func, select
 from sqlalchemy.ext.asyncio import async_sessionmaker, create_async_engine
 from test_mimi_collection_service_pg import auth, cleanup, local_contract  # noqa: F401
-from test_mimi_owner296 import assert_collection_wire_schema, call, collection, single
+from test_mimi_owner296 import assert_collection_wire_schema, call, collection
 from test_mimi_owner296_sdk import response
 
 from app.agent import langgraph_runner, openai_sdk, service
@@ -22,11 +23,11 @@ from app.agent.models import (
     MimiChangeSet,
     MimiConversation,
     MimiExecutionReceipt,
+    MimiMessage,
     MimiProviderCall,
     MimiRun,
 )
-from app.agent.task_collection import COLLECTION_CANDIDATE_TOOL
-from app.agent.tools.registry import CREATE_CANDIDATE_TOOL
+from app.agent.task_collection import COLLECTION_CANDIDATE_TOOL, PreparedCollection
 from app.core.database_urls import async_postgres_url
 from app.core.qa_event_loop import selector_loop_factory
 from app.core.settings import get_settings
@@ -93,16 +94,6 @@ async def runtime(pg_dsn, monkeypatch, *, streaming=False):
         state.wires.append(wire)
         assert_collection_wire_schema(wire)
         native = copy.deepcopy(state.queue.pop(0))
-        for item in native:
-            if item["function"]["name"] == CREATE_CANDIDATE_TOOL:
-                authority = next(
-                    json.loads(m["content"])["authority_envelope"]
-                    for m in wire["messages"]
-                    if m["role"] == "system" and "authority_envelope" in m["content"]
-                )
-                args = json.loads(item["function"]["arguments"])
-                args["task"]["id"] = authority["reserved_task_id"]
-                item["function"]["arguments"] = json.dumps(args)
         if state.after_response:
             await state.after_response(state)
         return response(wire, native, sequence=len(state.wires), cost=state.cost)
@@ -176,50 +167,120 @@ async def decide(rt, change, decision, key):
         return result
 
 
-@pytest.mark.parametrize("count,streaming", [(0, False), (2, False), (4, True)])
+@pytest.mark.parametrize("count,streaming", [(1, False), (2, False), (4, True)])
 def test_native_create_complete_preview_zero_effects_then_one_atomic_confirm(
     pg_dsn, monkeypatch, count, streaming
 ):
     async def scenario():
         async with runtime(pg_dsn, monkeypatch, streaming=streaming) as rt:
             before = await counts(rt)
-            rt.queue = [
-                [call(CREATE_CANDIDATE_TOOL, single())]
-                if count == 0
-                else [call(COLLECTION_CANDIDATE_TOOL, collection(count))]
-            ]
+            rt.queue = [[call(COLLECTION_CANDIDATE_TOOL, collection(count))]]
             view = await send(rt)
             assert view["runs"][-1]["state"] == "waiting_confirmation", view["runs"][-1]
             assert await counts(rt) == before and len(rt.wires) == 1
             change = view["change_sets"][-1]
-            if count:
-                entries = change["operation"]["args"]["entries"]
-                rt.ids = [UUID(e["id"]) for e in entries]
-                assert len(entries) == count
-                assert [e["after"]["fields"]["title"] for e in entries] == [
-                    f"Synthetic R1 {i}" for i in range(count)
-                ]
-                assert all(
-                    e["after"]["fields"]["body_md"] == f"Nội dung {i}"
-                    and e["after"]["fields"]["due_on"] == "2026-11-02"
-                    and e["after"]["children"][0]["content"] == f"Bước {i}"
-                    for i, e in enumerate(entries)
-                )
+            entries = change["operation"]["args"]["entries"]
+            rt.ids = [UUID(e["id"]) for e in entries]
+            assert len(entries) == count
+            assert [e["after"]["fields"]["title"] for e in entries] == [
+                f"Synthetic R1 {i}" for i in range(count)
+            ]
+            assert all(
+                e["after"]["fields"]["body_md"] == f"Nội dung {i}"
+                and e["after"]["fields"]["due_on"] == "2026-11-02"
+                and e["after"]["children"][0]["content"] == f"Bước {i}"
+                for i, e in enumerate(entries)
+            )
             result = await decide(rt, change, "confirm", "synthetic-r1-once")
-            if not count:
-                rt.ids = [UUID(str(result["result"]["task_id"]))]
-            assert await counts(rt) == (before[0] + (count or 1), before[1] + 1)
+            assert await counts(rt) == (before[0] + count, before[1] + 1)
             again = await decide(rt, change, "confirm", "synthetic-r1-once")
             assert again["id"] == result["id"] and len(rt.wires) == 1
             async with rt.maker() as db:
                 reloaded = await service.conversation_view(db, rt.actor, rt.cid)
                 assert len(reloaded["receipts"]) == 1
-                if count:
-                    children = (
-                        await db.scalars(select(TaskItem).where(TaskItem.task_id.in_(rt.ids)))
-                    ).all()
-                    assert len(children) == count
-            assert await counts(rt) == (before[0] + (count or 1), before[1] + 1)
+                children = (
+                    await db.scalars(select(TaskItem).where(TaskItem.task_id.in_(rt.ids)))
+                ).all()
+                assert len(children) == count
+            assert await counts(rt) == (before[0] + count, before[1] + 1)
+
+    asyncio.run(scenario(), loop_factory=selector_loop_factory)
+
+
+def test_chat_freezes_command_day_before_midnight_and_confirms_after_it(pg_dsn, monkeypatch):
+    command_at = datetime(2026, 11, 26, 16, 59, tzinfo=UTC)
+    after_midnight = datetime(2026, 11, 26, 17, 0, tzinfo=UTC)
+
+    async def scenario():
+        async with runtime(pg_dsn, monkeypatch) as rt:
+
+            class CommandClock(datetime):
+                @classmethod
+                def now(cls, tz=None):
+                    return clock.astimezone(tz) if tz else clock.replace(tzinfo=None)
+
+            clock = command_at
+            monkeypatch.setattr(service, "datetime", CommandClock)
+            monkeypatch.setattr(langgraph_runner, "datetime", CommandClock)
+
+            async def cross_midnight(state):
+                nonlocal clock
+                wire = state.wires[-1]
+                authority = next(
+                    json.loads(message["content"])["authority_envelope"]
+                    for message in wire["messages"]
+                    if "authority_envelope" in message["content"]
+                )
+                assert authority["current_time"] == "2026-11-26T23:59:00+07:00"
+                clock = after_midnight
+
+            rt.after_response = cross_midnight
+            rt.queue = [
+                [
+                    call(
+                        COLLECTION_CANDIDATE_TOOL,
+                        {
+                            "entries": [
+                                {
+                                    "action": "create",
+                                    "fields": {"title": "Routine before midnight"},
+                                },
+                                {
+                                    "action": "create",
+                                    "fields": {
+                                        "title": "Already completed before midnight",
+                                        "status": "completed",
+                                        "due_precision": "none",
+                                        "due_on": None,
+                                        "due_at": None,
+                                    },
+                                },
+                            ]
+                        },
+                    )
+                ]
+            ]
+            before = await counts(rt)
+            view = await send(rt)
+            assert view["runs"][-1]["state"] == "waiting_confirmation", view["runs"][-1]
+            assert await counts(rt) == before
+            change = view["change_sets"][-1]
+            plan = PreparedCollection.model_validate(change["operation"]["args"])
+            assert all(e.after["fields"]["due_on"] == "2026-11-26" for e in plan.entries)
+            receipt = await decide(rt, change, "confirm", "synthetic-command-midnight")
+            assert receipt["result"]["count"] == 2
+            assert await counts(rt) == (before[0] + 2, before[1] + 1)
+            async with rt.maker() as db:
+                message = await db.scalar(
+                    select(MimiMessage).where(
+                        MimiMessage.conversation_id == rt.cid, MimiMessage.role == "user"
+                    )
+                )
+                assert message.created_at == command_at
+                opened, completed = [await db.get(Task, entry.id) for entry in plan.entries]
+                assert opened.due_on == completed.due_on == date(2026, 11, 26)
+                assert opened.status == "open" and opened.completed_at is None
+                assert completed.status == "completed" and completed.completed_at is not None
 
     asyncio.run(scenario(), loop_factory=selector_loop_factory)
 

@@ -1,5 +1,6 @@
 """Create-content request wiring and materialization; no model compliance claim."""
 
+import asyncio
 import copy
 import json
 from datetime import UTC, datetime
@@ -18,10 +19,81 @@ from app.agent.task_collection import (
     COLLECTION_CANDIDATE_TOOL,
     CollectionCandidate,
     TaskCommand,
+    freeze_collection,
     proposed_children,
     proposed_fields,
 )
 from app.agent.tools.registry import CREATE_CANDIDATE_TOOL
+from app.agent.voice_v2_protocol import setup_v2
+
+
+def test_task_followup_advertises_same_sortless_query_and_collection_in_chat_and_voice():
+    settings = _settings(mimi_collection_enabled=True)
+    chat = {
+        tool["function"]["name"]: tool["function"]["parameters"]
+        for tool in build_request([], settings, agent_contract=True)["tools"]
+    }
+    voice = {
+        tool["name"]: tool["parametersJsonSchema"]
+        for tool in setup_v2(datetime.now(UTC), settings)["setup"]["tools"][0][
+            "functionDeclarations"
+        ]
+    }
+    assert chat["task.query.v1"] == voice["task_query_v1"]
+    assert "sort" not in chat["task.query.v1"]["properties"]
+    assert "sort" not in chat["task.query.v1"]["required"]
+    assert chat[COLLECTION_CANDIDATE_TOOL] == voice["task_collection_candidate_v1"]
+    assert CREATE_CANDIDATE_TOOL not in chat and "task_create_candidate_v2" not in voice
+
+
+def test_task_followup_create_uses_command_date_and_keeps_explicit_schedules(monkeypatch):
+    async def no_existing_targets(db, ids):
+        assert not ids
+        return {}
+
+    monkeypatch.setattr("app.agent.task_collection.locked_state", no_existing_targets)
+    command_at = datetime(2026, 11, 26, 16, 59, tzinfo=UTC)
+    after_midnight = datetime(2026, 11, 26, 17, 0, tzinfo=UTC)
+    wire = {
+        "entries": [
+            {"action": "create", "fields": {"title": "Routine"}},
+            {
+                "action": "create",
+                "fields": {"title": "Already recorded", "status": "completed"},
+            },
+            {"action": "create", "fields": {"title": "Civil", "due_on": "2026-11-28"}},
+            {
+                "action": "create",
+                "fields": {"title": "Exact", "due_at": "2026-11-28T09:30:00+05:30"},
+            },
+            {
+                "action": "create",
+                "fields": {
+                    "title": "Old wire",
+                    "due_precision": "none",
+                    "due_on": None,
+                    "due_at": None,
+                },
+            },
+        ]
+    }
+    terminal = parse_agent_completion(payload([call(COLLECTION_CANDIDATE_TOOL, wire)])).outcome
+    candidate = CollectionCandidate.model_validate(terminal.arguments)
+    plan = asyncio.run(
+        freeze_collection(
+            None, candidate, covered_versions={}, command_at=command_at, now=after_midnight
+        )
+    )
+    fields = [entry.after["fields"] for entry in plan.entries]
+    assert (fields[0]["due_precision"], fields[0]["due_on"], fields[0]["status"]) == (
+        "date",
+        "2026-11-26",
+        "open",
+    )
+    assert (fields[1]["due_on"], fields[1]["status"]) == ("2026-11-26", "completed")
+    assert fields[2]["due_on"] == "2026-11-28"
+    assert fields[3]["due_at"] == "2026-11-28T09:30:00+05:30"
+    assert fields[4]["due_precision"] == "date" and fields[4]["due_on"] == "2026-11-26"
 
 
 @pytest.mark.parametrize("revision", [False, True])
@@ -40,9 +112,9 @@ def test_create_content_guidance_reaches_actual_request_without_removing_optiona
     assert envelope.manifest.policy_sha256 == policy.sha256
     system = request["messages"][0]["content"]
     assert "For title/date-only collection creates, omit fields.body_md and children" in system
-    assert "For task.create_candidate.v2, include every required task field" in system
-    assert "body_md=null and items=[]" in system
-    assert "For title/date-only creates, omit body_md and children" not in system
+    assert "fields.title is the only required user fact" in system
+    assert "server assigns the Asia/Ho_Chi_Minh command date" in system
+    assert "set fields.status=completed in that same create" in system
     assert "explicitly requested for generation" in system
     assert "copied from an eligible STANDARD source" in system
     assert "preserve existing content unless the user requests a change" in system
@@ -69,8 +141,8 @@ def test_create_content_guidance_reaches_actual_request_without_removing_optiona
 
 
 @pytest.mark.parametrize("rich", [False, True])
-def test_single_create_required_shape_keeps_empty_or_requested_rich_content(rich):
-    settings = _settings(mimi_collection_enabled=True)
+def test_legacy_single_create_revision_keeps_empty_or_requested_rich_content(rich):
+    settings = _settings(mimi_collection_enabled=True, mimi_revision_collection=False)
     envelope, _ = _context(settings=settings)
     reserved = uuid7()
     envelope = envelope.model_copy(
@@ -81,7 +153,12 @@ def test_single_create_required_shape_keeps_empty_or_requested_rich_content(rich
             else "Tạo Task mẫu.",
         }
     )
-    request = build_request(serialize_openrouter_messages(envelope), settings, agent_contract=True)
+    request = build_request(
+        serialize_openrouter_messages(envelope),
+        settings,
+        agent_contract=True,
+        force_task_tool=True,
+    )
     tool = next(
         t["function"] for t in request["tools"] if t["function"]["name"] == CREATE_CANDIDATE_TOOL
     )
@@ -111,7 +188,7 @@ def test_single_create_required_shape_keeps_empty_or_requested_rich_content(rich
     assert "body_md=null and items=[]" in tool["description"]
     assert "reserved_task_id" in tool["description"]
     assert (
-        "For task.create_candidate.v2, include every required task field"
+        "historical single-create tool to revise its old preview"
         in (request["messages"][0]["content"])
     )
 

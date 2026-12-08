@@ -224,6 +224,7 @@ def test_prior_missing_caption_does_not_disable_a_fresh_structured_turn(v2_runti
         {"serverContent": {"inputTranscription": {"text": "Unlabelled caption."}}},
         proposal("fresh-proposal", [name]),
         {"voiceActivity": {"type": "ACTIVITY_END", "audioOffset": "0.350s"}},
+        {"serverContent": {"turnComplete": True}},
     ]
     cid, issued, sockets = reconnect_script(rt, monkeypatch, prior, current)
     with rt.client.websocket_connect(
@@ -261,6 +262,7 @@ def test_repeated_or_late_caption_cannot_remove_current_activity_authority(
         {"serverContent": {"inputTranscription": {"text": command}}},
         proposal("new-ordinary", targets),
         {"voiceActivity": {"type": "ACTIVITY_END", "audioOffset": "0.350s"}},
+        {"serverContent": {"turnComplete": True}},
     ]
     if prior == "late_before_new_vad":
         # New B PCM already exists; absence of B VAD cannot settle A.

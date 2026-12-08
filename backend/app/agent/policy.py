@@ -53,7 +53,7 @@ def load_standard_policy(
         calendar_enabled = settings.mimi_calendar_read_enabled
     path = _POLICY_PATH.with_name("mimi-standard-v3.md") if collection_enabled else _POLICY_PATH
     expected_sha256 = (
-        "a4bab324b834676c4bbb632fa4b328a0f8d7d1f39a2f76f04794e324d0f96529"
+        "0bc7a310816c2be8d327493bbea231ada458045d1fa47996fa6104fd1382cc8f"
         if collection_enabled
         else POLICY_SHA256
     )
@@ -102,6 +102,10 @@ def checkpoint_policy_compatible(value: str, *, collection_enabled: bool) -> boo
             # Exact pre-Undo collection projection with the eafbbd4 Calendar facts overlay.
             # Same saved-data and checkpoint semantics as its pre-facts predecessor above.
             "4e36aee3658e1bf42d7ca5dd7c9005f17d3b03481163366c176c287206592c02",
+            # Task follow-up changes proposal guidance. Existing summary
+            # data and its privacy/source eligibility checks are unchanged.
+            "a4bab324b834676c4bbb632fa4b328a0f8d7d1f39a2f76f04794e324d0f96529",
+            "a15dff2bf431d947a8529d43597f2c93575d1d70eea3bde62c4cd8d9298c8b88",
         }
         if collection_enabled
         else set()
